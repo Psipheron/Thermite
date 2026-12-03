@@ -4,11 +4,9 @@ plugins {
 }
 
 repositories {
-	// Add repositories to retrieve artifacts from in here.
-	// You should only use this when depending on other mods because
-	// Loom adds the essential maven repositories to download Minecraft and libraries from automatically.
-	// See https://docs.gradle.org/current/userguide/declaring_repositories.html
-	// for more information about repositories.
+	// Loom adds the Minecraft repositories. lwjgl-bgfx is not mirrored on
+	// libraries.minecraft.net, so it has to come from Central.
+	mavenCentral()
 }
 
 loom {
@@ -22,6 +20,62 @@ loom {
 	}
 }
 
+// Build-time only. Never shipped: this source set is not part of the mod jar,
+// and the shaderc/spvc natives below are compile-time artifacts.
+sourceSets {
+	prewarm {
+		java.srcDirs = ['src/prewarm/java']
+	}
+}
+
+// Match the LWJGL native classifier to the build host. Only the build machine
+// needs these, so this never has to describe an end-user platform.
+def lwjgl_natives = {
+	def os = org.gradle.internal.os.OperatingSystem.current()
+	def arch = System.getProperty('os.arch')
+	if (os.macOsX) {
+		return arch.contains('aarch64') ? 'macos-arm64' : 'macos'
+	}
+	if (os.windows) {
+		return arch.contains('aarch64') ? 'windows-arm64' : 'windows'
+	}
+	return arch.contains('aarch64') ? 'linux-arm64' : 'linux'
+}()
+
+dependencies {
+	// shaderc (glslang) and spvc (SPIRV-Cross) run on the build host only.
+	prewarmImplementation "org.lwjgl:lwjgl:3.4.3"
+	prewarmImplementation "org.lwjgl:lwjgl-shaderc:3.4.3"
+	prewarmImplementation "org.lwjgl:lwjgl-spvc:3.4.3"
+	prewarmRuntimeOnly "org.lwjgl:lwjgl:3.4.3:natives-${lwjgl_natives}"
+	prewarmRuntimeOnly "org.lwjgl:lwjgl-shaderc:3.4.3:natives-${lwjgl_natives}"
+	prewarmRuntimeOnly "org.lwjgl:lwjgl-spvc:3.4.3:natives-${lwjgl_natives}"
+}
+
+/**
+ * The prewarm tool is fully reflective, so it needs the game classes only at
+ * runtime. We hand it the vanilla client jar plus the mapped client classes so
+ * `RenderPipelines` can be initialised headlessly.
+ */
+tasks.register('prewarmShaders', JavaExec) {
+	group = 'thermite'
+	description = 'Cross-compiles Minecraft GLSL to target shader source (+ metallib)'
+	dependsOn 'clientClasses'
+	classpath = sourceSets.prewarm.runtimeClasspath + sourceSets.client.runtimeClasspath + sourceSets.client.output
+	mainClass = 'dev.thermite.prewarm.Prewarm'
+	jvmArgs '-Xmx2G'
+	systemProperty 'java.awt.headless', 'true'
+	args = [
+		layout.buildDirectory.file('mc-client.jar').get().asFile.absolutePath,
+		layout.buildDirectory.dir('prewarm').get().asFile.absolutePath,
+		String.valueOf(java.lang.Runtime.getRuntime().availableProcessors()),
+	]
+	// --metallib is opt-in: it needs Xcode and is macOS-only.
+	if (project.hasProperty('metallib')) {
+		args '--metallib'
+	}
+}
+
 dependencies {
 	// To change the versions see the gradle.properties file
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
@@ -30,6 +84,10 @@ dependencies {
 
 	// Fabric API. This is technically optional, but you probably want it anyway.
 	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+
+	// No graphics binding dependency: bgfx is called through java.lang.foreign
+	// (see dev.thermite.client.bgfx.ffm), and libbgfx ships as a resource under
+	// src/client/resources/native/<os>/<arch>/. Minecraft's LWJGL is untouched.
 }
 
 processResources {
@@ -41,14 +99,34 @@ processResources {
 	}
 }
 
+java {
+	// Pin the whole build to Java 21. Preview features are tied to the exact
+	// class-file version, so compiling with a newer JDK and --release 21 is
+	// rejected outright ("invalid source release 21 with --enable-preview").
+	toolchain {
+		languageVersion = JavaLanguageVersion.of(21)
+	}
+}
+
 tasks.withType(JavaCompile).configureEach {
 	it.options.release = 21
 }
 
+// java.lang.foreign reached its final API in Java 22 (JEP 454); Minecraft 1.21.11
+// requires Java 21, where it is still preview. Only the client source set uses it,
+// so only the client is compiled and launched with --enable-preview.
+tasks.named('compileClientJava') {
+	// --enable-preview cannot be combined with --release; the toolchain already
+	// pins 21, so dropping release is equivalent.
+	options.release = null
+	options.compilerArgs += ['--enable-preview']
+}
+
+tasks.matching { it.name == 'runClient' }.configureEach {
+	jvmArgs '--enable-preview'
+}
+
 java {
-	// Loom will automatically attach sourcesJar to a RemapSourcesJar task and to the "build" task
-	// if it is present.
-	// If you remove this line, sources will not be generated.
 	withSourcesJar()
 
 	sourceCompatibility = JavaVersion.VERSION_21
@@ -64,19 +142,10 @@ jar {
 	}
 }
 
-// configure the maven publication
 publishing {
 	publications {
 		create("mavenJava", MavenPublication) {
 			from components.java
 		}
-	}
-
-	// See https://docs.gradle.org/current/userguide/publishing_maven.html for information on how to set up publishing.
-	repositories {
-		// Add repositories to publish to here.
-		// Notice: This block does NOT have the same function as the block in the top level.
-		// The repositories here will be used for publishing your artifact, not for
-		// retrieving dependencies.
 	}
 }

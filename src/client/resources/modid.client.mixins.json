@@ -1,9 +1,12 @@
 {
 	"required": true,
-	"package": "com.example.client.mixin",
+	"package": "dev.thermite.client.mixin",
 	"compatibilityLevel": "JAVA_21",
 	"client": [
-		"ExampleClientMixin"
+		"FlipFrameMixin",
+		"RenderSystemAccessor",
+		"RenderSystemMixin",
+		"WindowMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

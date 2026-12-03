@@ -1,0 +1,470 @@
+package dev.thermite.client.bgfx.ffm;
+
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemoryLayout;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.SymbolLookup;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodType;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Locale;
+import java.util.Optional;
+
+/**
+ * Direct bindings to bgfx via {@code java.lang.foreign}.
+ *
+ * <h2>Why not lwjgl-bgfx</h2>
+ *
+ * <p>The LWJGL bgfx binding is unusable here in both directions:
+ *
+ * <ul>
+ *   <li>3.3.x bindings pair with natives that <b>deadlock</b> in
+ *       {@code bgfx_init} on macOS 27 — they park forever in
+ *       {@code _dispatch_semaphore_wait_slow} inside libbgfx, for Metal and Vulkan
+ *       alike. Only the Aug 2026 build initialises.</li>
+ *   <li>3.4.x bindings pair with a working native but call JNI helpers added in
+ *       LWJGL 3.4 ({@code JNI.invokeCSSCCV}). Minecraft pins LWJGL 3.3.3, giving a
+ *       {@code NoSuchMethodError} at the first {@code bgfx_set_view_rect}. Mixing
+ *       3.4 Java with 3.3 natives trips LWJGL's version guard, and every 3.3.x
+ *       binding lacks {@code bgfx_weld_vertices}, so the reverse pairing fails
+ *       too.</li>
+ * </ul>
+ *
+ * <p>Both problems belong to the <em>binding</em>, not to bgfx. Calling the library
+ * directly removes the dependency entirely: Minecraft's LWJGL is untouched, no
+ * version guard fires, and the only shipped native is {@code libbgfx} itself.
+ *
+ * <h2>ABI pinning</h2>
+ *
+ * <p>Struct offsets below were read from the LWJGL 3.4.3 binding, which is
+ * generated from the same bgfx headers as the native, so they are pinned to that
+ * release. {@code bgfx_init_ctor} fills every default, so only the fields actually
+ * set are written here.
+ */
+public final class BgfxNative {
+    private BgfxNative() {}
+
+    // ------------------------------------------------------------------ renderers
+
+    public static final int RENDERER_TYPE_NOOP = 0;
+    public static final int RENDERER_TYPE_DIRECT3D11 = 2;
+    public static final int RENDERER_TYPE_DIRECT3D12 = 3;
+    public static final int RENDERER_TYPE_METAL = 5;
+    public static final int RENDERER_TYPE_VULKAN = 9;
+    public static final int RENDERER_TYPE_OPENGL = 8;
+
+    // ------------------------------------------------------------------ flags
+
+    public static final int RESET_VSYNC = 0x00000080;
+    public static final int CLEAR_COLOR = 0x00000001;
+    public static final int CLEAR_DEPTH = 0x00000002;
+
+    // ------------------------------------------------------------------ struct sizes / offsets
+
+    public static final int INIT_SIZE = 152;
+    public static final int RESOLUTION_SIZE = 24;
+    public static final int PLATFORM_DATA_SIZE = 56;
+    public static final int CAPS_SIZE = 584;
+
+    public static final int INIT_OFF_TYPE = 0;
+    public static final int INIT_OFF_DEBUG = 16;
+    public static final int INIT_OFF_PROFILE = 17;
+    public static final int INIT_OFF_PLATFORM_DATA = 24;
+    public static final int INIT_OFF_RESOLUTION = 80;
+    public static final int INIT_OFF_LIMITS = 104;
+
+    public static final int RES_OFF_WIDTH = 8;
+    public static final int RES_OFF_HEIGHT = 12;
+    public static final int RES_OFF_RESET = 16;
+    public static final int RES_OFF_NUM_BACK_BUFFERS = 20;
+
+    public static final int PD_OFF_NDT = 0;
+    public static final int PD_OFF_NWH = 8;
+    public static final int PD_OFF_CONTEXT = 16;
+    public static final int PD_OFF_BACKBUFFER = 32;
+    public static final int PD_OFF_BACKBUFFER_DS = 40;
+
+    // Texture formats (BGFX_TEXTURE_FORMAT_*)
+    public static final int TEXTURE_FORMAT_R8 = 44;
+    public static final int TEXTURE_FORMAT_R8U = 46;
+    public static final int TEXTURE_FORMAT_RGBA8 = 74;
+    public static final int TEXTURE_FORMAT_D32F = 102;
+
+    public static final int CAPS_OFF_RENDERER_TYPE = 0;
+    public static final int CAPS_OFF_LIMITS = 40;
+    public static final int CAPS_LIMITS_OFF_MAX_TEXTURE_SIZE = 8;
+
+    // ------------------------------------------------------------------ loading
+
+    private static final Linker LINKER = Linker.nativeLinker();
+    private static SymbolLookup lookup;
+    private static String loadedFrom = "<none>";
+
+    /**
+     * Loads {@code libbgfx} from a filesystem path.
+     *
+     * <p>{@code System.load} rather than {@code SymbolLookup.libraryLookup} so the
+     * library stays resident and its AppKit/Metal initialisers run through the
+     * normal dyld path.
+     */
+    public static synchronized void load(Path library) {
+        if (lookup != null) return;
+        if (!Files.isReadable(library)) {
+            throw new IllegalStateException("bgfx native not readable: " + library);
+        }
+        System.load(library.toAbsolutePath().toString());
+        lookup = SymbolLookup.loaderLookup();
+        loadedFrom = library.toAbsolutePath().toString();
+    }
+
+    public static boolean isLoaded() { return lookup != null; }
+
+    public static String loadedFrom() { return loadedFrom; }
+
+    /** File name of the native for the current platform. */
+    public static String nativeFileName() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+        if (os.contains("mac")) return "libbgfx.dylib";
+        if (os.contains("win")) return "bgfx.dll";
+        return arch.contains("aarch64") ? "libbgfx-arm64.so" : "libbgfx.so";
+    }
+
+    // ------------------------------------------------------------------ binding
+
+    private static MethodHandle initCtor$, init$, shutdown$, reset$, frame$,
+            setViewRect$, setViewClear$, setViewTransform$, setState$, setScissor$,
+            setVertexBuffer$, setIndexBuffer$, setTexture$, setUniform$, createUniform$,
+            submit$, getCaps$, setDebug$, setMarker$, update$, touch$, copy$;
+
+    /** Resolves every symbol once. Fails loudly listing the first missing one. */
+    public static synchronized void bind() {
+        if (lookup == null) throw new IllegalStateException("bgfx not loaded");
+
+        initCtor$ = handle("bgfx_init_ctor", void.class, long.class);
+        init$ = handle("bgfx_init", boolean.class, long.class);
+        shutdown$ = handle("bgfx_shutdown", void.class);
+        reset$ = handle("bgfx_reset", void.class, int.class, int.class, int.class, int.class);
+        frame$ = handle("bgfx_frame", int.class, boolean.class);
+        setViewRect$ = handle("bgfx_set_view_rect", void.class,
+                int.class, int.class, int.class, int.class, int.class);
+        setViewClear$ = handle("bgfx_set_view_clear", void.class,
+                int.class, int.class, int.class, float.class, int.class);
+        setViewTransform$ = handle("bgfx_set_view_transform", void.class,
+                int.class, long.class, long.class);
+        setState$ = handle("bgfx_set_state", void.class, long.class, int.class);
+        setScissor$ = handle("bgfx_set_scissor", int.class,
+                int.class, int.class, int.class, int.class);
+        setVertexBuffer$ = handle("bgfx_set_vertex_buffer", void.class,
+                int.class, int.class, int.class, int.class);
+        setIndexBuffer$ = handle("bgfx_set_index_buffer", void.class,
+                int.class, int.class, int.class);
+        setTexture$ = handle("bgfx_set_texture", void.class,
+                int.class, int.class, int.class, int.class);
+        setUniform$ = handle("bgfx_set_uniform", void.class, int.class, long.class, int.class);
+        createUniform$ = handle("bgfx_create_uniform", int.class, long.class, int.class, int.class);
+        submit$ = handle("bgfx_submit", void.class, int.class, int.class, int.class, int.class);
+        getCaps$ = handle("bgfx_get_caps", long.class);
+        setDebug$ = handle("bgfx_set_debug", void.class, int.class);
+        setMarker$ = handle("bgfx_set_marker", void.class, long.class);
+        update$ = tryHandle("bgfx_update_buffer", int.class, int.class, long.class, int.class);
+        touch$ = handle("bgfx_touch", void.class, int.class);
+        copy$ = handle("bgfx_copy", long.class, long.class, int.class);
+    }
+
+    /**
+     * Like {@link #handle} but returns null when the symbol is absent.
+     *
+     * <p>{@code bgfx_update_buffer} takes a {@code const Memory*}, which bgfx's
+     * shared-library build does not export on every platform — the supported path
+     * is {@code bgfx_copy}/{@code bgfx_make_ref}. Treating it as optional keeps
+     * binding from failing wholesale on a symbol we do not need at startup.
+     */
+    private static MethodHandle tryHandle(String name, Class<?> ret, Class<?>... params) {
+        Optional<MemorySegment> sym = lookup.find(name);
+        if (sym.isEmpty()) return null;
+        return LINKER.downcallHandle(sym.get(), descriptor(ret, params));
+    }
+
+    private static MethodHandle handle(String name, Class<?> ret, Class<?>... params) {
+        Optional<MemorySegment> sym = lookup.find(name);
+        if (sym.isEmpty()) {
+            throw new IllegalStateException("bgfx symbol missing: " + name
+                    + " (loaded from " + loadedFrom + ")");
+        }
+        return LINKER.downcallHandle(sym.get(), descriptor(ret, params));
+    }
+
+    /** void returns use ofVoid; everything else uses of(). */
+    private static FunctionDescriptor descriptor(Class<?> ret, Class<?>... params) {
+        if (ret == void.class) return FunctionDescriptor.ofVoid(layouts(params));
+        return FunctionDescriptor.of(layout(ret), layouts(params));
+    }
+
+    private static MemoryLayout[] layouts(Class<?>[] types) {
+        MemoryLayout[] out = new MemoryLayout[types.length];
+        for (int i = 0; i < types.length; i++) out[i] = layout(types[i]);
+        return out;
+    }
+
+    private static MemoryLayout layout(Class<?> c) {
+        if (c == int.class) return ValueLayout.JAVA_INT;
+        if (c == long.class) return ValueLayout.JAVA_LONG;
+        if (c == boolean.class) return ValueLayout.JAVA_BOOLEAN;
+        if (c == float.class) return ValueLayout.JAVA_FLOAT;
+        if (c == void.class) throw new IllegalArgumentException("void is not a value layout");
+        throw new IllegalArgumentException("unsupported type: " + c);
+    }
+
+    // ------------------------------------------------------------------ call surface
+
+    public static void initCtor(MemorySegment init) {
+        invokeL(initCtor$, init.address());
+    }
+
+    public static boolean init(MemorySegment init) {
+        try {
+            return (boolean) init$.invokeExact(init.address());
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    public static void shutdown() { inv(initShutdown()); }
+
+    private static MethodHandle initShutdown() { return shutdown$; }
+
+    public static void reset(int w, int h, int flags, int maxFrameLatency) {
+        inv(reset$, w, h, flags, maxFrameLatency);
+    }
+
+    public static int frame(boolean capture) {
+        try {
+            return (int) frame$.invokeExact(capture);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    public static void setViewRect(int view, int x, int y, int w, int h) {
+        inv(setViewRect$, view, x, y, w, h);
+    }
+
+    public static void setViewClear(int view, int flags, int rgba, float depth, int stencil) {
+        inv(setViewClear$, view, flags, rgba, depth, stencil);
+    }
+
+    public static void setViewTransform(int view, long viewMatrix, long projMatrix) {
+        inv(setViewTransform$, view, viewMatrix, projMatrix);
+    }
+
+    public static void setState(long state, int rgba) {
+        inv(setState$, state, rgba);
+    }
+
+    public static int setScissor(int x, int y, int w, int h) {
+        try {
+            return (int) setScissor$.invokeExact(x, y, w, h);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    public static void setVertexBuffer(int stream, int handle, int start, int count) {
+        inv(setVertexBuffer$, stream, handle, start, count);
+    }
+
+    public static void setIndexBuffer(int handle, int firstIndex, int count) {
+        inv(setIndexBuffer$, handle, firstIndex, count);
+    }
+
+    public static void setTexture(int stage, int sampler, int handle, int flags) {
+        inv(setTexture$, stage, sampler, handle, flags);
+    }
+
+    public static void setUniform(int handle, long data, int count) {
+        inv(setUniform$, handle, data, count);
+    }
+
+    public static int createUniform(String name, int type, int count) {
+        try (var arena = java.lang.foreign.Arena.ofConfined()) {
+            MemorySegment utf8 = arena.allocateUtf8String(name);
+            return (int) createUniform$.invokeExact(utf8.address(), type, count);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    public static void submit(int view, int program, int depth, int flags) {
+        inv(submit$, view, program, depth, flags);
+    }
+
+    public static void updateBuffer(int handle, int offset, MemorySegment data, int size) {
+        if (update$ == null) {
+            throw new UnsupportedOperationException(
+                    "bgfx_update_buffer is not exported by this native; use bgfx_copy + create");
+        }
+        inv(update$, handle, offset, data.address(), size);
+    }
+
+    public static void touch(int view) { inv(touch$, view); }
+
+    public static long copy(MemorySegment src, int size) {
+        try {
+            return (long) copy$.invokeExact(src.address(), size);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    public static int rendererType() {
+        try {
+            long caps = (long) getCaps$.invokeExact();
+            if (caps == 0) return RENDERER_TYPE_NOOP;
+            return MemorySegment.ofAddress(caps).reinterpret(CAPS_SIZE)
+                    .get(ValueLayout.JAVA_INT, CAPS_OFF_RENDERER_TYPE);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    public static int maxTextureSize() {
+        try {
+            long caps = (long) getCaps$.invokeExact();
+            if (caps == 0) return 4096;
+            return MemorySegment.ofAddress(caps).reinterpret(CAPS_SIZE)
+                    .get(ValueLayout.JAVA_INT, CAPS_OFF_LIMITS + CAPS_LIMITS_OFF_MAX_TEXTURE_SIZE);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    public static String rendererName() {
+        return switch (rendererType()) {
+            case RENDERER_TYPE_NOOP -> "Noop";
+            case RENDERER_TYPE_DIRECT3D11 -> "Direct3D 11";
+            case RENDERER_TYPE_DIRECT3D12 -> "Direct3D 12";
+            case RENDERER_TYPE_METAL -> "Metal";
+            case RENDERER_TYPE_VULKAN -> "Vulkan";
+            case RENDERER_TYPE_OPENGL -> "OpenGL";
+            default -> "type " + rendererType();
+        };
+    }
+
+    // ------------------------------------------------------------------ plumbing
+
+    // invokeExact is signature-exact, so each arity needs its own helper. A
+    // single Object... helper would bind to (Object[])void and fail.
+    private static void inv(MethodHandle h) {
+        try {
+            h.invokeExact();
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static void inv(MethodHandle h, int a) {
+        try {
+            h.invokeExact(a);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static void inv(MethodHandle h, int a, int b) {
+        try {
+            h.invokeExact(a, b);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static void inv(MethodHandle h, int a, int b, int c) {
+        try {
+            h.invokeExact(a, b, c);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static void inv(MethodHandle h, int a, int b, int c, int d) {
+        try {
+            h.invokeExact(a, b, c, d);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static void inv(MethodHandle h, int a, int b, int c, int d, int e) {
+        try {
+            h.invokeExact(a, b, c, d, e);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static void inv(MethodHandle h, int a, int b, int c, float d, int e) {
+        try {
+            h.invokeExact(a, b, c, d, e);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static void inv(MethodHandle h, int a, long b, long c) {
+        try {
+            h.invokeExact(a, b, c);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static void inv(MethodHandle h, long a, int b) {
+        try {
+            h.invokeExact(a, b);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static void inv(MethodHandle h, int a, long b, int c) {
+        try {
+            h.invokeExact(a, b, c);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static void inv(MethodHandle h, int a, int b, long c, int d) {
+        try {
+            h.invokeExact(a, b, c, d);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static void inv(MethodHandle h, int a, int b, float c, int d, int e) {
+        try {
+            h.invokeExact(a, b, c, d, e);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static void invokeL(MethodHandle h, long arg) {
+        try {
+            h.invokeExact(arg);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static RuntimeException rethrow(Throwable t) {
+        if (t instanceof RuntimeException re) return re;
+        if (t instanceof Error e) throw e;
+        return new RuntimeException(t);
+    }
+}
