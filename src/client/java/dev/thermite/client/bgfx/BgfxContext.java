@@ -103,7 +103,8 @@ public final class BgfxContext {
         MemorySegment res = init.asSlice(BgfxNative.INIT_OFF_RESOLUTION, BgfxNative.RESOLUTION_SIZE);
         res.set(ValueLayout.JAVA_INT, BgfxNative.RES_OFF_WIDTH, backbufferWidth);
         res.set(ValueLayout.JAVA_INT, BgfxNative.RES_OFF_HEIGHT, backbufferHeight);
-        res.set(ValueLayout.JAVA_INT, BgfxNative.RES_OFF_RESET, BgfxNative.RESET_VSYNC);
+        res.set(ValueLayout.JAVA_INT, BgfxNative.RES_OFF_RESET,
+                BgfxNative.RESET_VSYNC | BgfxNative.RESET_CAPTURE);
         res.set(ValueLayout.JAVA_BYTE, BgfxNative.RES_OFF_NUM_BACK_BUFFERS, (byte) 1);
 
         // Always on: bgfx's trace output is the only diagnostic when it rejects a
@@ -118,9 +119,10 @@ public final class BgfxContext {
             throw new IllegalStateException("bgfx_init failed; see bgfx output above");
         }
 
-        // Debug text off (it would draw over the whole screen); the trace output
-        // from init(debug=true) is what we want.
-        BgfxNative.setDebug(0);
+        // BGFX_DEBUG_TEXT turns on bgfx's built-in overlay, which draws through an
+        // embedded font shader + atlas. That is the only text path available while
+        // custom samplers fail to build.
+        BgfxNative.setDebug(BgfxNative.DEBUG_TEXT);
 
         rendererName = BgfxNative.rendererName();
         LOG.info("bgfx initialised: {} ({}x{}) via {}",
@@ -137,7 +139,7 @@ public final class BgfxContext {
 
         backbufferWidth = w;
         backbufferHeight = h;
-        BgfxNative.reset(w, h, BgfxNative.RESET_VSYNC, 0);
+        BgfxNative.reset(w, h, BgfxNative.RESET_VSYNC | BgfxNative.RESET_CAPTURE, 0);
         BgfxNative.setViewRect(VIEW_MAIN, 0, 0, w, h);
         LOG.info("bgfx reset to {}x{}", w, h);
     }
@@ -162,8 +164,14 @@ public final class BgfxContext {
     public static void frame() {
         if (!initialised) return;
 
-        dev.thermite.client.bgfx.present.Presenter.blit(
-                VIEW_MAIN, 1, backbufferWidth, backbufferHeight);
+        dev.thermite.client.bgfx.present.LoginScreen.draw(
+                VIEW_MAIN, backbufferWidth, backbufferHeight);
+
+        // Text comes from bgfx's built-in overlay: it carries its own font shader
+        // and atlas, so it works while custom sampler bindings do not.
+        BgfxNative.dbgTextClear(true, false);
+        BgfxNative.dbgTextPrintf(2, 1, 0x0f, "thermite " + rendererName);
+        BgfxNative.dbgTextPrintf(2, 2, 0x07, "LOGIN");
 
         BgfxNative.frame(false);
         framesPresented++;
@@ -172,6 +180,13 @@ public final class BgfxContext {
         if (framesPresented % 300 == 0) {
             LOG.info("presented {} frames ({}x{})", framesPresented,
                     backbufferWidth, backbufferHeight);
+        }
+        // One-shot verification capture: proves what is actually on screen when
+        // no screen-capture tool is available.
+        if (framesPresented == 120) {
+            var out = java.nio.file.Path.of(System.getProperty("user.dir"), "bgfx-frame.png");
+            BgfxNative.requestScreenshot(0xffff, out);
+            LOG.info("requested screenshot -> {}", out);
         }
     }
 

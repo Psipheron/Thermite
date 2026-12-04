@@ -69,7 +69,9 @@ public final class Presenter {
                     false,
                     BgfxShaderBlob.hash("uv"),
                     0,
-                    List.of(),
+                    BlitShader.VARIANT.equals("full") || BlitShader.VARIANT.equals("texonly")
+                            ? List.of(BgfxShaderBlob.Uniform.sampler("s_texColor", 0))
+                            : List.of(),
                     BlitShader.FRAGMENT_MSL.getBytes(StandardCharsets.UTF_8));
 
             int vs = BgfxNative.createShader(vsh);

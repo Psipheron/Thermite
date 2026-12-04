@@ -60,6 +60,8 @@ public final class BgfxNative {
     // ------------------------------------------------------------------ flags
 
     public static final int RESET_VSYNC = 0x00000080;
+    /** Required for bgfx_request_screen_shot to have a target to read from. */
+    public static final int RESET_CAPTURE = 0x00000200;
     public static final int CLEAR_COLOR = 0x00000001;
     public static final int CLEAR_DEPTH = 0x00000002;
 
@@ -141,7 +143,9 @@ public final class BgfxNative {
             setVertexBuffer$, setIndexBuffer$, setTexture$, setUniform$, createUniform$,
             submit$, getCaps$, setDebug$, setMarker$, update$, touch$, copy$,
             createShader$, createProgram$, createTexture2D$, setViewFrameBuffer$,
-            getRenderTarget$, destroyProgram$, createVertexLayout$, setVertexCount$;
+            getRenderTarget$, destroyProgram$, createVertexLayout$, setVertexCount$,
+            dbgTextClear$, dbgTextPrintf$, requestScreenshot$,
+            beginLayout$, addLayout$, endLayout$, createVertexBuffer$;
 
     /** Resolves every symbol once. Fails loudly listing the first missing one. */
     public static synchronized void bind() {
@@ -201,6 +205,18 @@ public final class BgfxNative {
         destroyProgram$ = handle("bgfx_destroy_program", void.class, int.class);
         createVertexLayout$ = handle("bgfx_create_vertex_layout", int.class, long.class);
         setVertexCount$ = handle("bgfx_set_vertex_count", void.class, int.class);
+        dbgTextClear$ = handle("bgfx_dbg_text_clear", void.class, boolean.class, boolean.class);
+        dbgTextPrintf$ = handle("bgfx_dbg_text_printf",
+                void.class, int.class, int.class, int.class, long.class);
+        requestScreenshot$ = handle("bgfx_request_screen_shot",
+                void.class, int.class, long.class);
+        beginLayout$ = handle("bgfx_vertex_layout_begin",
+                long.class, long.class, int.class);
+        addLayout$ = handle("bgfx_vertex_layout_add",
+                long.class, long.class, int.class, int.class, int.class, boolean.class);
+        endLayout$ = handle("bgfx_vertex_layout_end", void.class, long.class);
+        createVertexBuffer$ = handle("bgfx_create_vertex_buffer",
+                int.class, long.class, long.class, int.class);
     }
 
     /**
@@ -457,11 +473,120 @@ public final class BgfxNative {
      */
     private static final int VERTEX_LAYOUT_SIZE = 112;
 
+    /** bgfx::Attrib values. */
+    public static final int ATTRIB_POSITION = 0;
+    public static final int ATTRIB_COLOR0 = 4;
+    /** bgfx::AttribType::Float */
+    public static final int ATTRIB_TYPE_FLOAT = 2;
+
     public static int createEmptyVertexLayout() {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment layout = arena.allocate(VERTEX_LAYOUT_SIZE, 8);
             layout.fill((byte) 0);
             return (int) createVertexLayout$.invokeExact(layout.address());
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Builds a vertex layout.
+     *
+     * <p>{@code BGFXVertexLayout} is 112 bytes. Rather than reimplement bgfx's
+     * attribute packing — type, normalisation and count share a uint16 bitfield —
+     * this calls {@code bgfx_vertex_layout_begin/add/end}, which take the struct by
+     * pointer and fill it in. The attributes are then kept so
+     * {@link #createVertexBuffer} can rebuild an identical layout; bgfx wants a
+     * pointer to the struct, not a handle.
+     */
+    public static int createVertexLayout(int[] attribs, int[] counts, int[] types,
+                                         boolean[] normalized) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment layout = buildLayout(arena, attribs, counts, types, normalized);
+            lastAttribs = attribs;
+            lastCounts = counts;
+            lastTypes = types;
+            lastNormalized = normalized;
+            return (int) createVertexLayout$.invokeExact(layout.address());
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static MemorySegment buildLayout(Arena arena, int[] attribs, int[] counts,
+                                             int[] types, boolean[] normalized) {
+        MemorySegment layout = arena.allocate(VERTEX_LAYOUT_SIZE, 8);
+        layout.fill((byte) 0);
+        try {
+            invL(beginLayout$, layout.address(), 0 /* Noop: portable layout */);
+            for (int i = 0; i < attribs.length; i++) {
+                invL(addLayout$, layout.address(), attribs[i], counts[i], types[i],
+                        normalized[i]);
+            }
+            invokeV(endLayout$, layout.address());
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+        return layout;
+    }
+
+    private static int[] lastAttribs = {};
+    private static int[] lastCounts = {};
+    private static int[] lastTypes = {};
+    private static boolean[] lastNormalized = {};
+
+    /**
+     * Uploads vertices into a new static vertex buffer, reusing the layout last
+     * passed to {@link #createVertexLayout}.
+     */
+    public static int createVertexBuffer(byte[] bytes) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment mem = arena.allocate(bytes.length, 8);
+            MemorySegment.copy(bytes, 0, mem, ValueLayout.JAVA_BYTE, 0, bytes.length);
+            long ref = (long) copy$.invokeExact(mem.address(), bytes.length);
+            MemorySegment layout = buildLayout(arena, lastAttribs, lastCounts,
+                    lastTypes, lastNormalized);
+            return (int) createVertexBuffer$.invokeExact(ref, layout.address(), 0);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** BGFX_DEBUG_TEXT: enables the built-in debug text overlay. */
+    public static final int DEBUG_TEXT = 0x00000002;
+
+    public static void dbgTextClear(boolean attrib, boolean small) {
+        try {
+            dbgTextClear$.invokeExact(attrib, small);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Prints through bgfx's built-in text renderer, which uses an embedded font
+     * shader and atlas. Bypasses our shader path entirely.
+     */
+    public static void dbgTextPrintf(int x, int y, int attr, String text) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment utf8 = arena.allocateUtf8String(text);
+            dbgTextPrintf$.invokeExact(x, y, attr, utf8.address());
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Asks bgfx to write the current backbuffer to a file.
+     *
+     * <p>Used to verify the present pass without a screen capture tool; the
+     * developer environment blocks {@code screencapture} and {@code osascript}.
+     */
+    public static void requestScreenshot(int frameBuffer, java.nio.file.Path path) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment utf8 = arena.allocateUtf8String(path.toAbsolutePath().toString());
+            // frameBuffer 0xffff selects the backbuffer.
+            requestScreenshot$.invokeExact(frameBuffer, utf8.address());
         } catch (Throwable t) {
             throw rethrow(t);
         }
@@ -612,6 +737,30 @@ public final class BgfxNative {
     private static void inv(MethodHandle h, int a, int b, float c, int d, int e) {
         try {
             h.invokeExact(a, b, c, d, e);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static long invL(MethodHandle h, long a, int b) {
+        try {
+            return (long) h.invokeExact(a, b);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static long invL(MethodHandle h, long a, int b, int c, int d, boolean e) {
+        try {
+            return (long) h.invokeExact(a, b, c, d, e);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    private static void invokeV(MethodHandle h, long a) {
+        try {
+            h.invokeExact(a);
         } catch (Throwable t) {
             throw rethrow(t);
         }

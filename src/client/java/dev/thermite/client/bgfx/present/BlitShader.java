@@ -86,17 +86,43 @@ public final class BlitShader {
      * <p>Until that is resolved, the pattern is computed here. Ramp plus a
      * quadrant tint makes UV orientation checkable by eye.
      */
-    public static final String FRAGMENT_MSL = """
+    /** Variant selector for bisecting bgfx's shader parse. */
+    static final String VARIANT = System.getProperty("thermite.fragVariant", "full");
+
+    public static final String FRAGMENT_MSL = switch (VARIANT) {
+        // No stage_in, texture + sampler only.
+        case "texonly" -> """
+            #include <metal_stdlib>
+            using namespace metal;
+            fragment float4 xlatMtlMain(texture2d<float> s_texColor [[texture(0)]],
+                                        sampler _mtlsmp_s_texColor [[sampler(0)]])
+            { return s_texColor.sample(_mtlsmp_s_texColor, float2(0.5)); }
+            """;
+        // stage_in + texture, sampler constructed inline (no sampler attribute).
+        case "nosamplerattr" -> """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct BlitIn { float4 position [[position]]; float2 uv; };
+            fragment float4 xlatMtlMain(BlitIn in [[stage_in]],
+                                        texture2d<float> s_texColor [[texture(0)]])
+            { return s_texColor.sample(sampler(), in.uv); }
+            """;
+        // stage_in only, no texture at all.
+        case "notex" -> """
             #include <metal_stdlib>
             using namespace metal;
             struct BlitIn { float4 position [[position]]; float2 uv; };
             fragment float4 xlatMtlMain(BlitIn in [[stage_in]])
-            {
-                float2 uv = in.uv;
-                int2 q = int2(step(0.5, uv));
-                float tint = ((q.x ^ q.y) != 0) ? 0.35 : 0.0;
-                float3 c = clamp(float3(uv.x, uv.y, 0.5) + tint, 0.0, 1.0);
-                return float4(c, 1.0);
-            }
+            { return float4(in.uv, 0.5, 1.0); }
             """;
+        default -> """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct BlitIn { float4 position [[position]]; float2 uv; };
+            fragment float4 xlatMtlMain(BlitIn in [[stage_in]],
+                                        texture2d<float> s_texColor [[texture(0)]],
+                                        sampler _mtlsmp_s_texColor [[sampler(0)]])
+            { return s_texColor.sample(_mtlsmp_s_texColor, in.uv); }
+            """;
+    };
 }
