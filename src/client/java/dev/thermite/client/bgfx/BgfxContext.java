@@ -162,18 +162,8 @@ public final class BgfxContext {
     public static void frame() {
         if (!initialised) return;
 
-        // Present path disabled. bgfx_create_shader/create_program/create_texture
-        // all succeed, but the first frame that carries any of that work into the
-        // Metal render thread segfaults inside Context::renderThread (objc_msgSend
-        // on a null Metal object). Until that is diagnosed, frames stay a clear.
-        if (false) {
-            dev.thermite.client.bgfx.present.Presenter.blit(
-                    VIEW_MAIN,
-                    dev.thermite.client.bgfx.present.Presenter.selfTestTexture(),
-                    backbufferWidth, backbufferHeight);
-        } else {
-            clearTo(0xff101010);
-        }
+        dev.thermite.client.bgfx.present.Presenter.blit(
+                VIEW_MAIN, 1, backbufferWidth, backbufferHeight);
 
         BgfxNative.frame(false);
         framesPresented++;

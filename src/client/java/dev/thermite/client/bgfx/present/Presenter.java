@@ -35,7 +35,7 @@ public final class Presenter {
     private static final int TEXTURE_FLAGS = 0;
 
     /** Draw path is disabled pending a valid vertex stream; see blit(). */
-    private static final boolean DRAW_ENABLED = false;
+    private static final boolean DRAW_ENABLED = true;
 
     private static int program = -1;
     private static int layout = -1;
@@ -52,8 +52,14 @@ public final class Presenter {
      * Builds the program. Called once, lazily, on the render thread after bgfx is
      * up.
      */
+    /** TEMP bisect switches. */
+    static final boolean M_SKIP_SHADER = Boolean.getBoolean("thermite.skipShader");
+    static final boolean M_SKIP_PROGRAM = Boolean.getBoolean("thermite.skipProgram");
+    static final boolean M_SKIP_TEXTURE = Boolean.getBoolean("thermite.skipTexture");
+
     public static void ensureProgram() {
         if (program >= 0 || failed) return;
+        if (M_SKIP_SHADER) return;
 
         try {
             byte[] vsh = BgfxShaderBlob.build(
@@ -67,7 +73,7 @@ public final class Presenter {
                     false,
                     BgfxShaderBlob.hash("uv"),
                     0,
-                    List.of(BgfxShaderBlob.Uniform.sampler(BlitShader.SAMPLER_NAME, 0)),
+                    List.of(),
                     BlitShader.FRAGMENT_MSL.getBytes(StandardCharsets.UTF_8));
 
             int vs = BgfxNative.createShader(vsh);
@@ -78,6 +84,7 @@ public final class Presenter {
                                 + " fsh=0x" + Integer.toHexString(fs) + ")");
             }
 
+            if (M_SKIP_PROGRAM) { LOG.info("bisect: shaders created, program skipped"); return; }
             int p = BgfxNative.createProgram(vs, fs, true);
             if (p == 0xffff) {
                 throw new IllegalStateException("bgfx_create_program failed");
@@ -86,8 +93,6 @@ public final class Presenter {
             program = p;
             // submit() needs a layout in scope even with no vertex stream bound.
             layout = BgfxNative.createEmptyVertexLayout();
-            sampler = BgfxNative.createUniform(BlitShader.SAMPLER_NAME,
-                    BgfxShaderBlob.UNIFORM_TYPE_SAMPLER, 1);
             LOG.info("present program ready (program={})", program);
         } catch (RuntimeException e) {
             failed = true;
@@ -113,17 +118,8 @@ public final class Presenter {
 
         if (texture == 0) return;
 
-        // Draw disabled: bgfx_submit crashes inside the Metal render thread with
-        // an empty vertex layout (SIGSEGV in objc_msgSend from
-        // Context::renderThread). The program links and the texture uploads, so
-        // the container format and resource creation are correct; what is missing
-        // is a valid vertex stream. A full-screen triangle needs either a real
-        // 3-vertex buffer plus a layout declaring its attribute, or the layout
-        // path for id-only draws, which bgfx's Metal backend does not accept as
-        // an all-zero struct.
         if (DRAW_ENABLED) {
             BgfxNative.setVertexCount(3);
-            BgfxNative.setTexture(0, sampler, texture, TEXTURE_FLAGS);
             BgfxNative.setState(STATE_OPAQUE, 0);
             BgfxNative.submit(view, program, 0, 0);
         }
@@ -150,6 +146,7 @@ public final class Presenter {
     public static int selfTestTexture() {
         if (selfTestTried) return selfTest;
         selfTestTried = true;
+        if (M_SKIP_TEXTURE) return 0;
 
         final int size = 256;
         byte[] rgba = new byte[size * size * 4];
@@ -171,13 +168,13 @@ public final class Presenter {
             MemorySegment pixels = arena.allocate(rgba.length, 8);
             MemorySegment.copy(rgba, 0, pixels, ValueLayout.JAVA_BYTE, 0, rgba.length);
 
-            int t = BgfxNative.createTexture2DWithPixels(
-                    size, size,
+            boolean empty = Boolean.getBoolean("thermite.emptyTexture");
+            int t = BgfxNative.createTexture2D(
+                    size, size, false, 1,
                     FORMAT_RGBA8,
-                    0L,                     // no mip/rt flags
-                    pixels,
-                    rgba.length,
-                    size * 4,               // pitch
+                    0L,
+                    empty ? 0L : BgfxNative.copy(pixels, rgba.length),
+                    size * 4,
                     0L);
 
             if (t == 0xffff) {
