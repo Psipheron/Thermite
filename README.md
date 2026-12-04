@@ -144,18 +144,45 @@ Note Sodium 0.8.15+ is PolyForm Shield 1.0.0, which restricts competing use.
 
 <br>
 
+## Blit: blocked
+
+The present path (shader container -> `bgfx_create_shader` -> `bgfx_create_program`
+-> `bgfx_create_texture_2d`) is written and **works** — bgfx accepts the container
+and links the program:
+
+```
+(thermite/present) self-test texture uploaded (handle=1)
+(thermite/present) present program ready (program=10)
+```
+
+What does not work is carrying any of it into a frame: the first `bgfx_frame`
+after those resources exist segfaults on bgfx's own render thread, inside
+`Context::renderThread` via `objc_msgSend` against a null Metal object. It is not
+`submit` — disabling the draw does not help. It is not the MSL — both stages
+compile standalone with `xcrun metal -std=macos-metal2.1`.
+
+The likely cause is bgfx's Metal binding model. The backend reflects each program
+by walking a constant buffer in **buffer slot 0** and asserting the shader has
+a uniform block there. This program deliberately has none (that is what avoids
+the `[[buffer(n)]]` collision with vertex streams), so it is the case the
+backend handles least defensively. Fixing it probably means giving the blit a
+real `uniform` block so the bindings are ordinary, which in turn means solving
+the buffer-slot collision that was being avoided.
+
+Present is therefore disabled (`DRAW_ENABLED = false` in `Presenter`, and the
+call site in `BgfxContext.frame`), and frames stay a clear colour. Everything
+else — device, window ownership, frame loop, prewarm — is unaffected.
+
+<br>
+
 ## Not yet done
 
-- **Shader container.** bgfx's `createShader` wants a versioned header (`VSH`/
-  `FSH` magic, hash in/out, uniform table, texture info, attribs) wrapping the
-  payload. Until it exists, `precompilePipeline` returns `InertPipeline`, which
-  reports `isValid() == true` so the resource-load gate passes — vanilla only
-  calls that, and `RenderPass.setPipeline` takes the `RenderPipeline`, not the
-  compiled one. That is a deliberate lie to unblock the frame loop and must be
-  replaced, not extended. Building the container is the join point with the
-  prewarm: same `(vertexShader, fragmentShader, shaderDefines)` key.
-- **Present blit.** `presentTexture` currently clears. It needs a fullscreen
-  triangle sampling Minecraft's final target.
+- **Wire the container to the prewarm.** `BgfxShaderBlob` writes a valid chunk
+  and bgfx accepts it, but nothing feeds it: `precompilePipeline` still returns
+  `InertPipeline`. The missing piece is binding layout — the prewarm's merged
+  uniform block has to land in Metal buffer slot 0, which collides with bgfx's
+  vertex-stream slots.
+- **Present blit.** Blocked on the same layout problem; see the section above.
 - **Draw path.** `setPipeline`, `bindTexture`, `setUniform`, `drawIndexed` and
   `drawMultipleIndexed` are stubs that document intent.
 - **Texture/buffer allocation.** `BgfxTexture`/`BgfxBuffer` hold Java-side state

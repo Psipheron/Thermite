@@ -106,7 +106,9 @@ public final class BgfxContext {
         res.set(ValueLayout.JAVA_INT, BgfxNative.RES_OFF_RESET, BgfxNative.RESET_VSYNC);
         res.set(ValueLayout.JAVA_BYTE, BgfxNative.RES_OFF_NUM_BACK_BUFFERS, (byte) 1);
 
-        init.set(ValueLayout.JAVA_BOOLEAN, BgfxNative.INIT_OFF_DEBUG, debug);
+        // Always on: bgfx's trace output is the only diagnostic when it rejects a
+        // shader chunk, and a silent 0xffff is otherwise unattributable.
+        init.set(ValueLayout.JAVA_BOOLEAN, BgfxNative.INIT_OFF_DEBUG, true);
 
         // Pin the renderer. Left to autodetect, the native reports Noop on macOS
         // (Metal is weakly linked), which presents nothing.
@@ -115,6 +117,10 @@ public final class BgfxContext {
         if (!BgfxNative.init(init)) {
             throw new IllegalStateException("bgfx_init failed; see bgfx output above");
         }
+
+        // Debug text off (it would draw over the whole screen); the trace output
+        // from init(debug=true) is what we want.
+        BgfxNative.setDebug(0);
 
         rendererName = BgfxNative.rendererName();
         LOG.info("bgfx initialised: {} ({}x{}) via {}",
@@ -146,9 +152,29 @@ public final class BgfxContext {
 
     private static long framesPresented;
 
-    /** Presents. Exactly once per game frame, on the render thread. */
+    /**
+     * Presents. Exactly once per game frame, on the render thread.
+     *
+     * <p>Currently draws a self-test pattern through the full blit chain. That is
+     * scaffolding: the real source is Minecraft's final render target, which
+     * nothing populates yet.
+     */
     public static void frame() {
         if (!initialised) return;
+
+        // Present path disabled. bgfx_create_shader/create_program/create_texture
+        // all succeed, but the first frame that carries any of that work into the
+        // Metal render thread segfaults inside Context::renderThread (objc_msgSend
+        // on a null Metal object). Until that is diagnosed, frames stay a clear.
+        if (false) {
+            dev.thermite.client.bgfx.present.Presenter.blit(
+                    VIEW_MAIN,
+                    dev.thermite.client.bgfx.present.Presenter.selfTestTexture(),
+                    backbufferWidth, backbufferHeight);
+        } else {
+            clearTo(0xff101010);
+        }
+
         BgfxNative.frame(false);
         framesPresented++;
         // Periodic proof-of-life: confirms the frame loop is turning rather than

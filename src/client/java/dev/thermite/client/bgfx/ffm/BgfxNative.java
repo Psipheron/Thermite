@@ -1,5 +1,6 @@
 package dev.thermite.client.bgfx.ffm;
 
+import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
 import java.lang.foreign.MemoryLayout;
@@ -138,7 +139,9 @@ public final class BgfxNative {
     private static MethodHandle initCtor$, init$, shutdown$, reset$, frame$,
             setViewRect$, setViewClear$, setViewTransform$, setState$, setScissor$,
             setVertexBuffer$, setIndexBuffer$, setTexture$, setUniform$, createUniform$,
-            submit$, getCaps$, setDebug$, setMarker$, update$, touch$, copy$;
+            submit$, getCaps$, setDebug$, setMarker$, update$, touch$, copy$,
+            createShader$, createProgram$, createTexture2D$, setViewFrameBuffer$,
+            getRenderTarget$, destroyProgram$, createVertexLayout$, setVertexCount$;
 
     /** Resolves every symbol once. Fails loudly listing the first missing one. */
     public static synchronized void bind() {
@@ -173,6 +176,28 @@ public final class BgfxNative {
         update$ = tryHandle("bgfx_update_buffer", int.class, int.class, long.class, int.class);
         touch$ = handle("bgfx_touch", void.class, int.class);
         copy$ = handle("bgfx_copy", long.class, long.class, int.class);
+
+        createShader$ = handle("bgfx_create_shader", int.class, long.class);
+        createProgram$ = handle("bgfx_create_program", int.class, int.class, int.class, boolean.class);
+        // bgfx_texture_handle_t _handle is a uint16 in C, promoted to int here;
+        // format is an enum (int). flags/pitch/samplerFlags are the 64/32/64-bit
+        // values, so the middle argument must stay int.
+        //
+        // bgfx_create_texture_2d(width, height, hasMips, numLayers, format, flags,
+        //                        mem, pitch, samplerFlags)  -- 9 parameters.
+        // Hand-count these: a varargs call accepts any arity, so a miscount
+        // compiles fine and only surfaces as a WrongMethodTypeException at the
+        // first call.
+        createTexture2D$ = handle("bgfx_create_texture_2d",
+                int.class,
+                /*width*/ int.class, /*height*/ int.class, /*hasMips*/ boolean.class,
+                /*numLayers*/ int.class, /*format*/ int.class,
+                /*flags*/ long.class, /*mem*/ long.class,
+                /*pitch*/ int.class, /*samplerFlags*/ long.class);
+        setViewFrameBuffer$ = handle("bgfx_set_view_frame_buffer", void.class, int.class, int.class);
+        destroyProgram$ = handle("bgfx_destroy_program", void.class, int.class);
+        createVertexLayout$ = handle("bgfx_create_vertex_layout", int.class, long.class);
+        setVertexCount$ = handle("bgfx_set_vertex_count", void.class, int.class);
     }
 
     /**
@@ -311,6 +336,132 @@ public final class BgfxNative {
     }
 
     public static void touch(int view) { inv(touch$, view); }
+
+    /** BGFX_DEBUG_* flags. Zero disables everything. */
+    public static void setDebug(int flags) { inv(setDebug$, flags); }
+
+    // ------------------------------------------------------------------ resources
+
+    /**
+     * @param blob a complete bgfx shader chunk, see {@code BgfxShaderBlob}
+     * @return the shader handle, 0xffff when bgfx rejected the chunk
+     */
+    public static int createShader(byte[] blob) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment mem = arena.allocate(blob.length, 8);
+            MemorySegment.copy(blob, 0, mem, ValueLayout.JAVA_BYTE, 0, blob.length);
+            // bgfx_copy takes ownership; the Memory* it returns must outlive us,
+            // and createShader releases it internally.
+            long ref = (long) copy$.invokeExact(mem.address(), blob.length);
+            try {
+                return (int) createShader$.invokeExact(ref);
+            } finally {
+                // createShader consumed the copy on both success and failure.
+            }
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    public static int createProgram(int vertexShader, int fragmentShader, boolean destroyShaders) {
+        try {
+            return (int) createProgram$.invokeExact(vertexShader, fragmentShader, destroyShaders);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * @param flags         BGFX_TEXTURE_* creation flags
+     * @param memory        pointer from {@link #copy}, or 0 for an empty texture
+     * @param pitch         bytes per row
+     * @param samplerFlags  BGFX_SAMPLER_* packed into the high bits
+     */
+    public static int createTexture2D(int width, int height, boolean hasMips, int numLayers,
+                                      int format, long flags, long memory, int pitch,
+                                      long samplerFlags) {
+        try {
+            return (int) createTexture2D$.invokeExact(width, height, hasMips, numLayers,
+                    format, flags, memory, pitch, samplerFlags);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Uploads pixels into a new 2D texture.
+     *
+     * <p>The {@code mem} argument of {@code bgfx_create_texture_2d} is a
+     * {@code bgfx::Memory*} — a refcounted block with a header — not a raw pixel
+     * pointer. Passing pixels directly makes bgfx read the first bytes of the
+     * image as a size field and memmove that many bytes, which segfaults. Route
+     * everything through {@link #copy} so the header is real.
+     *
+     * <p>bgfx takes ownership of the copy.
+     */
+    public static int createTexture2DWithPixels(int width, int height, int format,
+                                                long flags, MemorySegment pixels,
+                                                int size, int pitch, long samplerFlags) {
+        long mem = copy(pixels, size);
+        return createTexture2D(width, height, false, 1, format, flags, mem, pitch, samplerFlags);
+    }
+
+    public static void setViewFrameBuffer(int view, int frameBuffer) {
+        try {
+            setViewFrameBuffer$.invokeExact(view, frameBuffer);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Backbuffer frame handle.
+     *
+     * <p>{@code bgfx_get_render_target} is not exported by this native, but the
+     * value is known: bgfx always returns {@code BGFX_INVALID_HANDLE} (0xffff)
+     * from {@code bgfx_frame} for view 0, so {@code setViewFrameBuffer(0, 0xffff)}
+     * is how you select the backbuffer.
+     */
+    public static int backbufferHandle() {
+        return 0xffff;
+    }
+
+    public static void destroyProgram(int program) {
+        inv(destroyProgram$, program);
+    }
+
+    /**
+     * Creates an empty vertex layout.
+     *
+     * <p>{@code bgfx_submit} requires a layout to be in scope, even for a program
+     * that reads geometry from {@code vertex_id} and binds no vertex buffer.
+     *
+     * <p>{@code BGFXVertexLayout} is 112 bytes: uint32 hash @0, uint16 stride @4,
+     * uint16 offset[18] @6, uint16 attributes[18] @58. (Offsets from the LWJGL
+     * 3.4.3 binding; the struct is larger than a hand count suggests because
+     * {@code BGFX_CONFIG_MAX_VERTEX_ATTRIBUTES} is 18.) Zero attributes and zero
+     * stride is the "no vertex stream" case. Allocate the true size — bgfx reads
+     * the whole struct, so an undersized allocation corrupts the heap.
+     */
+    private static final int VERTEX_LAYOUT_SIZE = 112;
+
+    public static int createEmptyVertexLayout() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment layout = arena.allocate(VERTEX_LAYOUT_SIZE, 8);
+            layout.fill((byte) 0);
+            return (int) createVertexLayout$.invokeExact(layout.address());
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    public static void setVertexCount(int count) {
+        try {
+            setVertexCount$.invokeExact(count);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
 
     public static long copy(MemorySegment src, int size) {
         try {
