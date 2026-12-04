@@ -38,8 +38,6 @@ package dev.thermite.client.bgfx.present;
 public final class BlitShader {
     private BlitShader() {}
 
-    public static final String SAMPLER_NAME = "s_texColor";
-
     /**
      * Full-screen triangle. Vertex ids 0,1,2 map to (0,0), (2,0), (0,2) in the
      * doubled space, i.e. (-1,-1), (3,-1), (-1,3) after the transform, which
@@ -61,6 +59,7 @@ public final class BlitShader {
      * can compute a pattern without sampling anything.
      */
     public static final String VERTEX_MSL = """
+            #include <metal_stdlib>
             using namespace metal;
             struct BlitOut { float4 position [[position]]; float2 uv; };
             vertex BlitOut xlatMtlMain(uint v [[vertex_id]])
@@ -76,28 +75,27 @@ public final class BlitShader {
     /**
      * Procedural test pattern — no texture, no uniforms.
      *
-     * <p>Deliberate: uploading texture data currently segfaults inside bgfx's
-     * Metal layer (see {@code Presenter}), while an empty texture is fine, so
-     * sampling a real texture is not yet usable. Computing the image in the
-     * fragment stage exercises everything that matters for a first visible frame
-     * — program, pipeline state, draw, present — without touching that path.
+     * <p>Texture sampling is currently unusable: a fragment shader that declares
+     * and samples a texture, with a matching sampler entry in the chunk's uniform
+     * table, makes bgfx fail to build the Metal function ("Failed to create
+     * Fragment shader"). The same MSL compiles under {@code xcrun} and loads
+     * under {@code newLibraryWithSource}, so this is bgfx's reflection path, not
+     * Metal. Dropping the sampler from the uniform table makes it compile again,
+     * which points at how bgfx maps texture stages.
      *
-     * <p>The pattern is a coordinate ramp with quadrant tints, so orientation and
-     * UV range are both verifiable by eye: if the image is upside down or the UVs
-     * are wrong, the quadrants land in the wrong corners or the ramp runs the
-     * wrong way.
+     * <p>Until that is resolved, the pattern is computed here. Ramp plus a
+     * quadrant tint makes UV orientation checkable by eye.
      */
     public static final String FRAGMENT_MSL = """
+            #include <metal_stdlib>
             using namespace metal;
             struct BlitIn { float4 position [[position]]; float2 uv; };
             fragment float4 xlatMtlMain(BlitIn in [[stage_in]])
             {
                 float2 uv = in.uv;
-                float3 ramp = float3(uv.x, uv.y, 0.5);
-                // Bright/dark checker over the ramp makes quadrant errors obvious.
                 int2 q = int2(step(0.5, uv));
                 float tint = ((q.x ^ q.y) != 0) ? 0.35 : 0.0;
-                float3 c = clamp(ramp + tint, 0.0, 1.0);
+                float3 c = clamp(float3(uv.x, uv.y, 0.5) + tint, 0.0, 1.0);
                 return float4(c, 1.0);
             }
             """;

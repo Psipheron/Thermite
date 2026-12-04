@@ -184,16 +184,19 @@ public final class BgfxNative {
         // values, so the middle argument must stay int.
         //
         // bgfx_create_texture_2d(width, height, hasMips, numLayers, format, flags,
-        //                        mem, pitch, samplerFlags)  -- 9 parameters.
-        // Hand-count these: a varargs call accepts any arity, so a miscount
-        // compiles fine and only surfaces as a WrongMethodTypeException at the
-        // first call.
+        //                        mem, external)  -- 8 parameters, from bgfx.h.
+        //
+        // There is NO pitch argument. An earlier version of this binding passed
+        // the row pitch in the last slot, but that slot is `_external`, a pointer
+        // for externally-managed textures: bgfx dereferenced the pitch as an
+        // address, which faulted on the render thread. Hand-count these: a
+        // varargs call accepts any arity, so a miscount compiles fine and only
+        // surfaces at the first call.
         createTexture2D$ = handle("bgfx_create_texture_2d",
                 int.class,
                 /*width*/ int.class, /*height*/ int.class, /*hasMips*/ boolean.class,
                 /*numLayers*/ int.class, /*format*/ int.class,
-                /*flags*/ long.class, /*mem*/ long.class,
-                /*pitch*/ int.class, /*samplerFlags*/ long.class);
+                /*flags*/ long.class, /*mem*/ long.class, /*external*/ long.class);
         setViewFrameBuffer$ = handle("bgfx_set_view_frame_buffer", void.class, int.class, int.class);
         destroyProgram$ = handle("bgfx_destroy_program", void.class, int.class);
         createVertexLayout$ = handle("bgfx_create_vertex_layout", int.class, long.class);
@@ -346,7 +349,13 @@ public final class BgfxNative {
      * @param blob a complete bgfx shader chunk, see {@code BgfxShaderBlob}
      * @return the shader handle, 0xffff when bgfx rejected the chunk
      */
+    /** Writes the last chunk handed to bgfx, for offline inspection. */
+    private static byte[] lastBlob;
+
+    public static byte[] lastChunk() { return lastBlob; }
+
     public static int createShader(byte[] blob) {
+        lastBlob = blob;
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment mem = arena.allocate(blob.length, 8);
             MemorySegment.copy(blob, 0, mem, ValueLayout.JAVA_BYTE, 0, blob.length);
@@ -378,11 +387,10 @@ public final class BgfxNative {
      * @param samplerFlags  BGFX_SAMPLER_* packed into the high bits
      */
     public static int createTexture2D(int width, int height, boolean hasMips, int numLayers,
-                                      int format, long flags, long memory, int pitch,
-                                      long samplerFlags) {
+                                      int format, long flags, long memory) {
         try {
             return (int) createTexture2D$.invokeExact(width, height, hasMips, numLayers,
-                    format, flags, memory, pitch, samplerFlags);
+                    format, flags, memory, 0L);
         } catch (Throwable t) {
             throw rethrow(t);
         }
@@ -400,10 +408,14 @@ public final class BgfxNative {
      * <p>bgfx takes ownership of the copy.
      */
     public static int createTexture2DWithPixels(int width, int height, int format,
-                                                long flags, MemorySegment pixels,
-                                                int size, int pitch, long samplerFlags) {
+                                                long flags, MemorySegment pixels, int size) {
         long mem = copy(pixels, size);
-        return createTexture2D(width, height, false, 1, format, flags, mem, pitch, samplerFlags);
+        try {
+            return (int) createTexture2D$.invokeExact(width, height, false, 1,
+                    format, flags, mem, 0L);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
     }
 
     public static void setViewFrameBuffer(int view, int frameBuffer) {

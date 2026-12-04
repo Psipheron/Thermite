@@ -31,15 +31,11 @@ public final class Presenter {
     /** BGFX_TEXTURE_FORMAT_RGBA8 */
     private static final int FORMAT_RGBA8 = BgfxNative.TEXTURE_FORMAT_RGBA8;
 
-    /** BGFX_SAMPLER_U_CLAMP | V_CLAMP | POINT/linear, plus texture flags. */
-    private static final int TEXTURE_FLAGS = 0;
-
     /** Draw path is disabled pending a valid vertex stream; see blit(). */
     private static final boolean DRAW_ENABLED = true;
 
     private static int program = -1;
     private static int layout = -1;
-    private static int sampler;
     private static boolean failed;
 
     private Presenter() {}
@@ -140,8 +136,9 @@ public final class Presenter {
      * exercises the entire chain instead: shader container -> bgfx_create_shader
      * -> create_program -> create_texture_2d -> set_texture -> submit -> frame.
      *
-     * <p>Returns 0 if texture creation is unavailable, in which case the frame
-     * stays a clear colour.
+     * <p>Currently unreferenced by the draw path: sampling fails inside bgfx, so
+     * the present pass computes its image instead. Kept because it exercises
+     * {@code bgfx_create_texture_2d} and will be needed the moment sampling works.
      */
     public static int selfTestTexture() {
         if (selfTestTried) return selfTest;
@@ -169,13 +166,10 @@ public final class Presenter {
             MemorySegment.copy(rgba, 0, pixels, ValueLayout.JAVA_BYTE, 0, rgba.length);
 
             boolean empty = Boolean.getBoolean("thermite.emptyTexture");
-            int t = BgfxNative.createTexture2D(
-                    size, size, false, 1,
-                    FORMAT_RGBA8,
-                    0L,
-                    empty ? 0L : BgfxNative.copy(pixels, rgba.length),
-                    size * 4,
-                    0L);
+            int t = empty
+                    ? BgfxNative.createTexture2D(size, size, false, 1, FORMAT_RGBA8, 0L, 0L)
+                    : BgfxNative.createTexture2DWithPixels(size, size, FORMAT_RGBA8, 0L,
+                            pixels, rgba.length);
 
             if (t == 0xffff) {
                 LOG.error("bgfx rejected the self-test texture");

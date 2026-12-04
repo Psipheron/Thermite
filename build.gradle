@@ -125,7 +125,7 @@ tasks.named('compileClientJava') {
 tasks.matching { it.name == 'runClient' }.configureEach {
 	jvmArgs '--enable-preview'
 	// Bisect hooks, used only when diagnosing the present path.
-	['skipShader', 'skipProgram', 'skipTexture', 'emptyTexture'].each { k ->
+	['skipShader', 'skipProgram', 'skipTexture', 'emptyTexture', 'noSamplerUniform', 'noSamplerParam'].each { k ->
 		if (project.hasProperty(k)) jvmArgs "-Dthermite.${k}=true"
 	}
 }
