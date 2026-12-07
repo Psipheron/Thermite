@@ -55,8 +55,16 @@ public final class Prewarm {
      * backend asserts and aborts on those once a uniform handle exists, so the
      * runtime must skip them; v9 sidecars mark them Vec4 and crash the client.
      * v11: post-effect shaders ({@code post_effect/*.json}) are compiled too.
+     * v12: sidecar-kind 3 (integer, no handle) is now kind 4 (integer-as-Vec4).
+     * The runtime registers a bgfx Vec4 uniform for the member and reinterprets
+     * the std140 bytes as int32s before {@code bgfx_set_uniform}, so GLSL
+     * {@code ivec3} members (terrain's {@code ChunkPosition},
+     * {@code CameraBlockPos}, the fragment's {@code TextureSize}) are now
+     * actually populated. v11 sidecars mark them kind 3 and the runtime
+     * silently skips them — exactly the bug that left the world rendering at
+     * the origin.
      */
-    public static final int CACHE_FORMAT = 12;
+    public static final int CACHE_FORMAT = 13;
 
     public record Job(String label, String asset, boolean vertex, List<String> defines) {}
 
@@ -237,7 +245,7 @@ public final class Prewarm {
      *   repeat:
      *     u16 nameLen
      *     u8[] name             (exact _mtl_u member name)
-     *     u8  kind              0 = Vec4, 1 = Mat4, 2 = Mat3, 3 = integer (no handle)
+     *     u8  kind              0 = Vec4, 1 = Mat4, 2 = Mat3, 4 = integer-as-Vec4
      *     u16 blockOffset       (std140 byte offset inside the source block)
      *     u16 blockLen
      *     u8[] block            (source block name)
@@ -294,27 +302,32 @@ public final class Prewarm {
     }
 
     /**
-     * Sidecar kind for a member: 0 Vec4, 1 Mat4, 2 Mat3, 3 <b>integer</b>.
+     * Sidecar kind for a member: 0 Vec4, 1 Mat4, 2 Mat3, 3 (reserved/unused),
+     * 4 <b>integer-as-Vec4</b>.
      *
-     * <p>Kind 3 exists so the runtime knows <em>not</em> to create a bgfx uniform
-     * for the member. bgfx's Metal backend maps a reflected {@code _mtl_u} member
-     * to a {@code UniformType} in {@code convertMtlType}, which only handles
-     * float/float2/float3/float4, float3x3, float4x4 and int/uint; anything else
-     * hits {@code BX_ASSERT(false, "Unrecognized Mtl Data type")}. That assert is
-     * a process abort, not a warning, and it fires only when a matching uniform
-     * handle was registered — so the crash is caused by us creating the handle,
-     * not by the shader.
+     * <p>Kind 4 is the runtime path for GLSL {@code int}/{@code ivecN}/
+     * {@code uint}/{@code uvecN} members: the runtime registers a bgfx Vec4
+     * uniform for them, but the std140 source bytes are int32s, so the binding
+     * code reinterprets them as float32s before {@code bgfx_set_uniform}. The
+     * shader-side declaration is rewritten to the matching float type by
+     * {@code ShaderCompiler.rewriteIntegerUniformMembers} so the bits are read
+     * back as float and existing {@code float3}/{@code float2} casts still
+     * type-check.
      *
-     * <p>{@code ivec3} is not hypothetical: {@code globals.glsl} declares
-     * {@code ivec3 CameraBlockPos} and {@code chunksection.glsl} declares
-     * {@code ivec3 ChunkPosition}, and both are imported by terrain, glint, lines
-     * and the blur post effect, so every one of those would abort.
+     * <p>Without this kind the world would never draw: the terrain vertex
+     * shader's {@code in.a_position + float3(ChunkPosition - CameraBlockPos) +
+     * CameraOffset} would have both integer terms pinned at zero (the bgfx
+     * Metal backend's original loop would not register any non-Float4/
+     * Mat4/Mat3 member, and the patched bgfx is what lets the runtime reach
+     * it), every chunk would be drawn at the world origin behind the camera,
+     * and {@code float2(_mtl_u.TextureSize)} on the fragment side would read
+     * zero so sampling would clamp to a degenerate mip rect.
      */
     private static int uniformKind(String type) {
         return switch (type) {
             case "mat4" -> 1;
             case "mat3" -> 2;
-            default -> isIntegerType(type) ? 3 : 0;
+            default -> isIntegerType(type) ? 4 : 0;
         };
     }
 

@@ -176,9 +176,68 @@ public final class ShaderCompiler implements AutoCloseable {
     private static String adaptToBgfx(String msl) {
         String out = renameEntryPoint(msl);
         out = renameUniformBlock(out);
+        out = rewriteIntegerUniformMembers(out);
         out = renameVertexAttributes(out);
         out = renumberTextureStages(out);
         return out;
+    }
+
+    /**
+     * Rewrites {@code int}/{@code int2}/{@code int3}/{@code int4} and
+     * {@code uint}/{@code uvecN} member declarations of {@code _mtl_u} to their
+     * float equivalents.
+     *
+     * <p>bgfx's Metal backend only registers a {@code _mtl_u} member whose
+     * type is one of the cases handled in {@code renderer_mtl.cpp}'s uniform
+     * loop (Float4, Float4x4, Float3x3 originally — extended here by a Thermite
+     * patch to also cover Float/Float2/Float3 and the integer vectors). An
+     * {@code int3 CameraBlockPos} or {@code int2 TextureSize} is therefore not
+     * connected to a bgfx uniform, the handle we registered at program build
+     * time is never resolved by name, and the shader reads zero for the slot.
+     * The visible effect is the world rendering at the origin: terrain's vertex
+     * shader is {@code in.a_position + float3(ChunkPosition - CameraBlockPos) +
+     * CameraOffset}, and both integer terms collapse to zero without these
+     * bindings, so every section is drawn at the world origin behind the
+     * camera. {@code float2(_mtl_u.TextureSize)} reads zero on the fragment
+     * side as well, so sampling has the wrong mip rect.
+     *
+     * <p>The fix has two parts. (1) The bgfx dylib is patched to register any
+     * single-/short-vector float (Float/Float2/Float3) as one vec4, and to map
+     * integer vectors to {@code UniformType::Vec4} in {@code convertMtlType}
+     * rather than to {@code UniformType::Sampler}. (2) The runtime reads the
+     * std140 block bytes as int32s and reinterprets them as float32s before
+     * {@code bgfx_set_uniform} (see {@code BgfxRenderPass.bindUniforms}). This
+     * transform is the third leg: it converts the integer declarations in the
+     * shader to float so the shader reads the bits back as float and the
+     * existing {@code float3}/{@code float2} casts and arithmetic still type
+     * check.
+     *
+     * <p>Restricted to the {@code _mtl_u} struct body so that integer locals,
+     * vertex attribute slots ({@code int2 a_texcoord2}) and procedural geometry
+     * counter variables ({@code int i;} in loops) are not touched. The
+     * declaration pattern SPIRV-Cross emits is unambiguous: a single line of
+     * the form {@code \s*<type> <name>;} inside the struct body, with the type
+     * being one of the integer types. Whitespace and trailing semicolon are
+     * preserved exactly.
+     */
+    private static String rewriteIntegerUniformMembers(String msl) {
+        java.util.regex.Pattern struct = java.util.regex.Pattern.compile(
+                "struct\\s+" + UNIFORM_BLOCK_NAME + "\\s*\\{(.*?)\\};",
+                java.util.regex.Pattern.DOTALL);
+        java.util.regex.Matcher sm = struct.matcher(msl);
+        StringBuffer sb = new StringBuffer();
+        while (sm.find()) {
+            String body = sm.group(1);
+            // Each declaration is on its own line. SPIRV-Cross never folds a
+            // struct member declaration onto a line with another statement.
+            String rewritten = body.replaceAll(
+                    "(?m)^(\\s*)(int|uint)([234]?)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*;",
+                    "$1float$3 $4;");
+            sm.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(
+                    "struct " + UNIFORM_BLOCK_NAME + " {" + rewritten + "};"));
+        }
+        sm.appendTail(sb);
+        return sb.toString();
     }
 
     /**

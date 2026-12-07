@@ -521,6 +521,10 @@ public final class BgfxRenderPass implements RenderPass {
                     + (vertexBuffer != null ? " vb" : " procedural")
                     + " tex=" + textures.keySet()
                     + " blocks=" + pendingUniformBlocks.keySet()
+                    + " state=0x" + Long.toHexString(state)
+                    + " view=" + view + " fb=0x" + Integer.toHexString(frameBufferHandle)
+                    + " depth=" + (depthAttachment != null
+                            ? depthAttachment.texture().getLabel() : "null")
                     + " scissor=" + (scissorX < 0 ? "off" : scissorX + "," + scissorY
                             + " " + scissorW + "x" + scissorH));
         }
@@ -577,6 +581,11 @@ public final class BgfxRenderPass implements RenderPass {
             trace.add("drawIndexed idx=" + indexCount + " first=" + firstIndex
                     + " base=" + baseVertex + " prog=" + program.handle()
                     + " tex={" + tex + "}"
+                    + " blocks=" + pendingUniformBlocks.keySet()
+                    + " state=0x" + Long.toHexString(state)
+                    + " view=" + view + " fb=0x" + Integer.toHexString(frameBufferHandle)
+                    + " depth=" + (depthAttachment != null
+                            ? depthAttachment.texture().getLabel() : "null")
                     + " scissor=" + (scissorX < 0 ? "off" : scissorX + "," + scissorY
                             + " " + scissorW + "x" + scissorH));
         }
@@ -788,6 +797,7 @@ public final class BgfxRenderPass implements RenderPass {
                 if (len <= 0) continue;
                 byte[] src = block;
                 String memberName = slotName(m);
+                boolean intAsVec4 = m.kind() == 4;
                 if (!Boolean.getBoolean("thermite.noProjFix")
                         && m.kind() == 1 && "ProjMat".equals(memberName)) {
                     // Only a mat4 (kind 1) is a candidate for the NDC conversion and
@@ -812,8 +822,46 @@ public final class BgfxRenderPass implements RenderPass {
                     // padding/level tail immediately after UPadding.
                     MemorySegment seg = arena.allocate(Math.max(len, 64), 16);
                     seg.fill((byte) 0);
-                    MemorySegment.copy(src, off, seg,
-                            java.lang.foreign.ValueLayout.JAVA_BYTE, 0, len);
+                    if (intAsVec4) {
+                        // Read the std140 source block bytes as int32s and convert
+                        // each to float32 *numerically* before writing into the
+                        // Vec4 uniform slot. Vanilla's Globals.ChunkPosition is
+                        // ivec3, so bytes 0..11 are the chunk origin (chunkX,
+                        // chunkY, chunkZ) and 12..16 are std140 pad. Convert 4
+                        // int32s unconditionally; the pad bytes either land on a
+                        // zero int32 (-> 0.0f) or, for tail members like
+                        // MenuBlurRadius and UseRgss, on the next member's int32
+                        // which is rewritten a few entries later in this same
+                        // loop.
+                        //
+                        // The shader-side declaration is a matching float type
+                        // (ShaderCompiler.rewriteIntegerUniformMembers turns
+                        // ivec3 -> float3 etc.), so the bytes are read back as the
+                        // numeric value the shader arithmetic expects. A naive
+                        // bit-cast (Float.intBitsToFloat) would produce the wrong
+                        // value: int 16 bit-cast to float is 1.7e-44, not 16.0,
+                        // which collapses every chunk back to the world origin.
+                        // Use the platform float-to-int path via the std140
+                        // little-endian bytes.
+                        int n = Math.min(len, 16) / 4;
+                        for (int i = 0; i < n; i++) {
+                            int intBits = ((src[off + i * 4    ] & 0xff)      )
+                                        | ((src[off + i * 4 + 1] & 0xff) <<  8)
+                                        | ((src[off + i * 4 + 2] & 0xff) << 16)
+                                        | ((src[off + i * 4 + 3] & 0xff) << 24);
+                            // Numeric int->float conversion: Java's `(float) intValue`
+                            // converts the integer *value* to the nearest float (not
+                            // a bit-cast). int 16 becomes float 16.0; only very large
+                            // ints lose precision (and the std140 values we handle
+                            // here — chunk origin, camera origin, atlas dimensions,
+                            // menu blur, RGSS flag — are all small enough).
+                            seg.set(java.lang.foreign.ValueLayout.JAVA_FLOAT,
+                                    (long) i * 4, (float) intBits);
+                        }
+                    } else {
+                        MemorySegment.copy(src, off, seg,
+                                java.lang.foreign.ValueLayout.JAVA_BYTE, 0, len);
+                    }
                     BgfxNative.setUniform(m.handle(), seg.address(), vec4s);
                 }
             }

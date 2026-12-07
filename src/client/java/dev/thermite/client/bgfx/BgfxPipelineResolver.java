@@ -46,13 +46,25 @@ public final class BgfxPipelineResolver {
     private static final String RESOURCE_ROOT = "/prewarm/msl/";
 
     /** Must match {@code Prewarm.CACHE_FORMAT}; part of the artifact key. */
-    private static final int CACHE_FORMAT = 12;
+    private static final int CACHE_FORMAT = 13;
 
     /**
-     * Sidecar kind for an integer {@code _mtl_u} member, which gets no bgfx
-     * uniform handle. See {@link #loadUniformLayout} for why.
+     * Sidecar kind for a GLSL integer {@code _mtl_u} member (e.g. terrain's
+     * {@code ivec3 ChunkPosition} or {@code int UseRgss}). The runtime
+     * registers a bgfx Vec4 handle for the member, but the std140 source
+     * bytes are int32s, so {@code BgfxRenderPass.bindUniforms} reinterprets
+     * them as float32s before {@code bgfx_set_uniform}. The matching MSL
+     * declaration is rewritten by
+     * {@code ShaderCompiler.rewriteIntegerUniformMembers}, so the shader
+     * reads back the same bits as float and existing arithmetic still
+     * type-checks. Kind 3 is reserved/unused since v12.
+     *
+     * <p>Without this kind, the terrain vertex shader's
+     * {@code float3(_mtl_u.ChunkPosition - _mtl_u.CameraBlockPos) +
+     * _mtl_u.CameraOffset} would always evaluate to {@code (0,0,0)} and every
+     * chunk would be drawn at the world origin — invisible behind the camera.
      */
-    private static final int KIND_INT = 3;
+    private static final int KIND_INT_AS_VEC4 = 4;
 
     /** A resolved program plus everything a draw needs to bind it. */
     public record Program(
@@ -118,19 +130,21 @@ public final class BgfxPipelineResolver {
          *
          * <p>{@code kind} is the <em>sidecar</em> encoding written by
          * {@code Prewarm#uniformKind}: {@code 0 = Vec4}, {@code 1 = Mat4},
-         * {@code 2 = Mat3}, {@code 3 = integer}. It is deliberately not bgfx's
+         * {@code 2 = Mat3}, {@code 4 = integer-as-Vec4}. It is deliberately not bgfx's
          * {@code UniformType} numbering (where {@code Mat4 == 4}); the two disagree
          * and mixing them up silently truncates every matrix.
          *
          * <p>This is the std140 footprint inside the source block: a vec4 is one
          * 16-byte column, a mat4 is four of them (64), a mat3 is three (48), and an
-         * integer vector is one 16-byte slot (12 bytes padded, never read).
+         * integer vector is one 16-byte slot (12 bytes padded to 16). The runtime
+         * always reads a full Vec4's worth — that is the std140 layout every
+         * member occupies regardless of its declared width.
          */
         int bytes() {
             return switch (kind) {
                 case 1 -> 64; // Mat4
                 case 2 -> 48; // Mat3 (three 16-byte columns in a std140 block)
-                default -> 16; // Vec4 and integer vectors
+                default -> 16; // Vec4 and integer-as-Vec4 (always a full vec4 slot)
             };
         }
 
@@ -149,6 +163,7 @@ public final class BgfxPipelineResolver {
          * mat3 must be passed as {@code _num == 3} (three columns) to be copied at
          * all. No mat3 appears in the current shader corpus, but the two must stay
          * in step with {@link #bytes()} or the upload reads past what we copied.
+         * Integer-as-Vec4 ({@code KIND_INT_AS_VEC4}) is also written as one vec4.
          */
         int setUniformNum() {
             return kind == 2 ? 3 : 1;
@@ -391,27 +406,14 @@ public final class BgfxPipelineResolver {
             b.get(blockBytes2);
             String block = new String(blockBytes2, StandardCharsets.UTF_8);
 
-            if (kind == KIND_INT) {
-                // Integer members are recorded but get no bgfx uniform handle.
-                // bgfx's Metal backend classifies a reflected _mtl_u member in
-                // convertMtlType, which has no case for integer vectors: it
-                // reaches BX_ASSERT(false, "Unrecognized Mtl Data type 0x%04x")
-                // and aborts the process. The assert is only reached when a
-                // matching handle exists, so declining the handle is what keeps
-                // terrain/glint/lines/blur (all of which import ivec3
-                // CameraBlockPos) from crashing. The member still occupies its
-                // bytes in the constant buffer; it is simply never set, which is
-                // the same state as an unbound uniform.
-                //
-                // Consequence: an integer member reads as zero in the shader.
-                // Terrain computes Position + (ChunkPosition - CameraBlockPos),
-                // so with both zero every chunk draws at the world origin. The
-                // real fix is a shader transform (rewrite integer block members
-                // to float vectors and bind them as Vec4), which is separate
-                // from preventing the abort.
-                slots.put(name, new UniformSlot(0, kind, blockOffset, block));
-                continue;
-            }
+            // Kind 4 (integer-as-Vec4) does get a Vec4 handle. The std140 source
+            // bytes are int32s, but the MSL declares the slot as float (rewritten
+            // by ShaderCompiler.rewriteIntegerUniformMembers), so bgfx reflects
+            // it as Float/Float2/Float3/Float4 — depending on the post-rewrite
+            // width — and the patched Metal backend's uniform loop registers it
+            // as one vec4. bindUniforms reinterprets the int32 source bytes as
+            // float32s before bgfx_set_uniform so the bits are read back as the
+            // numeric value the shader expects (e.g. chunkX, chunkY, chunkZ).
             int handle = BgfxNative.createUniform(name, bgfxType(kind), 1);
             if (handle == 0xffff) {
                 LOG.error("bgfx_create_uniform rejected '{}' for {}", name, vshKey);
@@ -467,11 +469,13 @@ public final class BgfxPipelineResolver {
     }
 
     /**
-     * bgfx {@code UniformType} for a sidecar kind: 0 Vec4, 1 Mat4, 2 Mat3.
+     * bgfx {@code UniformType} for a sidecar kind: 0 Vec4, 1 Mat4, 2 Mat3,
+     * 4 integer-as-Vec4.
      *
-     * <p>Kind 3 (integer) never reaches here — {@link #loadUniformLayout} skips
-     * the handle for it, because bgfx's Metal backend cannot classify an integer
-     * vector member and asserts.
+     * <p>Kinds 0 and 4 both map to {@code Vec4}; the distinction lives in the
+     * binding code, not the bgfx type tag. The patched Metal backend maps the
+     * shader-side float types these slots now declare to {@code Vec4} as well,
+     * so the tag agrees with the reflection regardless.
      */
     private static int bgfxType(int kind) {
         return switch (kind) {
