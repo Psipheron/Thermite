@@ -214,6 +214,7 @@ tasks.matching { it.name == 'runClient' }.configureEach {
 	if (project.hasProperty('textureTrace')) jvmArgs "-Dthermite.textureTrace=true"
 	if (project.hasProperty('atlasDump')) jvmArgs "-Dthermite.atlasDump=${project.property('atlasDump')}"
 	if (project.hasProperty("noFlipSpriteY")) jvmArgs "-Dthermite.noFlipSpriteY=true"
+	if (project.hasProperty("bufferTrace")) jvmArgs "-Dthermite.bufferTrace=true"
 }
 
 java {

@@ -197,10 +197,13 @@ public final class BgfxCommandEncoder implements CommandEncoder {
         long offset = slice.offset();
         long length = slice.length();
 
-        if (buffer.staging == null) {
+        // Staging may have been released after an earlier upload; re-acquire it.
+        // Chunk geometry is written once and its CPU copy dropped to keep heap
+        // from scaling with section count, but a section can be rebuilt, which
+        // arrives here again.
+        if (!buffer.prepareWrite()) {
             throw new IllegalStateException(
-                    "buffer '" + buffer + "' was allocated without a CPU copy; "
-                            + "writeToBuffer needs a mapped or staging path");
+                    "buffer '" + buffer + "' cannot provide CPU storage for writeToBuffer");
         }
         if (data.remaining() > length) {
             throw new IllegalArgumentException(
@@ -227,7 +230,7 @@ public final class BgfxCommandEncoder implements CommandEncoder {
     @Override
     public GpuBuffer.MappedView mapBuffer(GpuBufferSlice slice, boolean read, boolean write) {
         BgfxBuffer buffer = (BgfxBuffer) slice.buffer();
-        if (buffer.staging == null) {
+        if (!buffer.prepareWrite()) {
             throw new IllegalStateException("cannot map a buffer allocated without CPU storage");
         }
         ByteBuffer view = buffer.staging.duplicate();

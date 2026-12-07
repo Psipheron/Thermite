@@ -49,6 +49,16 @@ public final class BgfxRenderPass implements RenderPass {
     /** BGFX_DISCARD_* bits. */
     private static final int DISCARD_ALL = 0xff;
 
+    /**
+     * {@code UINT32_MAX} as bgfx's "no upper bound" vertex count.
+     *
+     * <p>{@code bgfx_set_dynamic_vertex_buffer} clamps internally:
+     * {@code min(dvb.m_numVertices - startVertex, numVertices)}. Passing the
+     * maximum therefore means "to the end of the allocation", which is what an
+     * arena range needs when the caller only knows the index count.
+     */
+    private static final int VERTEX_COUNT_UNBOUNDED = 0xffffffff;
+
     private final BgfxDevice device;
     private final Supplier<String> label;
     private final OptionalInt clearColor;
@@ -489,9 +499,11 @@ public final class BgfxRenderPass implements RenderPass {
                 if (tracing()) trace.add("drop draw: vertex upload failed");
                 return;
             }
-            BgfxNative.setDynamicVertexBuffer(0, vertexBuffer.handle,
-                    Math.max(0, firstVertex), vertexCount);
-            vertexBuffer.markUsed();
+            if (vertexBuffer.arenaBacked()) {
+                vertexBuffer.bindArenaVertex(firstVertex, vertexCount, program.vbLayout());
+            } else {
+                vertexBuffer.bindOwnedVertex(firstVertex, vertexCount);
+            }
         } else {
             // Procedural draw: no stream, the shader builds geometry from the
             // vertex id. bgfx's drawPrimitives always starts at vertex 0, so the
@@ -543,7 +555,7 @@ public final class BgfxRenderPass implements RenderPass {
             java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>());
 
     private void flushDraw(int indexCount, int firstIndex, int baseVertex) {
-        if (!bindVertexBuffer(baseVertex)) {
+        if (!bindVertexBuffer(baseVertex, VERTEX_COUNT_UNBOUNDED)) {
             drawsDropped++;
             if (tracing()) trace.add("drop indexed: no usable vertex stream idx=" + indexCount);
             return;
@@ -585,20 +597,20 @@ public final class BgfxRenderPass implements RenderPass {
      * makes every quad draw the first four vertices of the batch — the title
      * wordmark comes out as one stretched quad instead of its letter art.
      */
-    private boolean bindVertexBuffer(int baseVertex) {
+    private boolean bindVertexBuffer(int baseVertex, int numVertices) {
         if (vertexBuffer == null) return false;
         vertexBuffer.uploadVertex(program.vbLayout());
-        // A rejected buffer must skip the draw, not draw with whatever stream is
-        // still bound. Before this guard a failed allocation left the previous
+        // A rejected allocation must skip the draw, not draw with whatever stream
+        // is still bound. Before this guard a failed allocation left the previous
         // pipeline's vertex stream in place, and the index buffer then connected
         // unrelated vertices — which is what spastic polygons actually were.
         if (!vertexBuffer.uploaded || !vertexBuffer.hasHandle()) return false;
-        BgfxNative.setDynamicVertexBuffer(0, vertexBuffer.handle,
-                Math.max(0, baseVertex), 0xffffffff);
-        // Record that this handle has been drawn this frame, so a later rewrite
-        // allocates a new one rather than corrupting the recorded draw.
-        vertexBuffer.markUsed();
-        return true;
+        if (vertexBuffer.arenaBacked()) {
+            // Arena ranges are already positioned; the section's geometry starts
+            // at the range, not at vertex 0 of the slab.
+            return vertexBuffer.bindArenaVertex(baseVertex, numVertices, program.vbLayout());
+        }
+        return vertexBuffer.bindOwnedVertex(baseVertex, numVertices);
     }
 
     /** Uploads and binds the index range; false when there is no index buffer. */
@@ -607,9 +619,7 @@ public final class BgfxRenderPass implements RenderPass {
         boolean index32 = indexType == VertexFormat.IndexType.INT;
         indexBuffer.uploadIndex(index32);
         if (!indexBuffer.uploaded || !indexBuffer.hasHandle()) return false;
-        BgfxNative.setDynamicIndexBuffer(indexBuffer.handle, firstIndex, indexCount);
-        indexBuffer.markUsed();
-        return true;
+        return indexBuffer.bindIndex(firstIndex, indexCount);
     }
 
     /**

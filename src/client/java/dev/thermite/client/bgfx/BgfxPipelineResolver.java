@@ -329,7 +329,8 @@ public final class BgfxPipelineResolver {
     private static Program empty() {
         return new Program(0, -1, Map.of(), 0, List.of(), new VertexLayoutBuilder.VbLayout(
                 new int[0], new int[0], new int[0], new boolean[0], new boolean[0],
-                List.of()), Map.of(), Map.of(), Map.of());
+                List.of(), new int[0], new int[0], new int[0], 0, 0),
+                Map.of(), Map.of(), Map.of());
     }
     // ------------------------------------------------------------------ uniforms
 

@@ -338,6 +338,41 @@ public final class BgfxContext {
 
     private static long framesPresented;
 
+    /**
+     * One vertex arena per distinct pipeline layout, keyed by stride.
+     *
+     * <p>Keyed on stride because a bgfx dynamic vertex buffer carries one layout:
+     * sections drawn with different vertex formats cannot share a slab. In
+     * practice there are one or two strides among the chunk layers, so this map
+     * stays tiny and the slab count stays in the tens.
+     */
+    private static final java.util.Map<Integer, ChunkVertexArena> CHUNK_ARENAS =
+            new java.util.LinkedHashMap<>();
+
+    /** The arena for a layout, created on first use. */
+    static ChunkVertexArena chunkArena(VertexLayoutBuilder.VbLayout layout) {
+        return CHUNK_ARENAS.computeIfAbsent(layout.stride(),
+                s -> new ChunkVertexArena("stride" + s, s));
+    }
+
+    /** Returns a range to whichever arena owns it. */
+    static void freeArenaRange(ChunkVertexArena.Range range) {
+        if (range == null) return;
+        ChunkVertexArena arena = CHUNK_ARENAS.get(range.stride());
+        if (arena != null) arena.free(range);
+    }
+
+    /** Arena occupancy, for the periodic log line. */
+    static String arenaSummary() {
+        if (CHUNK_ARENAS.isEmpty()) return "none";
+        StringBuilder sb = new StringBuilder();
+        for (ChunkVertexArena a : CHUNK_ARENAS.values()) {
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(a);
+        }
+        return sb.toString();
+    }
+
     /** True while a GUI-atlas readback dump is in flight; see {@link #frame()}. */
     private static boolean atlasDumpStarted;
 
@@ -469,14 +504,15 @@ public final class BgfxContext {
             // pipeline that has been skipped so far.
             java.util.Set<String> skipped = BgfxRenderPass.unresolved();
             LOG.info("presented {} frames ({}x{}) numDraw={} numPrims={} drawCallsPeak={} "
-                            + "unresolvedPipelines={} pools={}",
+                            + "unresolvedPipelines={} pools={} {}",
                     framesPresented, backbufferWidth, backbufferHeight, numDraw, numPrims,
                     drawCallsPeak, skipped.size(),
-                    // Live dynamic-buffer and layout occupancy. Exhaustion is silent
+                    // Live dynamic-buffer pool occupancy. Exhaustion is silent
                     // otherwise: bgfx returns an invalid handle and the draw reads a
                     // stale stream, which presents as broken geometry rather than as
-                    // an error. Caps are 4096 per buffer pool and 64 vertex layouts.
-                    java.util.Arrays.toString(BgfxNative.poolStats()));
+                    // an error. Caps are 4096 per pool.
+                    java.util.Arrays.toString(BgfxNative.poolStats()),
+                    arenaSummary());
             for (String p : skipped) {
                 LOG.info("  skipped (no bgfx program): {}", p);
             }

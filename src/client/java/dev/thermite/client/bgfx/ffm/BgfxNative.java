@@ -256,6 +256,7 @@ public final class BgfxNative {
             setInstanceCount$,
             dbgTextClear$, dbgTextPrintf$, requestScreenshot$, readTexture$, blit$,
             beginLayout$, addLayout$, endLayout$,
+            createDynamicVertexBufferCount$, createDynamicIndexBufferCount$,
             createDynamicVertexBufferMem$, createDynamicIndexBufferMem$,
             updateDynamicVertexBuffer$, updateDynamicIndexBuffer$,
             destroyDynamicVertexBuffer$, destroyDynamicIndexBuffer$,
@@ -353,6 +354,17 @@ public final class BgfxNative {
         //                                         uint16_t flags)
         //   bgfx_update_dynamic_vertex_buffer(handle, uint32_t startVertex,
         //                                     const bgfx_memory_t*)
+        //
+        // The count-based form allocates without copying anything. Used for arena
+        // slabs, whose contents are written by a later update: passing a full
+        // zero-filled byte[] instead would copy up to 36 MiB across the FFI
+        // boundary per slab, and bgfx's mem form also floors the vertex count from
+        // the memory size, so a byte length that is not a multiple of the stride
+        // asserts. The count form has neither problem.
+        createDynamicVertexBufferCount$ = handle("bgfx_create_dynamic_vertex_buffer",
+                int.class, int.class, long.class, int.class);
+        createDynamicIndexBufferCount$ = handle("bgfx_create_dynamic_index_buffer",
+                int.class, int.class, int.class);
         createDynamicVertexBufferMem$ = handle("bgfx_create_dynamic_vertex_buffer_mem",
                 int.class, long.class, long.class, int.class);
         createDynamicIndexBufferMem$ = handle("bgfx_create_dynamic_index_buffer_mem",
@@ -869,6 +881,33 @@ public final class BgfxNative {
             int flags = allowResize ? BUFFER_ALLOW_RESIZE : 0;
             return (int) createDynamicVertexBufferMem$.invokeExact(
                     ref, layout.address(), flags);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Creates an empty dynamic vertex buffer of {@code numVertices} vertices.
+     *
+     * <p>No data is copied and no memory blob is built, so this is the right way
+     * to reserve a large slab that will be filled by later updates. It also cannot
+     * trip the "Truncating dynamic vertex buffer update" assert, which the
+     * memory-initialised form reaches whenever the byte length is not a multiple of
+     * the stride.
+     *
+     * @param numVertices capacity in vertices
+     * @param layout      the pipeline's vertex layout
+     * @param allowResize whether bgfx may grow the allocation on a later update
+     */
+    public static int createEmptyDynamicVertexBuffer(int numVertices, int[] attribs,
+                                                     int[] counts, int[] types,
+                                                     boolean[] normalized, boolean[] asInt,
+                                                     boolean allowResize) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment layout = buildLayout(arena, attribs, counts, types, normalized, asInt);
+            int flags = allowResize ? BUFFER_ALLOW_RESIZE : 0;
+            return (int) createDynamicVertexBufferCount$.invokeExact(
+                    numVertices, layout.address(), flags);
         } catch (Throwable t) {
             throw rethrow(t);
         }

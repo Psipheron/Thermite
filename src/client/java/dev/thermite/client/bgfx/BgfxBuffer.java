@@ -8,132 +8,131 @@ import org.slf4j.LoggerFactory;
 import java.nio.ByteBuffer;
 
 /**
- * A bgfx-backed buffer, vertex or index, rewritten in place through bgfx's
- * dynamic buffer API.
+ * A bgfx-backed buffer.
  *
- * <h2>Why dynamic, and not create-per-write</h2>
+ * <h2>Two allocation strategies, chosen by usage</h2>
  *
- * <p>The previous implementation had no update path, so rewriting a buffer meant
- * destroying it and creating a replacement at the next bind. That is fatal under
- * load, for a reason that is easy to miss: {@code bgfx::destroyVertexBuffer} only
- * <em>queues</em> the handle ({@code FreeHandle::queue}), and the queue is drained
- * once per frame in {@code Context::renderThread}. A handle is therefore not
- * reusable for the rest of the frame it was destroyed in. With
- * {@code BGFX_CONFIG_MAX_VERTEX_BUFFERS} at 4096, any frame that re-bound more
- * than 4096 buffers exhausted the pool, {@code createVertexBuffer} returned
- * {@code BGFX_INVALID_HANDLE}, and the draw that followed read whichever stream
- * was last bound — which is exactly what spastic polygons and entity-shaped black
- * holes look like.
+ * <p><b>Chunk vertex buffers</b> ({@code USAGE_VERTEX}) are suballocated from a
+ * shared {@link ChunkVertexArena} rather than owning a bgfx handle. This is not an
+ * optimisation: vanilla creates one vertex buffer per section per layer, and
+ * section count scales with render distance squared, so RD 16 needs ~26,000
+ * buffers against a fixed pool of 4096. Measured 178,286 rejected allocations, and
+ * the terrain that failed to allocate is exactly what stopped drawing. See
+ * {@link ChunkVertexArena} for why slabs rather than one growable buffer.
  *
- * <p>Measured: 117,814 rejected vertex buffers in one session, starting the
- * moment terrain streamed in.
+ * <p><b>Everything else</b> — uniform rings, the shared quad index buffer,
+ * per-section translucent index buffers — owns a dynamic bgfx buffer and updates
+ * it in place. Those are few in number (single digits to low tens) and are
+ * rewritten every frame, which is exactly what a dynamic buffer is for.
  *
- * <h2>The mid-frame overwrite hazard, and how this class avoids it</h2>
+ * <h2>Staging is released after upload</h2>
  *
- * <p>{@code bgfx_update_dynamic_vertex_buffer} is <b>not</b> double-buffered. On
- * Metal, {@code BufferMtl::update} blits the new bytes straight into the existing
- * {@code MTL::Buffer} ({@code m_ptr}) — there is no orphaning. An update is a
- * command that runs before every draw of the frame, so a buffer used as
- * write → draw → write → draw within one frame would have <em>both</em> draws read
- * the final contents.
+ * <p>A buffer that is never mapped and never read back does not need to retain its
+ * CPU copy: chunk geometry is written once and then only referenced. Dropping the
+ * staging array after upload is what keeps Java heap from scaling with section
+ * count. It is reallocated lazily if a later write needs it again, so the
+ * behaviour stays correct either way — only the footprint changes.
  *
- * <p>So an in-place update is only correct if the buffer has not already been
- * drawn this frame. {@link #lastUsedFrame} records the frame a handle was bound
- * for a draw. Once a buffer has been drawn in the current frame, a further write
- * <em>retires the handle and creates a fresh one</em> instead of updating it,
- * which restores ordering. The retired handle is destroyed and freed by bgfx at
- * the next frame boundary, so this costs at most one extra handle per buffer per
- * frame — bounded by the resource set, not by the number of binds.
+ * <h2>Not orphaned: why ordering matters</h2>
+ *
+ * <p>{@code bgfx_update_dynamic_vertex_buffer} does not double-buffer. On Metal,
+ * {@code BufferMtl::update} blits into the existing {@code MTL::Buffer}, and the
+ * update is a command that runs before every draw of the frame. A buffer written,
+ * drawn, rewritten and drawn again in one frame would have <em>both</em> draws read
+ * the final contents. {@link #lastUsedFrame} detects that case and allocates a
+ * fresh buffer instead of updating, which restores ordering.
  *
  * <h2>Handle sentinel</h2>
  *
  * <p>Invalid is {@link BgfxNative#INVALID_HANDLE} ({@code 0xFFFF}), never 0.
- * bgfx's {@code HandleAlloc} hands out {@code 0} first, so 0 is a valid handle and
- * using it as the sentinel rejects the very first buffer created.
+ * bgfx's {@code HandleAlloc} hands out {@code 0} first, so 0 is a valid handle.
  */
 public final class BgfxBuffer extends GpuBuffer {
 
     private static final Logger LOG = LoggerFactory.getLogger("thermite/buffer");
 
+    /** True for buffers whose geometry is chunk vertex data. */
+    private final boolean arenaBacked;
+
     private boolean closed;
 
-    /** bgfx handle; {@link BgfxNative#INVALID_HANDLE} when not yet created. */
+    /** Owned bgfx handle, {@link BgfxNative#INVALID_HANDLE} when arena-backed. */
     int handle = BgfxNative.INVALID_HANDLE;
 
-    /** True when {@link #handle} is an index buffer, false for vertex. */
+    /** Arena range, null for handle-backed buffers. */
+    private ChunkVertexArena.Range range;
+
+    /** True when {@link #handle} is an index buffer; false for vertex / arena. */
     boolean isIndex;
 
     /** 32-bit indices when {@link #isIndex}; fixed at creation. */
     boolean index32;
 
-    /** True once {@link #handle} refers to a live bgfx buffer. */
+    /** True once the buffer has somewhere to live (handle or arena range). */
     boolean uploaded;
 
     /**
-     * {@code BgfxContext.framesPresented()} at the moment this buffer was last
-     * bound for a draw; -1 when never used.
+     * {@code BgfxContext.framesPresented()} when this buffer was last bound for a
+     * draw; -1 when never.
      *
-     * <p>Compared against the current frame in {@link #ensureHandle} to detect
-     * "already drawn this frame", which is what forces a fresh handle rather than
-     * an in-place update. See the class comment.
+     * <p>Used to detect "already drawn this frame", which forces a fresh
+     * allocation rather than an in-place update. See the class comment.
      */
     private long lastUsedFrame = -1;
 
-    /**
-     * True when {@link #staging} holds bytes the GPU has not seen.
-     *
-     * <p>Distinct from {@link #uploaded}: a buffer can have a live handle and no
-     * pending changes, which is the steady state for geometry that is drawn every
-     * frame without being rewritten. {@link #uploadVertex} is called on <em>every</em>
-     * draw, so without this flag every draw would re-upload the whole buffer.
-     */
+    /** True when the CPU copy holds bytes the GPU has not seen. */
     private boolean dirty;
 
-    /** Staging copy of the contents; null for size-only allocations. */
-    final ByteBuffer staging;
+    /** Staging copy; null once released after upload, or never allocated. */
+    ByteBuffer staging;
 
     public BgfxBuffer(int usage, long size, ByteBuffer initial) {
         super(usage, size);
-        // Native byte order is load-bearing, not a micro-optimisation. Vanilla
-        // fills its uniform buffers by writing floats/ints straight into the
-        // ByteBuffer returned by mapBuffer, and relies on that buffer being
-        // nativeOrder — which is what LWJGL hands back from glMapBuffer. A
-        // ByteBuffer.allocateDirect() defaults to BIG_ENDIAN instead, so a
-        // size-only buffer (the dynamic-uniform ring, DynamicTransforms in
-        // particular) would receive every float byte-swapped: 1.0f lands as
-        // 3f 80 00 00, a denormal ~4.6e-41. A ModelViewMat of denormals
-        // collapses every vertex to the origin and ColorModulator of denormals
-        // writes alpha 0, so the draw is submitted (numPrims rises) but
-        // rasterises nothing.
-        //
-        // ByteBuffer.duplicate()/slice() reset the byte order to BIG_ENDIAN
-        // regardless of the parent's order, so the order must be re-applied after
-        // every duplicate — here, and again in BgfxCommandEncoder.mapBuffer where
-        // vanilla receives the view it actually writes floats through.
-        this.staging = (initial != null
+        // Chunk geometry: one buffer per section per layer, thousands live at
+        // once. These must come from the arena or the bgfx pool overflows.
+        this.arenaBacked = (usage & USAGE_VERTEX) != 0;
+        this.staging = allocateStaging(initial, size);
+    }
+
+    /**
+     * Allocates the CPU copy in native byte order.
+     *
+     * <p>Native order is load-bearing, not a micro-optimisation. Vanilla fills
+     * uniform buffers by writing floats straight into the buffer returned by
+     * {@code mapBuffer} and relies on that being nativeOrder, which is what LWJGL
+     * hands back from {@code glMapBuffer}. {@code ByteBuffer.allocateDirect}
+     * defaults to BIG_ENDIAN, so a uniform buffer would receive every float
+     * byte-swapped — 1.0f lands as a denormal, a ModelViewMat of denormals
+     * collapses every vertex to the origin, and the draw is submitted but
+     * rasterises nothing.
+     *
+     * <p>{@code duplicate()}/{@code slice()} reset the order to BIG_ENDIAN
+     * regardless of the parent, so it is re-applied after every duplicate — here
+     * and again in {@code BgfxCommandEncoder.mapBuffer}.
+     */
+    private static ByteBuffer allocateStaging(ByteBuffer initial, long size) {
+        return (initial != null
                 ? initial.duplicate()
                 : ByteBuffer.allocateDirect((int) Math.min(size, Integer.MAX_VALUE - 8)))
                 .order(java.nio.ByteOrder.nativeOrder());
     }
 
-    /** True when this buffer has never had a bgfx handle allocated. */
+    /** True when geometry for this buffer lives in the shared chunk arena. */
+    boolean arenaBacked() { return arenaBacked; }
+
+    /** True when this buffer has somewhere to live. */
     boolean hasHandle() {
-        return handle != BgfxNative.INVALID_HANDLE;
+        return arenaBacked ? range != null : handle != BgfxNative.INVALID_HANDLE;
     }
 
-    /**
-     * Records that the buffer was bound for a draw in the current frame.
-     *
-     * <p>Called from the bind path. A later {@link #invalidate()} then knows an
-     * in-place update would be observed by the already-recorded draw, and has to
-     * allocate instead.
-     */
+    /** Records that the buffer was bound for a draw in the current frame. */
     void markUsed() {
         lastUsedFrame = BgfxContext.framesPresented();
     }
 
-    /** The bytes currently in the staging copy, clamped to the declared size. */
+    /** The bytes in the staging copy, clamped to the declared size. */
     private byte[] stagedBytes() {
+        if (staging == null) return new byte[0];
         byte[] bytes = new byte[(int) Math.min(size(), staging.capacity())];
         ByteBuffer src = staging.duplicate();
         src.clear();
@@ -142,63 +141,110 @@ public final class BgfxBuffer extends GpuBuffer {
         return bytes;
     }
 
+    /** Vertex count, derived from the byte size and the layout stride. */
+    private static int vertexCount(int byteLength, VertexLayoutBuilder.VbLayout layout) {
+        int stride = layout != null ? layout.stride() : 0;
+        return stride > 0 ? byteLength / stride : 0;
+    }
+
     /**
-     * Creates the handle, or updates the existing one, and returns true on
-     * success.
+     * Converts staging bytes from vanilla's vertex packing to bgfx's.
      *
-     * <p>The three cases, in order:
+     * <p>Staging always holds what vanilla wrote, packed at
+     * {@code VertexFormat#getVertexSize}. bgfx reads at its own stride, which
+     * differs whenever an element is padded ({@code Int8x3} is 3 bytes in vanilla,
+     * 4 in bgfx) or skipped ({@code GENERIC} has no bgfx semantic). In those cases
+     * the bytes have to be rewritten per vertex, or bgfx reads every attribute from
+     * the wrong offset and the buffer size no longer divides by its stride — which
+     * asserts inside {@code bgfx_update_dynamic_vertex_buffer} rather than drawing
+     * badly.
      *
-     * <ol>
-     *   <li><b>No handle yet</b> — create. Initial allocation, once per buffer.</li>
-     *   <li><b>Handle exists and has not been drawn this frame</b> — update in
-     *       place. This is the common path and costs no handle.</li>
-     *   <li><b>Handle exists but was already drawn this frame</b> — retire it and
-     *       create a replacement, because an in-place update would be visible to
-     *       the draw that was already recorded. See the class comment.</li>
-     * </ol>
-     *
-     * <p>Vertex buffers need the pipeline layout because bgfx's
-     * {@code create_dynamic_vertex_buffer_mem} takes a {@code VertexLayout}; index
-     * buffers do not.
-     *
-     * @param isIndex  which pool to allocate from. Separate from {@code index32}
-     *                 on purpose: a 16-bit index buffer is an index buffer with
-     *                 {@code index32 == false}, and conflating the two routed
-     *                 every 16-bit index buffer down the vertex path, where it
-     *                 failed for want of a layout. Vanilla's chunk meshes are
-     *                 almost all 16-bit, so that alone stopped terrain drawing.
-     * @param layout   the pipeline's layout, required for vertex buffers
-     * @param index32  whether index data is 32-bit; ignored for vertex buffers
-     * @return true when {@link #handle} is usable
+     * @return the bytes in bgfx's packing
      */
-    private boolean ensureHandle(boolean isIndex, VertexLayoutBuilder.VbLayout layout,
-                                 boolean index32) {
-        if (closed) return false;
+    private byte[] toBgfxPacking(byte[] bytes, VertexLayoutBuilder.VbLayout layout) {
+        if (layout.srcStride() <= 0) return bytes;
+        return layout.repack(bytes);
+    }
 
-        // Steady state: a live handle with nothing changed since the last upload.
-        // This is the overwhelmingly common path (geometry drawn every frame and
-        // written once), so it must not touch bgfx at all.
-        if (hasHandle() && !dirty) return true;
+    /**
+     * Ensures a vertex buffer exists and holds the current bytes.
+     *
+     * <p>Arena-backed buffers take a range on first use and upload into it. The
+     * range is never moved while live, so no draw can observe a stale handle.
+     */
+    void uploadVertex(VertexLayoutBuilder.VbLayout layout) {
+        if (closed) return;
+        if (!dirty && hasHandle()) return;
+        byte[] bytes = stagedBytes();
 
+        if (arenaBacked) {
+            bytes = toBgfxPacking(bytes, layout);
+            int verts = vertexCount(bytes.length, layout);
+            if (verts <= 0) {
+                LOG.error("arena vertex buffer of {} bytes has no whole vertices "
+                        + "(stride {})", bytes.length, layout != null ? layout.stride() : 0);
+                return;
+            }
+            if (range == null) {
+                range = BgfxContext.chunkArena(layout).alloc(verts, layout);
+                if (range == null) {
+                    LOG.error("chunk arena refused {} vertices ({} live across {} slabs)",
+                            verts, BgfxContext.chunkArena(layout).liveVertices(),
+                            BgfxContext.chunkArena(layout).slabCount());
+                    return;
+                }
+                uploaded = true;
+            } else if (range.vertexCount() != verts) {
+                // The mesh was rebuilt at a different size. Release and take a new
+                // range; the old one is reused exactly only if the size recurs.
+                BgfxContext.chunkArena(layout).free(range);
+                range = BgfxContext.chunkArena(layout).alloc(verts, layout);
+                if (range == null) {
+                    uploaded = false;
+                    return;
+                }
+            }
+            BgfxContext.chunkArena(layout).upload(range, bytes);
+            dirty = false;
+            releaseStagingIfSafe();
+            return;
+        }
+
+        ensureHandle(false, layout, false, toBgfxPacking(bytes, layout));
+        if (uploaded) releaseStagingIfSafe();
+    }
+
+    /**
+     * Ensures an index buffer exists and holds the current bytes.
+     *
+     * <p>Updates in place rather than destroy+recreate: translucent sections
+     * re-sort their quads and rewrite the index buffer every time the camera
+     * moves, so recreating per sort would churn the index pool the same way the
+     * old vertex path churned the vertex pool.
+     */
+    void uploadIndex(boolean index32) {
+        if (closed) return;
+        if (!dirty && hasHandle()) return;
+        ensureHandle(true, null, index32, stagedBytes());
+        if (uploaded) releaseStagingIfSafe();
+    }
+
+    /** Creates or updates an owned (non-arena) bgfx buffer. */
+    private void ensureHandle(boolean isIndex, VertexLayoutBuilder.VbLayout layout,
+                              boolean index32, byte[] bytes) {
         boolean alreadyDrawnThisFrame = lastUsedFrame == BgfxContext.framesPresented();
         boolean needFresh = !hasHandle() || alreadyDrawnThisFrame;
 
-        byte[] bytes = stagedBytes();
-
         if (!needFresh) {
-            // Case 2: in-place update, no handle cost.
             if (isIndex) {
                 BgfxNative.updateDynamicIndexBuffer(handle, 0, bytes);
             } else {
                 BgfxNative.updateDynamicVertexBuffer(handle, 0, bytes);
             }
             dirty = false;
-            return true;
+            return;
         }
 
-        // Case 1 or 3. Retire the old handle first; bgfx frees it at the next
-        // frame boundary. The replacement is created immediately so this frame's
-        // remaining draws see the new contents.
         releaseHandle();
         this.isIndex = isIndex;
         this.index32 = index32;
@@ -211,55 +257,63 @@ public final class BgfxBuffer extends GpuBuffer {
                     layout.attribs(), layout.counts(), layout.types(),
                     layout.normalized(), layout.asInt(), true);
         } else {
-            // A vertex buffer with no layout cannot be created: bgfx derives the
-            // stride from it. Reported rather than silently mis-bound.
-            LOG.error("cannot create vertex buffer of {} bytes: no pipeline layout", bytes.length);
-            return false;
+            LOG.error("cannot create vertex buffer of {} bytes: no pipeline layout",
+                    bytes.length);
+            return;
         }
 
         if (created == BgfxNative.INVALID_HANDLE) {
-            LOG.error("bgfx rejected {} buffer of {} bytes "
-                            + "(dynamic pools: {} idx, {} vtx, {} layouts live)",
+            LOG.error("bgfx rejected {} buffer of {} bytes (pools: idx {} vtx {})",
                     isIndex ? "index" : "vertex", bytes.length,
-                    BgfxNative.poolStats()[0], BgfxNative.poolStats()[1],
-                    BgfxNative.poolStats()[3]);
+                    BgfxNative.poolStats()[0], BgfxNative.poolStats()[1]);
             handle = BgfxNative.INVALID_HANDLE;
             uploaded = false;
-            return false;
+            return;
         }
 
         handle = created;
         uploaded = true;
         dirty = false;
-        // A fresh handle has not been drawn yet; clearing this lets the next
-        // write in the same frame take the cheap in-place path if no draw
-        // intervenes.
         lastUsedFrame = -1;
+    }
+
+    /**
+     * Drops the CPU copy once the data is on the GPU.
+     *
+     * <p>Only for buffers nothing will read back. A buffer that is read or mapped
+     * keeps its staging, and one that is written again re-allocates it lazily.
+     */
+    private void releaseStagingIfSafe() {
+        if (staging == null) return;
+        if ((usage() & USAGE_MAP_READ) != 0) return;
+        if ((usage() & USAGE_UNIFORM) != 0) return; // uniform rings are rewritten
+        staging = null;
+    }
+
+    /** Re-allocates staging after a release, when a write arrives. */
+    private void ensureStaging() {
+        if (staging == null) {
+            staging = allocateStaging(null, size());
+        }
+    }
+
+    /** True when a write can be staged; reallocates if it was released. */
+    boolean prepareWrite() {
+        if (closed) return false;
+        ensureStaging();
         return true;
     }
 
-    /**
-     * Ensures a vertex handle exists and matches {@code layout}.
-     *
-     * @return true when {@link #handle} is usable
-     */
-    void uploadVertex(VertexLayoutBuilder.VbLayout layout) {
-        if (closed) return;
-        ensureHandle(false, layout, false);
-    }
-
-    /**
-     * Ensures an index handle exists.
-     *
-     * @param index32 whether the staged data is 32-bit indices
-     */
-    void uploadIndex(boolean index32) {
-        if (closed) return;
-        ensureHandle(true, null, index32);
-    }
-
-    /** Destroys the current bgfx handle, if any. bgfx frees it next frame. */
+    /** Destroys the owned handle or returns the arena range. */
     private void releaseHandle() {
+        if (arenaBacked) {
+            if (range != null) {
+                BgfxContext.freeArenaRange(range);
+                range = null;
+                uploaded = false;
+            }
+            return;
+        }
         if (handle == BgfxNative.INVALID_HANDLE) return;
         if (isIndex) {
             BgfxNative.destroyDynamicIndexBuffer(handle);
@@ -270,14 +324,41 @@ public final class BgfxBuffer extends GpuBuffer {
         uploaded = false;
     }
 
+    /** Binds this buffer as an index buffer. */
+    boolean bindIndex(int firstIndex, int indexCount) {
+        if (!hasHandle() || handle == BgfxNative.INVALID_HANDLE) return false;
+        BgfxNative.setDynamicIndexBuffer(handle, firstIndex, indexCount);
+        markUsed();
+        return true;
+    }
+
     /**
-     * Marks the contents dirty, so the next bind pushes them to the GPU.
+     * Binds this buffer as an arena-backed vertex stream.
      *
-     * <p>Deliberately does not touch the handle: the next
-     * {@link #ensureHandle} decides between an in-place update and a fresh
-     * handle, depending on whether a draw has already consumed this buffer this
-     * frame.
+     * <p>{@code baseVertex} is the draw's own base (vanilla's
+     * {@code drawIndexed}'s base vertex, or {@code draw}'s first vertex) and is
+     * <b>relative to this buffer's data</b>. bgfx's start argument is relative to
+     * the dynamic buffer, so the range's start has to be added to it here — passing
+     * {@code range.startVertex()} alone makes every draw in a packed batch read the
+     * batch's leading vertices, which is exactly the duplicated-GUI symptom.
      */
+    boolean bindArenaVertex(int baseVertex, int vertexCount, VertexLayoutBuilder.VbLayout layout) {
+        if (range == null) return false;
+        boolean ok = BgfxContext.chunkArena(layout).bind(0, range,
+                range.startVertex() + Math.max(0, baseVertex), vertexCount);
+        if (ok) markUsed();
+        return ok;
+    }
+
+    /** Binds this buffer as an owned vertex stream. */
+    boolean bindOwnedVertex(int baseVertex, int vertexCount) {
+        if (handle == BgfxNative.INVALID_HANDLE) return false;
+        BgfxNative.setDynamicVertexBuffer(0, handle, Math.max(0, baseVertex), vertexCount);
+        markUsed();
+        return true;
+    }
+
+    /** Marks the contents dirty, so the next upload pushes them to the GPU. */
     void invalidate() {
         dirty = true;
     }
@@ -287,6 +368,7 @@ public final class BgfxBuffer extends GpuBuffer {
         if (closed) return;
         closed = true;
         releaseHandle();
+        staging = null;
     }
 
     @Override
