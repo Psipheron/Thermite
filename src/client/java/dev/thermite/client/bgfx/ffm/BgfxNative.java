@@ -170,6 +170,45 @@ public final class BgfxNative {
     /** Number of entries in {@code Stats::numPrims}. */
     public static final int STATS_NUM_PRIMS_LEN = 5;
 
+    /**
+     * {@code numDrawCallsPeak} — the highest number of draw+compute calls
+     * requested in a single frame so far, before any were dropped.
+     *
+     * <p>Offset 88: nine {@code int64_t} counters (72 bytes), then
+     * {@code numDraw} (72), {@code numCompute} (76), {@code numBlit} (80),
+     * {@code numBlitRepack} (84), this (88). Differs from {@code numDraw} in that
+     * it records peak demand rather than the most recent frame, so it survives a
+     * frame that happens to draw nothing and is the number to size
+     * {@code Init::Limits::numDrawCalls} against.
+     */
+    public static final int STATS_OFF_NUM_DRAW_CALLS_PEAK = 88;
+
+    /**
+     * Live pool occupancy: {@code numDynamicIndexBuffers} (100),
+     * {@code numDynamicVertexBuffers} (102), {@code numFrameBuffers} (104),
+     * {@code numVertexLayouts} (106). All {@code uint16_t}, following the three
+     * {@code uint32_t} counters above.
+     *
+     * <p>Worth logging because exhaustion does not announce itself. When a pool
+     * runs out, {@code bgfx_create_*_buffer} returns
+     * {@code BGFX_INVALID_HANDLE} and the symptom is garbage geometry from a
+     * stale stream, not an error. Watching occupancy turns that into a number.
+     */
+    public static final int STATS_OFF_NUM_DYNAMIC_INDEX_BUFFERS = 100;
+    public static final int STATS_OFF_NUM_DYNAMIC_VERTEX_BUFFERS = 102;
+    public static final int STATS_OFF_NUM_FRAME_BUFFERS = 104;
+    public static final int STATS_OFF_NUM_VERTEX_LAYOUTS = 106;
+
+    /**
+     * {@code bgfx::kInvalidHandle} — {@code UINT16_MAX}.
+     *
+     * <p>Not 0. Handle 0 is the <em>first valid handle</em>: {@code HandleAlloc}
+     * seeds its dense array with {@code 0..max-1} and hands them out in order, so
+     * treating 0 as "no handle" silently rejects the very first buffer or texture
+     * ever created.
+     */
+    public static final int INVALID_HANDLE = 0xffff;
+
     // ------------------------------------------------------------------ loading
 
     private static final Linker LINKER = Linker.nativeLinker();
@@ -216,8 +255,11 @@ public final class BgfxNative {
             getRenderTarget$, destroyProgram$, createVertexLayout$, setVertexCount$,
             setInstanceCount$,
             dbgTextClear$, dbgTextPrintf$, requestScreenshot$, readTexture$, blit$,
-            beginLayout$, addLayout$, endLayout$, createVertexBuffer$,
-            createIndexBuffer$, destroyVertexBuffer$, destroyIndexBuffer$,
+            beginLayout$, addLayout$, endLayout$,
+            createDynamicVertexBufferMem$, createDynamicIndexBufferMem$,
+            updateDynamicVertexBuffer$, updateDynamicIndexBuffer$,
+            destroyDynamicVertexBuffer$, destroyDynamicIndexBuffer$,
+            setDynamicVertexBuffer$, setDynamicIndexBuffer$,
             updateTexture2D$, destroyTexture$, makeRef$,
             createFrameBufferFromHandles$, createFrameBufferFromAttachment$,
             destroyFrameBuffer$;
@@ -300,12 +342,35 @@ public final class BgfxNative {
                 long.class, long.class, int.class, int.class, int.class,
                 boolean.class, boolean.class);
         endLayout$ = handle("bgfx_vertex_layout_end", void.class, long.class);
-        createVertexBuffer$ = handle("bgfx_create_vertex_buffer",
+        // Dynamic buffers. These are the reason a chunk buffer can be written more
+        // than once without allocating a second handle: an update writes in place
+        // into the existing allocation instead of create+destroy.
+        //
+        // Signatures from bgfx's c99 header rather than the C++ overloads, because
+        // the exported symbols are the C ones:
+        //   bgfx_create_dynamic_vertex_buffer_mem(const bgfx_memory_t*,
+        //                                         const bgfx_vertex_layout_t*,
+        //                                         uint16_t flags)
+        //   bgfx_update_dynamic_vertex_buffer(handle, uint32_t startVertex,
+        //                                     const bgfx_memory_t*)
+        createDynamicVertexBufferMem$ = handle("bgfx_create_dynamic_vertex_buffer_mem",
                 int.class, long.class, long.class, int.class);
-        createIndexBuffer$ = handle("bgfx_create_index_buffer",
+        createDynamicIndexBufferMem$ = handle("bgfx_create_dynamic_index_buffer_mem",
                 int.class, long.class, int.class);
-        destroyVertexBuffer$ = handle("bgfx_destroy_vertex_buffer", void.class, int.class);
-        destroyIndexBuffer$ = handle("bgfx_destroy_index_buffer", void.class, int.class);
+        updateDynamicVertexBuffer$ = handle("bgfx_update_dynamic_vertex_buffer",
+                void.class, int.class, int.class, long.class);
+        updateDynamicIndexBuffer$ = handle("bgfx_update_dynamic_index_buffer",
+                void.class, int.class, int.class, long.class);
+        destroyDynamicVertexBuffer$ = handle("bgfx_destroy_dynamic_vertex_buffer",
+                void.class, int.class);
+        destroyDynamicIndexBuffer$ = handle("bgfx_destroy_dynamic_index_buffer",
+                void.class, int.class);
+        // bgfx_set_dynamic_vertex_buffer(uint8 stream, handle, uint32 startVertex,
+        //                                uint32 numVertices)
+        setDynamicVertexBuffer$ = handle("bgfx_set_dynamic_vertex_buffer",
+                void.class, int.class, int.class, int.class, int.class);
+        setDynamicIndexBuffer$ = handle("bgfx_set_dynamic_index_buffer",
+                void.class, int.class, int.class, int.class);
         // bgfx_update_texture_2d(handle, layer, mip, x, y, width, height, mem, pitch)
         updateTexture2D$ = handle("bgfx_update_texture_2d", void.class,
                 int.class, int.class, int.class, int.class, int.class,
@@ -725,9 +790,9 @@ public final class BgfxNative {
      * <p>{@code BGFXVertexLayout} is 112 bytes. Rather than reimplement bgfx's
      * attribute packing — type, normalisation and count share a uint16 bitfield —
      * this calls {@code bgfx_vertex_layout_begin/add/end}, which take the struct by
-     * pointer and fill it in. The attributes are then kept so
-     * {@link #createVertexBuffer} can rebuild an identical layout; bgfx wants a
-     * pointer to the struct, not a handle.
+     * pointer and fill it in. Dynamic vertex buffers are created with a rebuilt
+     * layout via {@code buildLayout}; bgfx wants a pointer to the struct, not a
+     * handle.
      *
      * <p>{@code asInt} is the sixth argument of {@code bgfx_vertex_layout_add} and
      * is not optional: bgfx packs it into bit 8 of the attribute word, and the
@@ -740,11 +805,6 @@ public final class BgfxNative {
                                          boolean[] normalized, boolean[] asInt) {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment layout = buildLayout(arena, attribs, counts, types, normalized, asInt);
-            lastAttribs = attribs;
-            lastCounts = counts;
-            lastTypes = types;
-            lastNormalized = normalized;
-            lastAsInt = asInt;
             return (int) createVertexLayout$.invokeExact(layout.address());
         } catch (Throwable t) {
             throw rethrow(t);
@@ -769,74 +829,153 @@ public final class BgfxNative {
         return layout;
     }
 
-    private static int[] lastAttribs = {};
-    private static int[] lastCounts = {};
-    private static int[] lastTypes = {};
-    private static boolean[] lastNormalized = {};
-    private static boolean[] lastAsInt = {};
+    /**
+     * {@code BGFX_BUFFER_INDEX32} — declares a 32-bit index buffer.
+     *
+     * <p>0x1000, from bgfx's {@code defines.h}. An earlier value here was 0x0002,
+     * which is not a buffer flag at all (0x2 is {@code BGFX_DEBUG_IFH}); bgfx
+     * therefore read every buffer as 16-bit indices and a 32-bit index buffer
+     * produced garbage geometry rather than an error.
+     */
+    public static final int BUFFER_INDEX32 = 0x1000;
 
     /**
-     * Uploads vertices into a new static vertex buffer, reusing the layout last
-     * passed to {@link #createVertexLayout}.
-     *
-     * @deprecated the layout is global mutable state, so this is only correct when
-     *             exactly one pipeline exists. Use
-     *             {@link #createVertexBuffer(byte[], int[], int[], int[], boolean[], boolean[])}
-     *             which takes the layout explicitly.
+     * {@code BGFX_BUFFER_ALLOW_RESIZE} — lets {@code update_dynamic_*} grow the
+     * allocation when the new data is larger than the current size.
      */
-    @Deprecated
-    public static int createVertexBuffer(byte[] bytes) {
-        return createVertexBuffer(bytes, lastAttribs, lastCounts, lastTypes,
-                lastNormalized, lastAsInt);
-    }
+    public static final int BUFFER_ALLOW_RESIZE = 0x0800;
 
     /**
-     * Uploads vertices into a new static vertex buffer under an explicit layout.
+     * Creates a dynamic vertex buffer initialised with {@code bytes}.
      *
-     * <p>The layout must be passed in rather than remembered: bgfx's
-     * {@code create_vertex_buffer} takes a pointer to a {@code VertexLayout}
-     * struct, and this build has no way to read one back from a handle. Since a
-     * program (and therefore a layout) is created once and cached, "the last
-     * layout created" is whatever pipeline happened to be resolved most recently
-     * — arbitrary by the time a buffer is uploaded.
+     * <p>Dynamic buffers are the fix for handle exhaustion: the buffer is created
+     * once and rewritten with {@link #updateDynamicVertexBuffer}, so a per-frame
+     * re-upload costs no handle. The static {@code create_vertex_buffer} path
+     * cannot do this — rewriting meant destroy+create, and bgfx only releases a
+     * destroyed handle at the next frame boundary, so a frame that re-uploaded
+     * more than {@code BGFX_CONFIG_MAX_VERTEX_BUFFERS} (4096) buffers exhausted
+     * the pool and got {@code BGFX_INVALID_HANDLE} back.
+     *
+     * @param layout the pipeline's vertex layout, built by {@code buildLayout}
      */
-    public static int createVertexBuffer(byte[] bytes, int[] attribs, int[] counts,
-                                         int[] types, boolean[] normalized, boolean[] asInt) {
+    public static int createDynamicVertexBuffer(byte[] bytes, int[] attribs, int[] counts,
+                                                int[] types, boolean[] normalized,
+                                                boolean[] asInt, boolean allowResize) {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment mem = arena.allocate(bytes.length, 8);
             MemorySegment.copy(bytes, 0, mem, ValueLayout.JAVA_BYTE, 0, bytes.length);
             long ref = (long) copy$.invokeExact(mem.address(), bytes.length);
             MemorySegment layout = buildLayout(arena, attribs, counts, types, normalized, asInt);
-            return (int) createVertexBuffer$.invokeExact(ref, layout.address(), 0);
+            int flags = allowResize ? BUFFER_ALLOW_RESIZE : 0;
+            return (int) createDynamicVertexBufferMem$.invokeExact(
+                    ref, layout.address(), flags);
         } catch (Throwable t) {
             throw rethrow(t);
         }
     }
 
     /**
-     * Uploads indices into a new static index buffer.
+     * Creates a dynamic index buffer initialised with {@code bytes}.
      *
-     * <p>{@code _flags} selects the index width: {@code BGFX_BUFFER_INDEX32} for
-     * 32-bit, 0 for 16-bit. Getting this wrong is silent corruption, because bgfx
-     * reads the bytes as the declared width.
+     * @param index32 true for 32-bit indices; sets {@link #BUFFER_INDEX32}
      */
-    public static int createIndexBuffer(byte[] bytes, boolean index32) {
+    public static int createDynamicIndexBuffer(byte[] bytes, boolean index32,
+                                               boolean allowResize) {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment mem = arena.allocate(bytes.length, 8);
             MemorySegment.copy(bytes, 0, mem, ValueLayout.JAVA_BYTE, 0, bytes.length);
             long ref = (long) copy$.invokeExact(mem.address(), bytes.length);
-            return (int) createIndexBuffer$.invokeExact(ref, index32 ? BUFFER_INDEX32 : 0);
+            int flags = (index32 ? BUFFER_INDEX32 : 0)
+                    | (allowResize ? BUFFER_ALLOW_RESIZE : 0);
+            return (int) createDynamicIndexBufferMem$.invokeExact(ref, flags);
         } catch (Throwable t) {
             throw rethrow(t);
         }
     }
 
-    /** {@code BGFX_BUFFER_INDEX32} — declares a 32-bit index buffer. */
-    public static final int BUFFER_INDEX32 = 0x0002;
+    /**
+     * Rewrites a dynamic vertex buffer in place.
+     *
+     * <p>Not orphaned: bgfx's Metal backend ({@code BufferMtl::update}) blits the
+     * new bytes straight into the existing {@code MTL::Buffer} without allocating
+     * a replacement. So if one buffer is written, drawn, written again and drawn
+     * again within a single frame, both draws see the <em>final</em> contents —
+     * the update is a command in the same buffer that executes before every draw
+     * of the frame. Callers must not rely on write-then-draw ordering for a buffer
+     * they rewrite in the same frame; give each such use its own buffer, or stage
+     * the data into a transient buffer instead.
+     *
+     * @param startVertex first vertex to overwrite
+     */
+    public static void updateDynamicVertexBuffer(int handle, int startVertex, byte[] bytes) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment mem = arena.allocate(Math.max(1, bytes.length), 8);
+            if (bytes.length > 0) {
+                MemorySegment.copy(bytes, 0, mem, ValueLayout.JAVA_BYTE, 0, bytes.length);
+            }
+            long ref = (long) copy$.invokeExact(mem.address(), bytes.length);
+            updateDynamicVertexBuffer$.invokeExact(handle, startVertex, ref);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
 
-    public static void destroyVertexBuffer(int handle) { inv(destroyVertexBuffer$, handle); }
+    /** Rewrites a dynamic index buffer in place; see {@link #updateDynamicVertexBuffer}. */
+    public static void updateDynamicIndexBuffer(int handle, int startIndex, byte[] bytes) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment mem = arena.allocate(Math.max(1, bytes.length), 8);
+            if (bytes.length > 0) {
+                MemorySegment.copy(bytes, 0, mem, ValueLayout.JAVA_BYTE, 0, bytes.length);
+            }
+            long ref = (long) copy$.invokeExact(mem.address(), bytes.length);
+            updateDynamicIndexBuffer$.invokeExact(handle, startIndex, ref);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
 
-    public static void destroyIndexBuffer(int handle) { inv(destroyIndexBuffer$, handle); }
+    public static void destroyDynamicVertexBuffer(int handle) {
+        inv(destroyDynamicVertexBuffer$, handle);
+    }
+
+    public static void destroyDynamicIndexBuffer(int handle) {
+        inv(destroyDynamicIndexBuffer$, handle);
+    }
+
+    /** Binds a dynamic vertex buffer for the next submit. */
+    public static void setDynamicVertexBuffer(int stream, int handle, int startVertex,
+                                              int numVertices) {
+        inv(setDynamicVertexBuffer$, stream, handle, startVertex, numVertices);
+    }
+
+    /** Binds a dynamic index buffer for the next submit. */
+    public static void setDynamicIndexBuffer(int handle, int firstIndex, int numIndices) {
+        inv(setDynamicIndexBuffer$, handle, firstIndex, numIndices);
+    }
+
+    /**
+     * Reads the live pool occupancy from {@code bgfx_get_stats}.
+     *
+     * <p>Returns {@code {dynamicIndex, dynamicVertex, frameBuffers, vertexLayouts}}.
+     * Each has a hard cap (4096 for the buffer pools, 64 for vertex layouts); a
+     * value at the cap means the next allocation returns
+     * {@code BGFX_INVALID_HANDLE} and draws start reading stale streams.
+     */
+    public static int[] poolStats() {
+        try {
+            long stats = (long) getStats$.invokeExact();
+            if (stats == 0) return new int[]{0, 0, 0, 0};
+            MemorySegment st = MemorySegment.ofAddress(stats).reinterpret(STATS_SIZE);
+            return new int[]{
+                    st.get(ValueLayout.JAVA_SHORT, STATS_OFF_NUM_DYNAMIC_INDEX_BUFFERS) & 0xffff,
+                    st.get(ValueLayout.JAVA_SHORT, STATS_OFF_NUM_DYNAMIC_VERTEX_BUFFERS) & 0xffff,
+                    st.get(ValueLayout.JAVA_SHORT, STATS_OFF_NUM_FRAME_BUFFERS) & 0xffff,
+                    st.get(ValueLayout.JAVA_SHORT, STATS_OFF_NUM_VERTEX_LAYOUTS) & 0xffff,
+            };
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
 
     public static void destroyTexture(int handle) { inv(destroyTexture$, handle); }
 
@@ -1152,6 +1291,9 @@ public final class BgfxNative {
             System.err.printf("atlas dump: write failed: %s%n", e);
         }
     }
+
+    /** bgfx handle count for a pool at or above which we warn; see {@link #poolStats}. */
+    public static final int POOL_STAT_SIZE = 512;
 
     public static void setInstanceCount(int count) {
         try {

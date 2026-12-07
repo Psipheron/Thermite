@@ -448,10 +448,13 @@ public final class BgfxContext {
             long stats = BgfxNative.stats();
             int numDraw = 0;
             int numPrims = 0;
+            int drawCallsPeak = 0;
             if (stats != 0) {
                 MemorySegment st = MemorySegment.ofAddress(stats)
                         .reinterpret(BgfxNative.STATS_SIZE);
                 numDraw = st.get(ValueLayout.JAVA_INT, BgfxNative.STATS_OFF_NUM_DRAW);
+                drawCallsPeak = st.get(ValueLayout.JAVA_INT,
+                        BgfxNative.STATS_OFF_NUM_DRAW_CALLS_PEAK);
                 // numPrims is per-topology (tri list, tri strip, line list, line
                 // strip, point list). Sum them: reading only [0] reports 0 for a
                 // frame whose geometry was submitted as strips.
@@ -465,9 +468,15 @@ public final class BgfxContext {
             // accumulated set is printed here instead: one line per distinct
             // pipeline that has been skipped so far.
             java.util.Set<String> skipped = BgfxRenderPass.unresolved();
-            LOG.info("presented {} frames ({}x{}) numDraw={} numPrims={} unresolvedPipelines={}",
+            LOG.info("presented {} frames ({}x{}) numDraw={} numPrims={} drawCallsPeak={} "
+                            + "unresolvedPipelines={} pools={}",
                     framesPresented, backbufferWidth, backbufferHeight, numDraw, numPrims,
-                    skipped.size());
+                    drawCallsPeak, skipped.size(),
+                    // Live dynamic-buffer and layout occupancy. Exhaustion is silent
+                    // otherwise: bgfx returns an invalid handle and the draw reads a
+                    // stale stream, which presents as broken geometry rather than as
+                    // an error. Caps are 4096 per buffer pool and 64 vertex layouts.
+                    java.util.Arrays.toString(BgfxNative.poolStats()));
             for (String p : skipped) {
                 LOG.info("  skipped (no bgfx program): {}", p);
             }

@@ -482,13 +482,16 @@ public final class BgfxRenderPass implements RenderPass {
 
         if (vertexBuffer != null) {
             vertexBuffer.uploadVertex(program.vbLayout());
-            if (!vertexBuffer.uploaded) {
+            if (!vertexBuffer.uploaded || !vertexBuffer.hasHandle()) {
+                // Same guard as bindVertexBuffer: a rejected allocation must drop
+                // the draw rather than leave a stale stream bound.
                 drawsDropped++;
                 if (tracing()) trace.add("drop draw: vertex upload failed");
                 return;
             }
-            BgfxNative.setVertexBuffer(0, vertexBuffer.handle,
+            BgfxNative.setDynamicVertexBuffer(0, vertexBuffer.handle,
                     Math.max(0, firstVertex), vertexCount);
+            vertexBuffer.markUsed();
         } else {
             // Procedural draw: no stream, the shader builds geometry from the
             // vertex id. bgfx's drawPrimitives always starts at vertex 0, so the
@@ -585,9 +588,16 @@ public final class BgfxRenderPass implements RenderPass {
     private boolean bindVertexBuffer(int baseVertex) {
         if (vertexBuffer == null) return false;
         vertexBuffer.uploadVertex(program.vbLayout());
-        if (!vertexBuffer.uploaded) return false;
-        BgfxNative.setVertexBuffer(0, vertexBuffer.handle,
+        // A rejected buffer must skip the draw, not draw with whatever stream is
+        // still bound. Before this guard a failed allocation left the previous
+        // pipeline's vertex stream in place, and the index buffer then connected
+        // unrelated vertices — which is what spastic polygons actually were.
+        if (!vertexBuffer.uploaded || !vertexBuffer.hasHandle()) return false;
+        BgfxNative.setDynamicVertexBuffer(0, vertexBuffer.handle,
                 Math.max(0, baseVertex), 0xffffffff);
+        // Record that this handle has been drawn this frame, so a later rewrite
+        // allocates a new one rather than corrupting the recorded draw.
+        vertexBuffer.markUsed();
         return true;
     }
 
@@ -596,8 +606,9 @@ public final class BgfxRenderPass implements RenderPass {
         if (indexBuffer == null) return false;
         boolean index32 = indexType == VertexFormat.IndexType.INT;
         indexBuffer.uploadIndex(index32);
-        if (!indexBuffer.uploaded) return false;
-        BgfxNative.setIndexBuffer(indexBuffer.handle, firstIndex, indexCount);
+        if (!indexBuffer.uploaded || !indexBuffer.hasHandle()) return false;
+        BgfxNative.setDynamicIndexBuffer(indexBuffer.handle, firstIndex, indexCount);
+        indexBuffer.markUsed();
         return true;
     }
 

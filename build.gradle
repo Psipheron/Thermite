@@ -181,6 +181,12 @@ tasks.named('compileClientJava') {
 
 tasks.matching { it.name == 'runClient' }.configureEach {
 	jvmArgs '--enable-preview'
+	// Boot straight into a world, e.g. -PquickPlay="New World". Vanilla's
+	// --quickPlaySingleplayer skips the menus, which is the only way to get
+	// repeatable chunk-render measurements without driving the GUI by hand.
+	if (project.hasProperty('quickPlay')) {
+		args '--quickPlaySingleplayer', project.property('quickPlay').toString()
+	}
 	// The JBR 21 C2 compiler crashes intermittently on this class hierarchy
 	// (DebugInformationRecorder::serialize_scope_values). C1-only is slower but
 	// deterministic, which matters far more when reading logs.
