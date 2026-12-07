@@ -61,7 +61,74 @@ public final class GlslPrep {
         this.includes = Map.copyOf(includes);
     }
 
-    public Result transform(String source, int glslVersion) {
+    /**
+     * Assigns an explicit {@code layout(location = N)} to inter-stage varyings,
+     * keyed off a hash of the varying's name: vertex {@code out} declarations and
+     * fragment {@code in} declarations, and nothing else.
+     *
+     * <p>This exists because of how the two linking models differ. Vanilla's GLSL
+     * pairs varyings <em>by name</em>: a vertex shader may declare
+     * {@code out float fAnimationProgress; out vec2 texCoord0;} in that order,
+     * while its fragment shader declares only {@code in vec2 texCoord0;}. GL
+     * matches them by identifier, so the fragment stage simply reads the vertex
+     * stage's second output.
+     *
+     * <p>SPIR-V (and therefore Metal) links by <em>location</em>. glslang numbers
+     * vertex outputs in declaration order and fragment inputs in declaration
+     * order independently, so with the example above the vertex stage writes
+     * {@code texCoord0} to {@code location 1} while the fragment stage reads
+     * {@code location 0} — which holds a {@code float}. Metal rejects the pairing
+     * outright ("Fragment input(s) 'user(locn0)' mismatching vertex shader output
+     * type(s) or not written by vertex shader") and bgfx then skips every draw
+     * using the program.
+     *
+     * <p>That is not a corner case: {@code animate_sprite_blit} is how vanilla
+     * fills the GUI <em>and every sprite atlas</em>, so a rejected pairing leaves
+     * the whole atlas black and every button, sprite and panorama drawn from it
+     * renders black — while standalone textures uploaded directly still appear.
+     *
+     * <p>Naming the location from a hash of the identifier rather than from
+     * declaration order makes the assignment independent of which varyings a
+     * given stage happens to declare, so any vertex/fragment pair that agrees on
+     * names agrees on locations.
+     *
+     * <p>Vertex-stage {@code in}s are deliberately <em>not</em> touched: those are
+     * vertex attributes, whose locations bgfx derives from the shader and then
+     * pairs with its own {@code VertexLayout} offsets. Reassigning them by name
+     * hash desynchronises that pairing and drops every attribute, so they are left
+     * to glslang's {@code auto_map_locations}.
+     */
+    private static String assignVaryingLocations(String src, boolean vertexStage) {
+        // Only the stage's *output side* carries inter-stage varyings: vertex
+        // outputs feed the fragment stage, fragment inputs receive them. The other
+        // direction is attributes (vertex in) or colour attachments (fragment out).
+        String dir = vertexStage ? "out" : "in";
+        Pattern p = Pattern.compile(
+                "(?m)^(\\s*)((?:flat\\s+|smooth\\s+|noperspective\\s+)?(?:out|in)\\s+)"
+                        + "(?!.*\\{)"
+                        + "([A-Za-z_][A-Za-z0-9_]*)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*;");
+        Matcher m = p.matcher(src);
+        StringBuilder sb = new StringBuilder(src.length());
+        while (m.find()) {
+            // Leave the opposite direction alone (attributes / attachments).
+            if (!m.group(2).strip().endsWith(dir)) {
+                m.appendReplacement(sb, Matcher.quoteReplacement(m.group()));
+                continue;
+            }
+            String indent = m.group(1);
+            String qual = m.group(2);
+            String type = m.group(3);
+            String name = m.group(4);
+            int loc = Math.floorMod(name.hashCode(), 16);
+            String replacement = indent + "layout(location = " + loc + ") "
+                    + qual + type + " " + name + ";";
+            m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    public Result transform(String source, int glslVersion, boolean vertexStage) {
         String inlined = inline(source);
 
         // Strip the blocks, recording them in declaration order.
@@ -69,7 +136,11 @@ public final class GlslPrep {
         String stripped = stripUniformBlocks(inlined, blocks);
 
         if (blocks.isEmpty()) {
-            return new Result("#version " + glslVersion + "\n" + stripped, List.of(), 0, List.of());
+            // No uniform block, but varyings still need explicit locations or a
+            // vertex/fragment pair that GL would link by name (the sprite blit
+            // pipelines, for instance) is rejected by Metal.
+            String withLocs = deconflictMslKeywords(assignVaryingLocations(stripped, vertexStage));
+            return new Result("#version " + glslVersion + "\n" + withLocs, List.of(), 0, List.of());
         }
 
         // Vanilla never accesses members qualified, so a member name must stay
@@ -113,7 +184,7 @@ public final class GlslPrep {
         if (!renames.isEmpty()) {
             body = substitute(body, renames);
         }
-        body = deconflictMslKeywords(body);
+        body = deconflictMslKeywords(assignVaryingLocations(body, vertexStage));
 
         String out = "#version " + glslVersion + "\n" + decl + body;
         return new Result(out, members, total, new ArrayList<>(renames.values()));

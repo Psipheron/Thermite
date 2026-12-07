@@ -65,12 +65,31 @@ public final class BgfxNative {
     public static final int CLEAR_COLOR = 0x00000001;
     public static final int CLEAR_DEPTH = 0x00000002;
 
+    /**
+     * {@code BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A}, from bgfx's defines.h.
+     *
+     * <p>0x7 is WRITE_RGB only — it drops the alpha write. 0xf is all four
+     * channels. Not interchangeable: the value is part of the Metal pipeline-state
+     * hash, so a wrong constant silently produces a different PSO.
+     */
+    public static final long STATE_OPAQUE = 0x000000000000000fL;
+
     // ------------------------------------------------------------------ struct sizes / offsets
 
     public static final int INIT_SIZE = 152;
     public static final int RESOLUTION_SIZE = 24;
     public static final int PLATFORM_DATA_SIZE = 56;
-    public static final int CAPS_SIZE = 584;
+
+    /**
+     * {@code sizeof(bgfx_caps_t)}, verified with {@code offsetof} against the
+     * pinned header rather than hand-counted.
+     *
+     * <p>592, not 584: an earlier value was 8 bytes short, which truncated the
+     * tail of {@code CapsLimits}. Reading a field past the truncation would have
+     * returned adjacent heap, and a field beyond {@code limits} would have
+     * overrun the reinterpretation outright.
+     */
+    public static final int CAPS_SIZE = 592;
 
     public static final int INIT_OFF_TYPE = 0;
     public static final int INIT_OFF_DEBUG = 16;
@@ -97,8 +116,59 @@ public final class BgfxNative {
     public static final int TEXTURE_FORMAT_D32F = 102;
 
     public static final int CAPS_OFF_RENDERER_TYPE = 0;
+    /** {@code homogeneousDepth}: NDC depth is [-1,1] when true, [0,1] when false. */
+    public static final int CAPS_OFF_HOMOGENEOUS_DEPTH = 20;
+    /** {@code originBottomLeft}: NDC origin at bottom-left (GL-style) when true. */
+    public static final int CAPS_OFF_ORIGIN_BOTTOM_LEFT = 21;
     public static final int CAPS_OFF_LIMITS = 40;
     public static final int CAPS_LIMITS_OFF_MAX_TEXTURE_SIZE = 8;
+    public static final int CAPS_LIMITS_OFF_MAX_FB_ATTACHMENTS = 24;
+    public static final int CAPS_LIMITS_OFF_MAX_VERTEX_LAYOUTS = 44;
+    public static final int CAPS_LIMITS_OFF_MAX_VERTEX_STREAMS = 48;
+
+    /**
+     * One {@code bgfx_attachment_t}: access(4) handle(2) mip(2) layer(2)
+     * numLayers(2) resolve(1), padded to 16. Verified by {@code offsetof}.
+     */
+    public static final int ATTACHMENT_SIZE = 16;
+    public static final int ATT_OFF_ACCESS = 0;
+    public static final int ATT_OFF_HANDLE = 4;
+    public static final int ATT_OFF_MIP = 6;
+    public static final int ATT_OFF_LAYER = 8;
+    public static final int ATT_OFF_NUM_LAYERS = 10;
+    public static final int ATT_OFF_RESOLVE = 12;
+
+    /** {@code bgfx_access_t}; only WRITE is used for render targets. */
+    public static final int ACCESS_READ = 0;
+    public static final int ACCESS_WRITE = 1;
+    public static final int ACCESS_READ_WRITE = 2;
+
+    /** {@code BGFX_RESOLVE_NONE}. */
+    public static final int RESOLVE_NONE = 0;
+
+    // bgfx::Stats. Verified by compiling `offsetof` against the pinned header;
+    // the comments record what each field actually is, because the neighbouring
+    // offsets are easy to mistake for one another.
+    public static final int STATS_SIZE = 1024;
+    /** {@code numDraw} — number of submitted draw calls, after sorting. */
+    public static final int STATS_OFF_NUM_DRAW = 72;
+    /**
+     * {@code numPrims[0]} — the first entry of the per-topology primitives-rendered
+     * array ({@code Statistics::numPrims[Topology::Count]}, order TriList,
+     * TriStrip, LineList, LineStrip, PointList).
+     *
+     * <p>The array starts at 152, not 144: 144 is {@code transientVbUsed}, an
+     * unrelated counter. Reading 144 yields a small integer that looks like a
+     * plausible stat but is unrelated to primitives.
+     *
+     * <p>Sum the whole array when reporting a total; a draw submitted with a
+     * strip topology only increments its own slot, so indexing [0] alone reports
+     * zero for perfectly valid geometry.
+     */
+    public static final int STATS_OFF_NUM_PRIMS = 152;
+
+    /** Number of entries in {@code Stats::numPrims}. */
+    public static final int STATS_NUM_PRIMS_LEN = 5;
 
     // ------------------------------------------------------------------ loading
 
@@ -141,11 +211,16 @@ public final class BgfxNative {
     private static MethodHandle initCtor$, init$, shutdown$, reset$, frame$,
             setViewRect$, setViewClear$, setViewTransform$, setState$, setScissor$,
             setVertexBuffer$, setIndexBuffer$, setTexture$, setUniform$, createUniform$,
-            submit$, getCaps$, setDebug$, setMarker$, update$, touch$, copy$,
+            submit$, getCaps$, getStats$, setDebug$, setMarker$, update$, touch$, copy$,
             createShader$, createProgram$, createTexture2D$, setViewFrameBuffer$,
             getRenderTarget$, destroyProgram$, createVertexLayout$, setVertexCount$,
-            dbgTextClear$, dbgTextPrintf$, requestScreenshot$,
-            beginLayout$, addLayout$, endLayout$, createVertexBuffer$;
+            setInstanceCount$,
+            dbgTextClear$, dbgTextPrintf$, requestScreenshot$, readTexture$, blit$,
+            beginLayout$, addLayout$, endLayout$, createVertexBuffer$,
+            createIndexBuffer$, destroyVertexBuffer$, destroyIndexBuffer$,
+            updateTexture2D$, destroyTexture$, makeRef$,
+            createFrameBufferFromHandles$, createFrameBufferFromAttachment$,
+            destroyFrameBuffer$;
 
     /** Resolves every symbol once. Fails loudly listing the first missing one. */
     public static synchronized void bind() {
@@ -175,6 +250,7 @@ public final class BgfxNative {
         createUniform$ = handle("bgfx_create_uniform", int.class, long.class, int.class, int.class);
         submit$ = handle("bgfx_submit", void.class, int.class, int.class, int.class, int.class);
         getCaps$ = handle("bgfx_get_caps", long.class);
+        getStats$ = handle("bgfx_get_stats", long.class);
         setDebug$ = handle("bgfx_set_debug", void.class, int.class);
         setMarker$ = handle("bgfx_set_marker", void.class, long.class);
         update$ = tryHandle("bgfx_update_buffer", int.class, int.class, long.class, int.class);
@@ -205,18 +281,56 @@ public final class BgfxNative {
         destroyProgram$ = handle("bgfx_destroy_program", void.class, int.class);
         createVertexLayout$ = handle("bgfx_create_vertex_layout", int.class, long.class);
         setVertexCount$ = handle("bgfx_set_vertex_count", void.class, int.class);
+        setInstanceCount$ = handle("bgfx_set_instance_count", void.class, int.class);
         dbgTextClear$ = handle("bgfx_dbg_text_clear", void.class, boolean.class, boolean.class);
         dbgTextPrintf$ = handle("bgfx_dbg_text_printf",
                 void.class, int.class, int.class, int.class, long.class);
         requestScreenshot$ = handle("bgfx_request_screen_shot",
                 void.class, int.class, long.class);
+        // bgfx_read_texture(const bgfx_texture_region_t* _src, void* _data)
+        //   -> uint32_t: the frame number the data becomes readable on. NOT a
+        //      0-while-pending flag — see readTexture's doc.
+        readTexture$ = tryHandle("bgfx_read_texture", int.class, long.class, long.class);
+        // bgfx_blit(view, const TextureRegion* dst, const TextureRegion* src) —
+        // a GPU-side copy between texture regions, ordered within the view.
+        blit$ = handle("bgfx_blit", void.class, int.class, long.class, long.class);
         beginLayout$ = handle("bgfx_vertex_layout_begin",
                 long.class, long.class, int.class);
         addLayout$ = handle("bgfx_vertex_layout_add",
-                long.class, long.class, int.class, int.class, int.class, boolean.class);
+                long.class, long.class, int.class, int.class, int.class,
+                boolean.class, boolean.class);
         endLayout$ = handle("bgfx_vertex_layout_end", void.class, long.class);
         createVertexBuffer$ = handle("bgfx_create_vertex_buffer",
                 int.class, long.class, long.class, int.class);
+        createIndexBuffer$ = handle("bgfx_create_index_buffer",
+                int.class, long.class, int.class);
+        destroyVertexBuffer$ = handle("bgfx_destroy_vertex_buffer", void.class, int.class);
+        destroyIndexBuffer$ = handle("bgfx_destroy_index_buffer", void.class, int.class);
+        // bgfx_update_texture_2d(handle, layer, mip, x, y, width, height, mem, pitch)
+        updateTexture2D$ = handle("bgfx_update_texture_2d", void.class,
+                int.class, int.class, int.class, int.class, int.class,
+                int.class, int.class, long.class, int.class);
+        destroyTexture$ = handle("bgfx_destroy_texture", void.class, int.class);
+        // bgfx_make_ref: copies into a bgfx-owned Memory with no refcount dance;
+        // unlike bgfx_copy it does not expect the caller to keep the source alive.
+        makeRef$ = tryHandle("bgfx_make_ref", long.class, long.class, int.class);
+        // bgfx_create_frame_buffer_from_handles(uint8 num, const TextureHandle*
+        //   handles, bool destroyTexture). A TextureHandle is a uint16 in C; the
+        //   array is a pointer to num of them.
+        createFrameBufferFromHandles$ = handle("bgfx_create_frame_buffer_from_handles",
+                int.class, int.class, long.class, boolean.class);
+        // bgfx_create_frame_buffer_from_attachment(uint8 num,
+        //   const Attachment* attachments, bool destroyTexture). _num is uint8;
+        //   it is bound and passed as an int because the C ABI promotes
+        //   sub-word integer parameters into a full register on every platform
+        //   this runs on, and bgfx reads only the low byte. The important part
+        //   is that the Java type handed to invokeExact matches the binding
+        //   exactly — invokeExact does no widening, so a byte here would throw
+        //   WrongMethodTypeException at the first call. The array is a pointer to
+        //   _num 16-byte structs.
+        createFrameBufferFromAttachment$ = handle("bgfx_create_frame_buffer_from_attachment",
+                int.class, int.class, long.class, boolean.class);
+        destroyFrameBuffer$ = handle("bgfx_destroy_frame_buffer", void.class, int.class);
     }
 
     /**
@@ -287,7 +401,11 @@ public final class BgfxNative {
 
     public static int frame(boolean capture) {
         try {
-            return (int) frame$.invokeExact(capture);
+            // Record the frame number bgfx reports: bgfx_read_texture's result
+            // becomes readable once a frame with at least that number has been
+            // submitted. See beginTextureDump.
+            lastFrameNum = (int) frame$.invokeExact(capture);
+            return lastFrameNum;
         } catch (Throwable t) {
             throw rethrow(t);
         }
@@ -356,8 +474,27 @@ public final class BgfxNative {
 
     public static void touch(int view) { inv(touch$, view); }
 
+    /** bgfx debug annotation ({@code BGFX_DEBUG_ANNOTATION}); a no-op when off. */
+    public static void setMarker(String name) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment utf8 = arena.allocateUtf8String(name);
+            invokeV(setMarker$, utf8.address());
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
     /** BGFX_DEBUG_* flags. Zero disables everything. */
     public static void setDebug(int flags) { inv(setDebug$, flags); }
+
+    /** {@code bgfx_get_stats} returns a pointer to bgfx's Stats struct (valid for this frame). */
+    public static long stats() {
+        try {
+            return (long) getStats$.invokeExact();
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
 
     // ------------------------------------------------------------------ resources
 
@@ -454,6 +591,80 @@ public final class BgfxNative {
         return 0xffff;
     }
 
+    /** {@code BGFX_TEXTURE_RT} — marks a texture usable as a frame-buffer attachment. */
+    public static final long TEXTURE_RT = 0x0000001000000000L;
+
+    /**
+     * Creates a frame buffer whose colour attachment is a single 2D texture.
+     *
+     * <p>Uses {@code bgfx_create_frame_buffer_from_handles} so the frame buffer
+     * wraps an <em>existing</em> texture handle: the texture was created with
+     * {@link #TEXTURE_RT} and is the one vanilla later samples. bgfx's simpler
+     * {@code create_frame_buffer(w, h, fmt)} allocates its own texture, which would
+     * leave vanilla's texture unrendered.
+     *
+     * <p>No depth attachment: the lightmap and other 2D render targets are
+     * colour-only, and passing {@code BGFX_INVALID_HANDLE} for depth is not
+     * possible through this entry point (it takes only colour handles). A caller
+     * that needs depth must build an {@code Attachment} array instead.
+     *
+     * @param colorTexture handle of a texture created with {@link #TEXTURE_RT}
+     * @return the frame buffer handle, or 0xffff on failure
+     */
+    public static int createFrameBuffer(int colorTexture) {
+        return createFrameBuffer(colorTexture, 0xffff);
+    }
+
+    /**
+     * Creates a frame buffer from a colour texture and an optional depth texture.
+     *
+     * <p>Goes through {@code bgfx_create_frame_buffer_from_attachment} rather than
+     * the handles-only entry point, because the handles form treats every handle
+     * as colour with {@code Access::Write} and derives the resolve mode itself. That
+     * matters for depth: bgfx has to classify the attachment by format to bind it
+     * as the depth-stencil target, and a 3D world pass is the first thing in this
+     * client that needs one. Without it, every depth-tested pipeline runs against
+     * no depth buffer — which is why the world cannot render even once the
+     * projection is right.
+     *
+     * <p>{@code depthTexture} may be {@code BGFX_INVALID_HANDLE} (0xffff) for a
+     * colour-only target, which is what the lightmap and post targets use.
+     *
+     * @param colorTexture colour attachment, created with {@link #TEXTURE_RT}
+     * @param depthTexture depth attachment, or 0xffff for none
+     * @return the frame buffer handle, or 0xffff on failure
+     */
+    public static int createFrameBuffer(int colorTexture, int depthTexture) {
+        int count = depthTexture == 0xffff ? 1 : 2;
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment attachments = arena.allocate((long) ATTACHMENT_SIZE * count,
+                    ATTACHMENT_SIZE);
+            attachments.fill((byte) 0);
+            writeAttachment(attachments, 0, colorTexture);
+            if (count == 2) writeAttachment(attachments, 1, depthTexture);
+
+            return (int) createFrameBufferFromAttachment$.invokeExact(
+                    count, attachments.address(), false);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Fills one 16-byte {@code bgfx_attachment_t} in place. */
+    private static void writeAttachment(MemorySegment base, int index, int texture) {
+        long at = (long) index * ATTACHMENT_SIZE;
+        base.set(ValueLayout.JAVA_INT, at + ATT_OFF_ACCESS, ACCESS_WRITE);
+        base.set(ValueLayout.JAVA_SHORT, at + ATT_OFF_HANDLE, (short) texture);
+        base.set(ValueLayout.JAVA_SHORT, at + ATT_OFF_MIP, (short) 0);
+        base.set(ValueLayout.JAVA_SHORT, at + ATT_OFF_LAYER, (short) 0);
+        base.set(ValueLayout.JAVA_SHORT, at + ATT_OFF_NUM_LAYERS, (short) 1);
+        base.set(ValueLayout.JAVA_BYTE, at + ATT_OFF_RESOLVE, (byte) RESOLVE_NONE);
+    }
+
+    public static void destroyFrameBuffer(int frameBuffer) {
+        inv(destroyFrameBuffer$, frameBuffer);
+    }
+
     public static void destroyProgram(int program) {
         inv(destroyProgram$, program);
     }
@@ -473,11 +684,30 @@ public final class BgfxNative {
      */
     private static final int VERTEX_LAYOUT_SIZE = 112;
 
-    /** bgfx::Attrib values. */
+    /** bgfx::Attrib values, from bgfx's bgfx_attrib_t. */
     public static final int ATTRIB_POSITION = 0;
+    public static final int ATTRIB_NORMAL = 1;
+    public static final int ATTRIB_TANGENT = 2;
+    public static final int ATTRIB_BITANGENT = 3;
     public static final int ATTRIB_COLOR0 = 4;
-    /** bgfx::AttribType::Float */
-    public static final int ATTRIB_TYPE_FLOAT = 2;
+    public static final int ATTRIB_TEXCOORD0 = 10;
+
+    /**
+     * bgfx::AttribType values, from bgfx's bgfx_attrib_type_t.
+     *
+     * <p>Not the obvious ordering: {@code Float} is 6, not 2. Passing the wrong
+     * element type does not fail — bgfx silently computes a different stride from
+     * {@code s_attribTypeSize} and the vertex stage reads misaligned data.
+     */
+    public static final int ATTRIB_TYPE_INT8 = 0;
+    public static final int ATTRIB_TYPE_UINT8 = 1;
+    public static final int ATTRIB_TYPE_UINT10 = 2;
+    public static final int ATTRIB_TYPE_INT16 = 3;
+    public static final int ATTRIB_TYPE_UINT16 = 4;
+    public static final int ATTRIB_TYPE_HALF = 5;
+    public static final int ATTRIB_TYPE_FLOAT = 6;
+    public static final int ATTRIB_TYPE_INT32 = 7;
+    public static final int ATTRIB_TYPE_UINT32 = 8;
 
     public static int createEmptyVertexLayout() {
         try (Arena arena = Arena.ofConfined()) {
@@ -498,15 +728,23 @@ public final class BgfxNative {
      * pointer and fill it in. The attributes are then kept so
      * {@link #createVertexBuffer} can rebuild an identical layout; bgfx wants a
      * pointer to the struct, not a handle.
+     *
+     * <p>{@code asInt} is the sixth argument of {@code bgfx_vertex_layout_add} and
+     * is not optional: bgfx packs it into bit 8 of the attribute word, and the
+     * Metal and GL backends both read it back to decide whether to declare an
+     * integer attribute (see {@code VertexLayout::decode}). Dropping it makes
+     * every integer attribute normalized, which Metal then refuses to bind to an
+     * {@code int} shader input.
      */
     public static int createVertexLayout(int[] attribs, int[] counts, int[] types,
-                                         boolean[] normalized) {
+                                         boolean[] normalized, boolean[] asInt) {
         try (Arena arena = Arena.ofConfined()) {
-            MemorySegment layout = buildLayout(arena, attribs, counts, types, normalized);
+            MemorySegment layout = buildLayout(arena, attribs, counts, types, normalized, asInt);
             lastAttribs = attribs;
             lastCounts = counts;
             lastTypes = types;
             lastNormalized = normalized;
+            lastAsInt = asInt;
             return (int) createVertexLayout$.invokeExact(layout.address());
         } catch (Throwable t) {
             throw rethrow(t);
@@ -514,14 +752,15 @@ public final class BgfxNative {
     }
 
     private static MemorySegment buildLayout(Arena arena, int[] attribs, int[] counts,
-                                             int[] types, boolean[] normalized) {
+                                             int[] types, boolean[] normalized,
+                                             boolean[] asInt) {
         MemorySegment layout = arena.allocate(VERTEX_LAYOUT_SIZE, 8);
         layout.fill((byte) 0);
         try {
             invL(beginLayout$, layout.address(), 0 /* Noop: portable layout */);
             for (int i = 0; i < attribs.length; i++) {
                 invL(addLayout$, layout.address(), attribs[i], counts[i], types[i],
-                        normalized[i]);
+                        normalized[i], asInt[i]);
             }
             invokeV(endLayout$, layout.address());
         } catch (Throwable t) {
@@ -534,26 +773,112 @@ public final class BgfxNative {
     private static int[] lastCounts = {};
     private static int[] lastTypes = {};
     private static boolean[] lastNormalized = {};
+    private static boolean[] lastAsInt = {};
 
     /**
      * Uploads vertices into a new static vertex buffer, reusing the layout last
      * passed to {@link #createVertexLayout}.
+     *
+     * @deprecated the layout is global mutable state, so this is only correct when
+     *             exactly one pipeline exists. Use
+     *             {@link #createVertexBuffer(byte[], int[], int[], int[], boolean[], boolean[])}
+     *             which takes the layout explicitly.
      */
+    @Deprecated
     public static int createVertexBuffer(byte[] bytes) {
+        return createVertexBuffer(bytes, lastAttribs, lastCounts, lastTypes,
+                lastNormalized, lastAsInt);
+    }
+
+    /**
+     * Uploads vertices into a new static vertex buffer under an explicit layout.
+     *
+     * <p>The layout must be passed in rather than remembered: bgfx's
+     * {@code create_vertex_buffer} takes a pointer to a {@code VertexLayout}
+     * struct, and this build has no way to read one back from a handle. Since a
+     * program (and therefore a layout) is created once and cached, "the last
+     * layout created" is whatever pipeline happened to be resolved most recently
+     * — arbitrary by the time a buffer is uploaded.
+     */
+    public static int createVertexBuffer(byte[] bytes, int[] attribs, int[] counts,
+                                         int[] types, boolean[] normalized, boolean[] asInt) {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment mem = arena.allocate(bytes.length, 8);
             MemorySegment.copy(bytes, 0, mem, ValueLayout.JAVA_BYTE, 0, bytes.length);
             long ref = (long) copy$.invokeExact(mem.address(), bytes.length);
-            MemorySegment layout = buildLayout(arena, lastAttribs, lastCounts,
-                    lastTypes, lastNormalized);
+            MemorySegment layout = buildLayout(arena, attribs, counts, types, normalized, asInt);
             return (int) createVertexBuffer$.invokeExact(ref, layout.address(), 0);
         } catch (Throwable t) {
             throw rethrow(t);
         }
     }
 
-    /** BGFX_DEBUG_TEXT: enables the built-in debug text overlay. */
-    public static final int DEBUG_TEXT = 0x00000002;
+    /**
+     * Uploads indices into a new static index buffer.
+     *
+     * <p>{@code _flags} selects the index width: {@code BGFX_BUFFER_INDEX32} for
+     * 32-bit, 0 for 16-bit. Getting this wrong is silent corruption, because bgfx
+     * reads the bytes as the declared width.
+     */
+    public static int createIndexBuffer(byte[] bytes, boolean index32) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment mem = arena.allocate(bytes.length, 8);
+            MemorySegment.copy(bytes, 0, mem, ValueLayout.JAVA_BYTE, 0, bytes.length);
+            long ref = (long) copy$.invokeExact(mem.address(), bytes.length);
+            return (int) createIndexBuffer$.invokeExact(ref, index32 ? BUFFER_INDEX32 : 0);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** {@code BGFX_BUFFER_INDEX32} — declares a 32-bit index buffer. */
+    public static final int BUFFER_INDEX32 = 0x0002;
+
+    public static void destroyVertexBuffer(int handle) { inv(destroyVertexBuffer$, handle); }
+
+    public static void destroyIndexBuffer(int handle) { inv(destroyIndexBuffer$, handle); }
+
+    public static void destroyTexture(int handle) { inv(destroyTexture$, handle); }
+
+    /**
+     * Uploads a sub-rectangle of pixels into an existing 2D texture.
+     *
+     * <p>{@code mem} must be a {@code bgfx::Memory*} from {@link #copy}, not a raw
+     * pointer: bgfx reads a size header from it. {@code pitch} is bytes per row of
+     * the source data.
+     */
+    public static void updateTexture2D(int handle, int layer, int mip,
+                                       int x, int y, int width, int height,
+                                       long mem, int pitch) {
+        try {
+            updateTexture2D$.invokeExact(handle, layer, mip, x, y, width, height, mem, pitch);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Wraps a byte array in a bgfx Memory* for the create/update calls above. */
+    public static long memory(byte[] bytes) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment mem = arena.allocate(bytes.length, 8);
+            MemorySegment.copy(bytes, 0, mem, ValueLayout.JAVA_BYTE, 0, bytes.length);
+            return (long) copy$.invokeExact(mem.address(), bytes.length);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    // BGFX_DEBUG_* flags, from bgfx's defines.h. The values are not sequential
+    // in the order you would guess, and getting one wrong is not cosmetic:
+    // BGFX_DEBUG_IFH (0x2) makes the Metal backend skip the whole render loop,
+    // clears included, so using it here silently disables all output.
+    public static final int DEBUG_NONE = 0x00000000;
+    public static final int DEBUG_WIREFRAME = 0x00000001;
+    public static final int DEBUG_IFH = 0x00000002;
+    public static final int DEBUG_STATS = 0x00000004;
+    /** Enables the built-in debug text overlay (font shader + atlas). */
+    public static final int DEBUG_TEXT = 0x00000008;
+    public static final int DEBUG_PROFILER = 0x00000010;
 
     public static void dbgTextClear(boolean attrib, boolean small) {
         try {
@@ -592,6 +917,90 @@ public final class BgfxNative {
         }
     }
 
+    /**
+     * Copies a texture region back to CPU memory.
+     *
+     * <p>Requires the texture be created with {@code BGFX_TEXTURE_READ_BACK}, which
+     * is why this is diagnostic-only: the regular textures are not created that
+     * way, and adding the flag to every one would cost bandwidth on the sample
+     * path.
+     *
+     * <p>The return value is <b>the frame number at which the data becomes
+     * readable</b>, not a 0/nonzero pending flag. bgfx computes it as
+     * {@code m_submit->m_frameNum + 2} (see {@code bgfx_p.h}), so it is never 0;
+     * callers must compare it against the numbers {@code bgfx_frame} returns.
+     * See {@link #beginTextureDump}.
+     *
+     * @param region a 24-byte {@code bgfx_texture_region_t}
+     * @return the frame number the read becomes readable on
+     */
+    public static int readTexture(MemorySegment region, MemorySegment out) {
+        if (readTexture$ == null) {
+            throw new UnsupportedOperationException("bgfx_read_texture is not exported");
+        }
+        try {
+            return (int) readTexture$.invokeExact(region.address(), out.address());
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** {@code sizeof(bgfx_texture_region_t)}: handle(2) mip(1) pad x/y(4) z/w/h/depth(8). */
+    public static final int TEXTURE_REGION_SIZE = 24;
+    public static final int TEXREG_OFF_HANDLE = 0;
+    public static final int TEXREG_OFF_MIP = 2;
+    public static final int TEXREG_OFF_X = 4;
+    public static final int TEXREG_OFF_Y = 6;
+    public static final int TEXREG_OFF_Z = 8;
+    public static final int TEXREG_OFF_WIDTH = 10;
+    public static final int TEXREG_OFF_HEIGHT = 12;
+    public static final int TEXREG_OFF_DEPTH = 14;
+
+    /** {@code BGFX_TEXTURE_READ_BACK} — required for {@link #readTexture} to work. */
+    public static final long TEXTURE_READ_BACK = 0x0000800000000000L;
+
+    /** {@code BGFX_TEXTURE_BLIT_DST} — required as a blit destination. */
+    public static final long TEXTURE_BLIT_DST = 0x0000400000000000L;
+
+    /**
+     * GPU-side copy of a texture region into another texture region.
+     *
+     * <p>Submits inside {@code view}; bgfx orders blits before draws within a view.
+     * Both regions are 24-byte {@code bgfx_texture_region_t} structs — use
+     * {@link #writeTextureRegion} to fill them so the field offsets stay in one
+     * place. This is what {@code CommandEncoder.copyTextureToTexture} maps onto;
+     * without it a texture-to-texture copy is silently dropped.
+     */
+    public static void blit(int view, MemorySegment dst, MemorySegment src) {
+        try {
+            blit$.invokeExact(view, dst.address(), src.address());
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Fills one {@code bgfx_texture_region_t} at {@code base}.
+     *
+     * <p>Layout from the C header: handle(u16) mip(u8) pad x(u16) y(u16) z(u16)
+     * width(u16) height(u16) depth(u16) — 24 bytes with alignment padding. The two
+     * bytes after {@code mip} are padding, so the 16-bit fields after them sit at
+     * even offsets; writing through the constants keeps that explicit rather than
+     * relying on a hand-computed byte count.
+     */
+    public static void writeTextureRegion(MemorySegment base, long at, int texture,
+                                          int mip, int x, int y, int z,
+                                          int width, int height, int depth) {
+        base.set(ValueLayout.JAVA_SHORT, at + TEXREG_OFF_HANDLE, (short) texture);
+        base.set(ValueLayout.JAVA_BYTE, at + TEXREG_OFF_MIP, (byte) mip);
+        base.set(ValueLayout.JAVA_SHORT, at + TEXREG_OFF_X, (short) x);
+        base.set(ValueLayout.JAVA_SHORT, at + TEXREG_OFF_Y, (short) y);
+        base.set(ValueLayout.JAVA_SHORT, at + TEXREG_OFF_Z, (short) z);
+        base.set(ValueLayout.JAVA_SHORT, at + TEXREG_OFF_WIDTH, (short) width);
+        base.set(ValueLayout.JAVA_SHORT, at + TEXREG_OFF_HEIGHT, (short) height);
+        base.set(ValueLayout.JAVA_SHORT, at + TEXREG_OFF_DEPTH, (short) depth);
+    }
+
     public static void setVertexCount(int count) {
         try {
             setVertexCount$.invokeExact(count);
@@ -600,9 +1009,177 @@ public final class BgfxNative {
         }
     }
 
+    /** State for an in-flight atlas dump; see {@link #beginTextureDump}. */
+    private static int dumpStaging = 0xffff;
+    private static int dumpWidth, dumpHeight;
+    private static java.nio.file.Path dumpPath;
+    private static MemorySegment dumpRegion, dumpPixels;
+    private static Arena dumpArena;
+    private static final int DUMP_STAGING_SIZE = TEXTURE_REGION_SIZE;
+
+    /**
+     * Frame number at which the in-flight read's data becomes readable.
+     *
+     * <p>{@code bgfx_read_texture} returns the frame number <em>when the result
+     * will be available</em> ({@code m_submit->m_frameNum + 2}), never 0 — so the
+     * earlier "poll returns 0 while pending" contract was wrong and made the dump
+     * declare success on its first poll, writing the still-zero staging buffer.
+     * The completion test is instead "a {@code bgfx_frame} has since returned a
+     * number &ge; this".
+     */
+    private static int dumpReadyFrame;
+
+    /** Last frame number returned by {@code bgfx_frame}; see {@link #dumpReadyFrame}. */
+    private static int lastFrameNum = -1;
+
+    /**
+     * Starts a texture dump: creates the CPU-readable staging texture, issues the
+     * GPU blit that fills it, and queues the read-back.
+     *
+     * <p>Split from {@link #pollTextureDump} because bgfx's read-back is
+     * asynchronous and only advances on {@code bgfx_frame}. The blit and the read
+     * are both queued here; the read executes after the blit in the same command
+     * buffer, and its data becomes readable at the frame number it returns.
+     *
+     * <p>That return value is critical and was previously mishandled. {@code
+     * bgfx_read_texture} returns the frame number <em>when the data will be
+     * available</em> ({@code m_submit->m_frameNum + 2} in {@code bgfx_p.h}), not
+     * 0-while-pending. Treating nonzero as "done" made the dump write the staging
+     * buffer on the very next poll, before the GPU had filled it, so every dump —
+     * including the control font atlas that provably has content — read as all
+     * zeros. The completion test now compares against the frame numbers that
+     * {@code bgfx_frame} itself returns.
+     *
+     * @return true when the dump was started
+     */
+    public static boolean beginTextureDump(int source, int width, int height,
+                                           int viewId, java.nio.file.Path out) {
+        if (source == 0 || source == 0xffff || readTexture$ == null) return false;
+        if (dumpStaging != 0xffff) return false;   // one at a time
+
+        int staging = createTexture2D(width, height, false, 1, TEXTURE_FORMAT_RGBA8,
+                TEXTURE_BLIT_DST | TEXTURE_READ_BACK, 0L);
+        if (staging == 0xffff || staging == 0) {
+            System.err.printf("atlas dump: staging texture rejected%n");
+            return false;
+        }
+
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment regions = arena.allocate((long) TEXTURE_REGION_SIZE * 2, 8);
+            regions.fill((byte) 0);
+            writeTextureRegion(regions, 0, staging, 0, 0, 0, 0, width, height, 1);
+            writeTextureRegion(regions, TEXTURE_REGION_SIZE, source, 0, 0, 0, 0, width, height, 1);
+            blit(viewId, regions.asSlice(0, TEXTURE_REGION_SIZE),
+                    regions.asSlice(TEXTURE_REGION_SIZE, TEXTURE_REGION_SIZE));
+        }
+
+        dumpStaging = staging;
+        dumpWidth = width;
+        dumpHeight = height;
+        dumpPath = out;
+        dumpArena = Arena.ofShared();
+        dumpRegion = dumpArena.allocate(DUMP_STAGING_SIZE, 8);
+        dumpRegion.fill((byte) 0);
+        writeTextureRegion(dumpRegion, 0, staging, 0, 0, 0, 0, width, height, 1);
+        dumpPixels = dumpArena.allocate((long) width * height * 4, 8);
+        dumpPixels.fill((byte) 0);
+
+        // Queue the read now; it returns the frame number the data lands on.
+        dumpReadyFrame = readTexture(dumpRegion, dumpPixels);
+        return true;
+    }
+
+    /**
+     * Polls an in-flight dump, writing the TGA and cleaning up when it completes.
+     *
+     * @return {@code 1} when the file was written, {@code 0} while still pending,
+     *         {@code -1} on failure (the dump state is reset on both 1 and -1)
+     */
+    public static int pollTextureDump() {
+        if (dumpStaging == 0xffff) return -1;
+
+        // The read's data is only valid once bgfx_frame has advanced to the frame
+        // number bgfx_read_texture reported. See beginTextureDump for why this is
+        // a frame comparison rather than a "returned 0?" test.
+        if (lastFrameNum < dumpReadyFrame) return 0;
+
+        writeTga(dumpPath, dumpWidth, dumpHeight,
+                dumpPixels.asSlice(0, (long) dumpWidth * dumpHeight * 4)
+                        .toArray(ValueLayout.JAVA_BYTE));
+        resetDump();
+        return 1;
+    }
+
+    /** Releases the staging texture and per-dump scratch state. */
+    public static void resetDump() {
+        if (dumpStaging != 0xffff) {
+            destroyTexture(dumpStaging);
+            dumpStaging = 0xffff;
+        }
+        if (dumpArena != null) {
+            dumpArena.close();
+            dumpArena = null;
+        }
+        dumpRegion = null;
+        dumpPixels = null;
+    }
+
+    /** Writes a 32-bit BGRA/RGBA little-endian pixel block as a TGA. */
+    private static void writeTga(java.nio.file.Path out, int width, int height, byte[] rgba) {
+        try {
+            byte[] header = new byte[18];
+            header[2] = 2;                       // uncompressed true-colour
+            header[12] = (byte) (width & 0xff);
+            header[13] = (byte) ((width >> 8) & 0xff);
+            header[14] = (byte) (height & 0xff);
+            header[15] = (byte) ((height >> 8) & 0xff);
+            header[16] = 32;                     // bits per pixel
+            header[17] = 0x28;                   // 8 alpha bits, origin top-left
+            // TGA stores BGRA; bgfx RGBA8 readback is RGBA, so swap R and B.
+            byte[] bgra = new byte[rgba.length];
+            for (int i = 0; i + 3 < rgba.length; i += 4) {
+                bgra[i] = rgba[i + 2];
+                bgra[i + 1] = rgba[i + 1];
+                bgra[i + 2] = rgba[i];
+                bgra[i + 3] = rgba[i + 3];
+            }
+            try (var os = java.nio.file.Files.newOutputStream(
+                    java.nio.file.Path.of(out + ".tga"))) {
+                os.write(header);
+                os.write(bgra);
+            }
+        } catch (java.io.IOException e) {
+            System.err.printf("atlas dump: write failed: %s%n", e);
+        }
+    }
+
+    public static void setInstanceCount(int count) {
+        try {
+            setInstanceCount$.invokeExact(count);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
     public static long copy(MemorySegment src, int size) {
         try {
             return (long) copy$.invokeExact(src.address(), size);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Wraps a raw native address in a bgfx {@code Memory*}.
+     *
+     * <p>For data that is already off-heap and does not need a Java array copy,
+     * such as a {@code NativeImage}'s pixel buffer. The source must stay alive
+     * until the next {@code bgfx_frame}, which is exactly how {@code
+     * writeToTexture} is used: vanilla uploads and then renders in the same frame.
+     */
+    public static long copy(long address, int size) {
+        try {
+            return (long) copy$.invokeExact(address, size);
         } catch (Throwable t) {
             throw rethrow(t);
         }
@@ -628,6 +1205,79 @@ public final class BgfxNative {
         } catch (Throwable t) {
             throw rethrow(t);
         }
+    }
+
+    /**
+     * True when NDC depth spans [-1,1] (GL convention) rather than [0,1] (D3D/Metal).
+     *
+     * <p>Vanilla always emits GL-convention projections, so a backend reporting
+     * {@code false} needs the depth row rescaled. {@link BgfxRenderPass}
+     * applies that; exposing the flag lets the check be an assertion rather than
+     * a guess.
+     */
+    public static boolean homogeneousDepth() {
+        try {
+            long caps = (long) getCaps$.invokeExact();
+            if (caps == 0) return true;
+            return MemorySegment.ofAddress(caps).reinterpret(CAPS_SIZE)
+                    .get(ValueLayout.JAVA_BOOLEAN, CAPS_OFF_HOMOGENEOUS_DEPTH);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** True when clip-space Y points up (GL) rather than down (D3D). */
+    public static boolean originBottomLeft() {
+        try {
+            long caps = (long) getCaps$.invokeExact();
+            if (caps == 0) return true;
+            return MemorySegment.ofAddress(caps).reinterpret(CAPS_SIZE)
+                    .get(ValueLayout.JAVA_BOOLEAN, CAPS_OFF_ORIGIN_BOTTOM_LEFT);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Maximum frame-buffer colour attachments; a 3D pass needs at least 1 + depth. */
+    public static int maxFrameBufferAttachments() {
+        try {
+            long caps = (long) getCaps$.invokeExact();
+            if (caps == 0) return 0;
+            return MemorySegment.ofAddress(caps).reinterpret(CAPS_SIZE)
+                    .get(ValueLayout.JAVA_INT,
+                            CAPS_OFF_LIMITS + CAPS_LIMITS_OFF_MAX_FB_ATTACHMENTS);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Maximum vertex streams bgfx will bind for one draw. */
+    public static int maxVertexStreams() {
+        try {
+            long caps = (long) getCaps$.invokeExact();
+            if (caps == 0) return 0;
+            return MemorySegment.ofAddress(caps).reinterpret(CAPS_SIZE)
+                    .get(ValueLayout.JAVA_INT,
+                            CAPS_OFF_LIMITS + CAPS_LIMITS_OFF_MAX_VERTEX_STREAMS);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Everything a 3D bring-up needs to know about the backend, as one line.
+     *
+     * <p>Depth convention and Y origin are the two capabilities that silently
+     * produce a black or upside-down world, so they are printed rather than
+     * inferred.
+     */
+    public static String describeCaps() {
+        return "renderer=" + rendererName()
+                + " homogeneousDepth=" + homogeneousDepth()
+                + " originBottomLeft=" + originBottomLeft()
+                + " maxTextureSize=" + maxTextureSize()
+                + " maxFbAttachments=" + maxFrameBufferAttachments()
+                + " maxVertexStreams=" + maxVertexStreams();
     }
 
     public static String rendererName() {
@@ -750,9 +1400,10 @@ public final class BgfxNative {
         }
     }
 
-    private static long invL(MethodHandle h, long a, int b, int c, int d, boolean e) {
+    private static long invL(MethodHandle h, long a, int b, int c, int d,
+                             boolean e, boolean f) {
         try {
-            return (long) h.invokeExact(a, b, c, d, e);
+            return (long) h.invokeExact(a, b, c, d, e, f);
         } catch (Throwable t) {
             throw rethrow(t);
         }

@@ -165,23 +165,17 @@ public final class BgfxDevice implements GpuDevice {
 
     @Override
     public CompiledRenderPipeline precompilePipeline(RenderPipeline pipeline, ShaderSource source) {
-        // The prewarm output gets consumed here eventually: the pipeline's
-        // (vertexShader, fragmentShader, shaderDefines) is exactly the cache key
-        // the tool produces, and the result becomes a bgfx program.
-        //
-        // Until the bgfx shader container exists, report valid anyway. Vanilla
-        // only asks this object `isValid()` — RenderPass.setPipeline receives the
-        // RenderPipeline, not the CompiledRenderPipeline — and an invalid result
-        // makes ShaderManager.apply throw "Failed to load required shader
-        // programs" before the first frame runs. Draw calls stay stubs, so
-        // nothing renders through these; the presented image comes from
-        // BgfxContext.clearTo.
-        return InertPipeline.INSTANCE;
+        // Resolve eagerly so an unbuildable program fails during resource load
+        // rather than mid-frame. isValid() then reflects whether a bgfx program
+        // actually exists, which is what vanilla's shader-load gate reads.
+        boolean ok = BgfxPipelineResolver.resolve(pipeline) != null;
+        return ok ? ValidPipeline.INSTANCE : InvalidPipeline.INSTANCE;
     }
 
     @Override
     public void clearPipelineCache() {
-        // Nothing cached yet.
+        // Programs are cached for the client lifetime; clearing would leak the
+        // bgfx handles held by BgfxPipelineResolver, so this stays a no-op.
     }
 
     @Override
@@ -191,22 +185,14 @@ public final class BgfxDevice implements GpuDevice {
         BgfxContext.shutdown();
     }
 
-    /**
-     * Reports "compiled" without a bgfx program behind it.
-     *
-     * <p>Deliberately a lie, and deliberately narrow: the interface has one method,
-     * vanilla only calls it during resource load, and no draw path consumes this
-     * object. It exists so the shader load gate passes and the frame loop can run
-     * end to end. It must be replaced — not extended — once the bgfx shader
-     * container lands, at which point {@link #isValid()} reflects whether a real
-     * program was built.
-     */
-    enum InertPipeline implements CompiledRenderPipeline {
+    /** Reports whether a bgfx program exists for the pipeline. */
+    enum ValidPipeline implements CompiledRenderPipeline {
         INSTANCE;
+        @Override public boolean isValid() { return true; }
+    }
 
-        @Override
-        public boolean isValid() {
-            return true;
-        }
+    enum InvalidPipeline implements CompiledRenderPipeline {
+        INSTANCE;
+        @Override public boolean isValid() { return false; }
     }
 }

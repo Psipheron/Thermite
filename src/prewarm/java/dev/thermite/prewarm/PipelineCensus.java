@@ -59,6 +59,23 @@ public final class PipelineCensus {
         return out;
     }
 
+    /**
+     * Prints every pipeline with its shaders, defines, samplers and uniforms.
+     *
+     * <p>A build/ops aid, not part of the normal warm: the runtime needs to know
+     * which pipelines exist and how their uniforms are named, and reflection is
+     * the only way to get that without hardcoding a version-specific list.
+     */
+    public static void dump() throws ReflectiveOperationException {
+        for (Program p : enumerate()) {
+            System.out.println(p.name());
+            System.out.println("  vsh=" + p.vertexShader() + "  fsh=" + p.fragmentShader());
+            System.out.println("  defines=" + p.defines());
+            System.out.println("  samplers=" + p.samplers());
+            System.out.println("  uniforms=" + p.uniforms());
+        }
+    }
+
     private static Program toProgram(String name, Object pipeline) throws ReflectiveOperationException {
         return new Program(
                 name,

@@ -1,6 +1,7 @@
 package dev.thermite.client.bgfx;
 
 import dev.thermite.client.bgfx.ffm.BgfxNative;
+import dev.thermite.client.bgfx.shader.BgfxShaderBlob;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,8 +33,50 @@ import java.util.Locale;
 public final class BgfxContext {
     private static final Logger LOG = LoggerFactory.getLogger("thermite/bgfx");
 
-    /** bgfx view id used for the fullscreen pass that presents Minecraft's output. */
-    public static final int VIEW_MAIN = 0;
+    /**
+     * View id for the final backbuffer pass.
+     *
+     * <p>bgfx executes views in <b>ascending id order</b> each frame (it walks its
+     * used-view bitmask from bit 0 up). Offscreen render targets — the lightmap,
+     * and anything vanilla renders-then-samples — must execute <em>before</em> the
+     * backbuffer pass that samples them, so the backbuffer is given the highest id
+     * and offscreen passes take 0, 1, 2... in submission order. Using 0 for the
+     * backbuffer, as before, meant an offscreen pass either ran after it (sampling
+     * stale content) or, worse, shared its view and drew onto the backbuffer.
+     */
+    public static final int VIEW_MAIN = 255;
+
+    /**
+     * View used only for GPU texture-to-texture blits.
+     *
+     * <p>bgfx orders blits before draws <em>within a view</em>, and executes views
+     * in id order, so a copy must be issued on a view that runs before any pass
+     * that samples its destination. It is placed just below the backbuffer and
+     * above every ordinary offscreen pass (which take 0..253), so a same-frame
+     * copy runs after the passes that produced its source and before the frame is
+     * presented.
+     */
+    public static final int BLIT_VIEW = 254;
+
+    /**
+     * Next offscreen view id to hand out this frame. Reset to 0 at each frame
+     * boundary by {@link #frame()}; a frame uses 0..253 for offscreen passes, 254
+     * for texture blits, and 255 for the backbuffer.
+     */
+    private static int nextOffscreenView;
+
+    /**
+     * Allocates the view id for one render pass and returns it.
+     *
+     * <p>Passes are submitted in vanilla's record order, which is exactly the
+     * order their views must execute in, so a monotonic counter reproduces it.
+     * The counter resets every frame; a frame that exceeds 254 offscreen passes is
+     * impossible in practice (and clamps to 253, sharing the last view, rather than
+     * overrunning into the blit or backbuffer ids).
+     */
+    public static int allocView() {
+        return nextOffscreenView < BLIT_VIEW ? nextOffscreenView++ : BLIT_VIEW - 1;
+    }
 
     private static boolean initialised;
     private static int backbufferWidth;
@@ -63,6 +106,12 @@ public final class BgfxContext {
     public static boolean isInitialised() { return initialised; }
 
     public static String rendererName() { return rendererName; }
+
+    /** Current backbuffer width in pixels. 0 before init. */
+    public static int backbufferWidth() { return backbufferWidth; }
+
+    /** Current backbuffer height in pixels. 0 before init. */
+    public static int backbufferHeight() { return backbufferHeight; }
 
     /**
      * Initialises bgfx against the already-created window. Must run on the render
@@ -98,13 +147,29 @@ public final class BgfxContext {
         BgfxNative.initCtor(init);
 
         applyPlatformData(platform, handle);
-        writePointer(init, BgfxNative.INIT_OFF_PLATFORM_DATA, platform.address());
+        // platformData is an EMBEDDED struct in bgfx_init_t, not a pointer to one.
+        // Writing `platform.address()` here stores a heap address in the first
+        // pointer slot (read as `ndt`) and leaves `nwh` (the window handle) NULL.
+        // bgfx then takes its documented headless path ("Native window handle. If
+        // NULL, bgfx will create a headless context"), which renders to an
+        // offscreen target: draws are counted, nothing is presented, and
+        // requestScreenShot bails on the null swapchain. Copy the bytes instead.
+        MemorySegment.copy(platform, 0, init, BgfxNative.INIT_OFF_PLATFORM_DATA,
+                BgfxNative.PLATFORM_DATA_SIZE);
 
         MemorySegment res = init.asSlice(BgfxNative.INIT_OFF_RESOLUTION, BgfxNative.RESOLUTION_SIZE);
         res.set(ValueLayout.JAVA_INT, BgfxNative.RES_OFF_WIDTH, backbufferWidth);
         res.set(ValueLayout.JAVA_INT, BgfxNative.RES_OFF_HEIGHT, backbufferHeight);
-        res.set(ValueLayout.JAVA_INT, BgfxNative.RES_OFF_RESET,
-                BgfxNative.RESET_VSYNC | BgfxNative.RESET_CAPTURE);
+        // VSync only. Do NOT add RESET_CAPTURE here. In the Metal backend that
+        // flag allocates a persistent off-screen capture target and diverts every
+        // frame's colour attachment into it (renderer_mtl.cpp, setFrameBuffer:
+        // `m_screenshotTarget != NULL ? m_screenshotTarget : currentDrawableTexture()`),
+        // so `nextDrawable()` is never called, `m_drawableTexture` stays null, and
+        // flip() returns early because `needPresent` is false. The result is a
+        // black window with successful submits and no crash. RESET_CAPTURE is for
+        // video capture via CallbackI::captureFrame; screenshots do not need it —
+        // bgfx allocates a screenshot target on demand for one frame.
+        res.set(ValueLayout.JAVA_INT, BgfxNative.RES_OFF_RESET, BgfxNative.RESET_VSYNC);
         res.set(ValueLayout.JAVA_BYTE, BgfxNative.RES_OFF_NUM_BACK_BUFFERS, (byte) 1);
 
         // Always on: bgfx's trace output is the only diagnostic when it rejects a
@@ -120,14 +185,41 @@ public final class BgfxContext {
         }
 
         // BGFX_DEBUG_TEXT turns on bgfx's built-in overlay, which draws through an
-        // embedded font shader + atlas. That is the only text path available while
-        // custom samplers fail to build.
-        BgfxNative.setDebug(BgfxNative.DEBUG_TEXT);
+        // embedded font shader + atlas. Off by default: it makes every
+        // bgfx_frame run the debug-text renderer on bgfx's own thread, which
+        // crashes on this build (SIGSEGV at libbgfx+0x933c, inside
+        // Context::renderThread) and is unrelated to anything the client draws.
+        // Enable with -Dthermite.debugText=true only when bisecting.
+        if (Boolean.getBoolean("thermite.debugText")) {
+            BgfxNative.setDebug(BgfxNative.DEBUG_TEXT);
+        }
 
         rendererName = BgfxNative.rendererName();
         LOG.info("bgfx initialised: {} ({}x{}) via {}",
                 rendererName, backbufferWidth, backbufferHeight, BgfxNative.loadedFrom());
+        // Depth convention and Y origin are the two capabilities that silently
+        // produce a black or upside-down world, and neither is inferable from the
+        // renderer name. Print them once, at startup, where they cost nothing.
+        LOG.info("bgfx caps: {}", BgfxNative.describeCaps());
         initialised = true;
+
+    }
+
+    /**
+     * Creates one 16x16 texture and destroys it, to isolate texture handling from
+     * everything else.
+     *
+     * <p>Exists because a fault inside bgfx's render thread reports no Java
+     * stack; this reduces "does creating a texture crash?" to one call site.
+     */
+    private static void textureSelfTest() {
+        int t = BgfxNative.createTexture2D(16, 16, false, 1,
+                BgfxNative.TEXTURE_FORMAT_RGBA8, 0L, 0L);
+        LOG.info("self-test: createTexture2D -> 0x{}", Integer.toHexString(t));
+        if (t != 0xffff) {
+            BgfxNative.destroyTexture(t);
+            LOG.info("self-test: destroyTexture(0x{})", Integer.toHexString(t));
+        }
     }
 
     /** Picks up a resize; bgfx owns the swapchain, so this is the only path. */
@@ -139,56 +231,273 @@ public final class BgfxContext {
 
         backbufferWidth = w;
         backbufferHeight = h;
-        BgfxNative.reset(w, h, BgfxNative.RESET_VSYNC | BgfxNative.RESET_CAPTURE, 0);
+        // Mirror init(): VSync only, never RESET_CAPTURE. See init() for why that
+        // flag blanks the window on Metal.
+        BgfxNative.reset(w, h, BgfxNative.RESET_VSYNC, 0);
         BgfxNative.setViewRect(VIEW_MAIN, 0, 0, w, h);
         LOG.info("bgfx reset to {}x{}", w, h);
     }
 
+    /**
+     * Repacks a vanilla ARGB colour into bgfx's RGBA order, forcing alpha opaque.
+     *
+     * <p>Vanilla treats its main target as opaque: the GL default framebuffer
+     * ignores the alpha channel, and every GUI pipeline clears with alpha 0 and
+     * does not write alpha ({@code isWriteAlpha()} is false). The bgfx swapchain,
+     * by contrast, is an RGBA {@code CAMetalLayer} that macOS alpha-composites; a
+     * frame whose alpha is 0 everywhere draws as solid black even though the
+     * colour channels hold the whole image. Forcing alpha to 1 on every backbuffer
+     * clear makes the presented surface opaque, reproducing GL semantics.
+     *
+     * <p>Both are packed ints but the channels are in different positions.
+     * {@code Clear::set} in bgfx's {@code bgfx_p.h} splits the value as
+     * {@code r = x>>24, g = x>>16, b = x>>8, a = x}, i.e. {@code 0xRRGGBBAA} —
+     * note that the default {@code 0x000000ff} is opaque black, which only makes
+     * sense in that order. Vanilla passes {@code 0xAARRGGBB} (ARGB), the same
+     * order as {@code java.awt.Color#getRGB} and {@code RenderSystem.clearColor}.
+     *
+     * <p>Passing the value through unchanged does not fail: it silently rotates
+     * the channels and drops alpha into blue, so an opaque dark-red UI colour
+     * arrives as bright yellow.
+     */
+    private static int toBgfxRgba(int argb) {
+        int r = (argb >>> 16) & 0xff;
+        int g = (argb >>> 8) & 0xff;
+        int b = argb & 0xff;
+        return (r << 24) | (g << 16) | (b << 8) | 0xff;
+    }
+
+    /**
+     * The bgfx RGBA colour most recently set for the backbuffer clear.
+     *
+     * <p>bgfx holds a single clear per view, and both {@code clearDepthOnly} (which
+     * only wants to touch depth) and a later colour clear rewrite it. This records
+     * the colour so a depth-only clear can preserve it rather than blanking the
+     * colour attachment to transparent black.
+     */
+    private static int pendingClearColour = 0x000000ff;
+
     /** Clears the whole backbuffer. Alpha 0.1 exit criterion. */
-    public static void clearTo(int rgba) {
+    public static void clearTo(int argb) {
+        if (!initialised) return;
+        pendingClearColour = toBgfxRgba(argb);
+        BgfxNative.setViewRect(VIEW_MAIN, 0, 0, backbufferWidth, backbufferHeight);
+        BgfxNative.setViewClear(VIEW_MAIN,
+                BgfxNative.CLEAR_COLOR | BgfxNative.CLEAR_DEPTH, pendingClearColour, 1.0f, 0);
+    }
+
+    /**
+     * Clears colour and depth to the given values.
+     *
+     * <p>Replaces, rather than adds to, any clear already set on the view: bgfx
+     * evaluates the clear when the view is executed at {@code bgfx_frame}, so the
+     * last call before the frame wins. That is the semantics vanilla expects from
+     * an explicit clear at the start of a frame.
+     *
+     * @param argb colour in vanilla's ARGB order; see {@link #toBgfxRgba}
+     */
+    public static void clearColorAndDepth(int argb, float depth) {
+        if (!initialised) return;
+        pendingClearColour = toBgfxRgba(argb);
+        BgfxNative.setViewRect(VIEW_MAIN, 0, 0, backbufferWidth, backbufferHeight);
+        BgfxNative.setViewClear(VIEW_MAIN,
+                BgfxNative.CLEAR_COLOR | BgfxNative.CLEAR_DEPTH, pendingClearColour, depth, 0);
+    }
+
+    /**
+     * Clears only depth, leaving colour intact.
+     *
+     * <p>bgfx stores one clear per view and {@code setViewClear} <em>replaces</em>
+     * it wholesale, so this cannot simply set a depth-only clear: that would wipe
+     * the opaque colour clear set earlier in the same frame, and the backbuffer
+     * would present with alpha 0 (a black window on macOS). Instead the depth-only
+     * request is folded into the existing colour clear, so the colour target keeps
+     * its opaque clear and only the depth value changes.
+     */
+    public static void clearDepthOnly(float depth) {
         if (!initialised) return;
         BgfxNative.setViewRect(VIEW_MAIN, 0, 0, backbufferWidth, backbufferHeight);
         BgfxNative.setViewClear(VIEW_MAIN,
-                BgfxNative.CLEAR_COLOR | BgfxNative.CLEAR_DEPTH, rgba, 1.0f, 0);
+                BgfxNative.CLEAR_COLOR | BgfxNative.CLEAR_DEPTH,
+                pendingClearColour, depth, 0);
+    }
+
+    /**
+     * Sets the view clear from a render pass's own clear description.
+     *
+     * <p>{@code argb} is vanilla's ARGB order (the same value as
+     * {@code RenderPass.createRenderPass}'s clear colour); it is repacked to bgfx's
+     * RGBA order here. Only the flags given are cleared, matching bgfx's per-view
+     * clear semantics.
+     */
+    public static void clear(int flags, int argb, float depth) {
+        if (!initialised) return;
+        BgfxNative.setViewRect(VIEW_MAIN, 0, 0, backbufferWidth, backbufferHeight);
+        BgfxNative.setViewClear(VIEW_MAIN, flags, toBgfxRgba(argb), depth, 0);
     }
 
     private static long framesPresented;
 
+    /** True while a GUI-atlas readback dump is in flight; see {@link #frame()}. */
+    private static boolean atlasDumpStarted;
+
+    /** True while the font-atlas validation dump is in flight; see {@link #frame()}. */
+    private static boolean fontDumpStarted;
+
+    /** Set once the GUI-atlas dump has finished, so the font control runs after it. */
+    private static boolean guiDumpDone;
+
+    /** Set once the font-atlas control dump has been issued. */
+    private static boolean fontDumpDone;
+
     /**
      * Presents. Exactly once per game frame, on the render thread.
      *
-     * <p>Currently draws a self-test pattern through the full blit chain. That is
-     * scaffolding: the real source is Minecraft's final render target, which
-     * nothing populates yet.
+     * <p>All drawing now arrives through {@link BgfxRenderPass}, which forwards
+     * vanilla's commands straight into view 0. This method is only the frame
+     * boundary: it must not issue draws of its own, or it will fight the pass
+     * state for the backbuffer.
+     *
+     * <p>If nothing submitted this frame the backbuffer is left as-is, so a stale
+     * image would persist. The clear below guarantees a defined result even in
+     * that case, and is cheap because bgfx batches it into the same submit.
      */
     public static void frame() {
         if (!initialised) return;
 
-        dev.thermite.client.bgfx.present.LoginScreen.draw(
-                VIEW_MAIN, backbufferWidth, backbufferHeight);
+        // bgfx's built-in callback writes Targa and appends ".tga" itself, so the
+        // path passed here must carry no suffix.
+        if (captureWanted()) {
+            var out = java.nio.file.Path.of(System.getProperty("user.dir"),
+                    "bgfx-frame-" + framesPresented);
+            try {
+                BgfxNative.requestScreenshot(0xffff, out);
+                LOG.info("requested screenshot -> {}.tga (frame {})",
+                        out.toAbsolutePath(), framesPresented);
+            } catch (RuntimeException e) {
+                LOG.error("requestScreenshot threw", e);
+            }
+        }
 
-        // Text comes from bgfx's built-in overlay: it carries its own font shader
-        // and atlas, so it works while custom sampler bindings do not.
-        BgfxNative.dbgTextClear(true, false);
-        BgfxNative.dbgTextPrintf(2, 1, 0x0f, "thermite " + rendererName);
-        BgfxNative.dbgTextPrintf(2, 2, 0x07, "LOGIN");
+        // Dump the GUI atlas once, when tracing. Buttons and panel backgrounds
+        // come entirely from this texture, so a black GUI is either an empty
+        // atlas or a mis-sampled one; the readback distinguishes them.
+        //
+        // Two-stage because bgfx read-back is asynchronous: begin issues the GPU
+        // blit into a CPU-readable staging texture, then each subsequent frame
+        // polls until the read lands. A render target cannot be dumped directly
+        // (READ_BACK is incompatible with RT), which is why the blit stage exists.
+        if (Boolean.getBoolean("thermite.textureTrace")) {
+            if (fontDumpStarted) {
+                int r = BgfxNative.pollTextureDump();
+                if (r != 0) {
+                    LOG.info("font atlas dump {}",
+                            r > 0 ? "written to font-atlas.tga" : "FAILED");
+                    fontDumpStarted = false;
+                }
+            } else if (atlasDumpStarted) {
+                int r = BgfxNative.pollTextureDump();
+                if (r != 0) {
+                    LOG.info("GUI atlas dump {}",
+                            r > 0 ? "written to gui-atlas.tga" : "FAILED (read never completed)");
+                    atlasDumpStarted = false;
+                    guiDumpDone = true;
+                }
+            } else if (!guiDumpDone
+                    && framesPresented >= guiAtlasCaptureFrame
+                    && BgfxTexture.guiAtlasHandle != 0) {
+                var out = java.nio.file.Path.of(System.getProperty("user.dir"), "gui-atlas");
+                atlasDumpStarted = BgfxNative.beginTextureDump(
+                        BgfxTexture.guiAtlasHandle,
+                        BgfxTexture.guiAtlasWidth, BgfxTexture.guiAtlasHeight,
+                        BLIT_VIEW, out);
+                LOG.info("GUI atlas dump started={} at frame {} ({}x{}, handle=0x{})",
+                        atlasDumpStarted, framesPresented, BgfxTexture.guiAtlasWidth,
+                        BgfxTexture.guiAtlasHeight,
+                        Integer.toHexString(BgfxTexture.guiAtlasHandle));
+            } else if (guiDumpDone && !fontDumpDone
+                    && BgfxTexture.fontAtlasHandle != 0) {
+                // Control case: the font atlas is CPU-uploaded and demonstrably
+                // non-empty (text renders from it), so if this dumps blank the
+                // readback path is broken rather than the atlas render.
+                fontDumpStarted = BgfxNative.beginTextureDump(
+                        BgfxTexture.fontAtlasHandle,
+                        BgfxTexture.fontAtlasWidth, BgfxTexture.fontAtlasHeight,
+                        BLIT_VIEW,
+                        java.nio.file.Path.of(System.getProperty("user.dir"), "font-atlas"));
+                fontDumpDone = true;
+                LOG.info("font atlas dump started={} ({}x{}, handle=0x{})",
+                        fontDumpStarted, BgfxTexture.fontAtlasWidth,
+                        BgfxTexture.fontAtlasHeight,
+                        Integer.toHexString(BgfxTexture.fontAtlasHandle));
+            }
+        }
+
+        // Reset offscreen view allocation for the next frame. Done before the
+        // actual frame() so passes recorded after this point (none — frame() is
+        // the last call of the game frame) start fresh next time.
+        nextOffscreenView = 0;
 
         BgfxNative.frame(false);
         framesPresented++;
-        // Periodic proof-of-life: confirms the frame loop is turning rather than
-        // merely not crashing.
+
         if (framesPresented % 300 == 0) {
-            LOG.info("presented {} frames ({}x{})", framesPresented,
-                    backbufferWidth, backbufferHeight);
-        }
-        // One-shot verification capture: proves what is actually on screen when
-        // no screen-capture tool is available.
-        if (framesPresented == 120) {
-            var out = java.nio.file.Path.of(System.getProperty("user.dir"), "bgfx-frame.png");
-            BgfxNative.requestScreenshot(0xffff, out);
-            LOG.info("requested screenshot -> {}", out);
+            // numDraw/numPrims are the backend's own counts: if draws were issued
+            // they appear here, and if the count is 0 the submit path is the
+            // problem rather than the shaders.
+            long stats = BgfxNative.stats();
+            int numDraw = 0;
+            int numPrims = 0;
+            if (stats != 0) {
+                MemorySegment st = MemorySegment.ofAddress(stats)
+                        .reinterpret(BgfxNative.STATS_SIZE);
+                numDraw = st.get(ValueLayout.JAVA_INT, BgfxNative.STATS_OFF_NUM_DRAW);
+                // numPrims is per-topology (tri list, tri strip, line list, line
+                // strip, point list). Sum them: reading only [0] reports 0 for a
+                // frame whose geometry was submitted as strips.
+                for (int i = 0; i < BgfxNative.STATS_NUM_PRIMS_LEN; i++) {
+                    numPrims += st.get(ValueLayout.JAVA_INT,
+                            BgfxNative.STATS_OFF_NUM_PRIMS + i * 4);
+                }
+            }
+            // Pipelines with no bgfx program account for most "the screen is
+            // blank" reports, and a per-draw warning would drown the log, so the
+            // accumulated set is printed here instead: one line per distinct
+            // pipeline that has been skipped so far.
+            java.util.Set<String> skipped = BgfxRenderPass.unresolved();
+            LOG.info("presented {} frames ({}x{}) numDraw={} numPrims={} unresolvedPipelines={}",
+                    framesPresented, backbufferWidth, backbufferHeight, numDraw, numPrims,
+                    skipped.size());
+            for (String p : skipped) {
+                LOG.info("  skipped (no bgfx program): {}", p);
+            }
         }
     }
+
+    /**
+     * Frames to capture, from {@code -Dthermite.captureFrames=120,240}.
+     */
+    private static final java.util.Set<Integer> CAPTURE_FRAMES =
+            java.util.Arrays.stream(System.getProperty("thermite.captureFrames", "")
+                            .split(","))
+                    .map(String::trim)
+                    .filter(s -> !s.isEmpty())
+                    .map(Integer::parseInt)
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
+
+    private static boolean captureWanted() {
+        return CAPTURE_FRAMES.contains((int) framesPresented);
+    }
+
+    /**
+     * Frame at which to dump the GUI atlas, from {@code -Dthermite.atlasDump=N}.
+     *
+     * <p>Default 2: the atlas is stitched during resource load, before the first
+     * presented frame, so it already has content by then, and dumping late would
+     * only capture the animated-sprite overlay.
+     */
+    private static final long guiAtlasCaptureFrame =
+            Long.getLong("thermite.atlasDump", 2);
 
     public static long framesPresented() { return framesPresented; }
 

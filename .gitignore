@@ -41,3 +41,6 @@ replay_*.log
 
 # agent tooling state
 .nanocoder/
+
+# chat transcript dumps (agent tooling output, not source)
+nanocoder-chat-*.md

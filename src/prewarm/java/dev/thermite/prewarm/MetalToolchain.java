@@ -71,6 +71,73 @@ public final class MetalToolchain {
 
     private record Proc(int exitCode, String stdout, String stderr) {}
 
+    /**
+     * Compiles MSL to an object file and throws it away, reporting only failure.
+     *
+     * <p>Exists so the prewarm can fail the build instead of shipping a shader
+     * that bgfx will abort on. bgfx calls {@code newLibraryWithSource} from its
+     * own render thread and treats failure as fatal
+     * ({@code BGFX_FATAL(InvalidShader, "Failed to create %s shader.")}), so a
+     * bad shader is a process abort with no Java stack and no shader name.
+     * Compiling here costs a few milliseconds per stage and attributes the error
+     * to a label and a line number.
+     *
+     * @return null when the source compiles, otherwise the compiler's diagnostic
+     */
+    public static String validateSource(String msl) {
+        return validateSource(msl, "macos-metal2.1");
+    }
+
+    static String validateSource(String msl, String profile) {
+        List<String> cmd = List.of("xcrun", "-sdk", "macosx", "metal",
+                "-std=" + profile, "-x", "metal", "-c", "-o", "-", "-");
+        Proc r = runWithInput(cmd, msl);
+        // A missing toolchain is not a shader problem; say so distinctly rather
+        // than reporting every shader as broken. Two wordings occur in the wild:
+        // "unable to find utility \"metal\"" when xcrun has no such tool, and
+        // "cannot execute tool 'metal' due to missing Metal Toolchain" when the
+        // SDK ships xcrun but not the Metal compiler component.
+        if (r.exitCode != 0
+                && (r.stderr.contains("unable to find utility")
+                || r.stderr.contains("missing Metal Toolchain"))) {
+            return null;
+        }
+        return r.exitCode == 0 ? null : r.stderr.strip();
+    }
+
+    private static Proc runWithInput(List<String> cmd, String stdin) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(new ArrayList<>(cmd));
+            Process p = pb.start();
+            // Feed stdin on a separate thread and consume stdout/stderr
+            // concurrently. Writing all of stdin first can block once the child's
+            // stdout pipe fills (the Metal driver emits diagnostics), and closing
+            // the write stream while the child is still reading raises "Stream
+            // closed" out of the write itself. Threading all three pipes removes
+            // both deadlocks.
+            Thread writer = new Thread(() -> {
+                try (var in = p.getOutputStream()) {
+                    in.write(stdin.getBytes(StandardCharsets.UTF_8));
+                } catch (IOException ignored) {
+                    // The child may exit before reading all input; that is reported
+                    // through the exit code and stderr, not here.
+                }
+            });
+            writer.setDaemon(true);
+            writer.start();
+
+            byte[] out = p.getInputStream().readAllBytes();
+            byte[] err = p.getErrorStream().readAllBytes();
+            int code = p.waitFor();
+            writer.join(1000);
+            return new Proc(code, new String(out, StandardCharsets.UTF_8),
+                    new String(err, StandardCharsets.UTF_8));
+        } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+            return new Proc(-1, "", e.getMessage());
+        }
+    }
+
     private static Proc run(List<String> cmd, Path cwd) {
         try {
             ProcessBuilder pb = new ProcessBuilder(new ArrayList<>(cmd));

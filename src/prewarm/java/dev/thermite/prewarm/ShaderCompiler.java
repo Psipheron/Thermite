@@ -29,6 +29,13 @@ public final class ShaderCompiler implements AutoCloseable {
 
     public static final String MSL_ENTRY_POINT = "xlatMtlMain";
 
+    /**
+     * bgfx's Metal backend requires each stage's {@code [[buffer(0)]]} argument to
+     * be named this, and to be a struct. From {@code renderer_mtl.cpp}:
+     * {@code #define SHADER_UNIFORM_NAME "_mtl_u"}.
+     */
+    public static final String UNIFORM_BLOCK_NAME = "_mtl_u";
+
     public record Output(byte[] spirv, String source, long glslNanos, long crossNanos) {}
 
     private final long compiler;
@@ -127,7 +134,7 @@ public final class ShaderCompiler implements AutoCloseable {
                 check(rc, label, "compiler_compile");
 
                 String source = MemoryUtil.memUTF8(pSrc.get(0));
-                return backend == Backend.MSL ? renameEntryPoint(source) : source;
+                return backend == Backend.MSL ? adaptToBgfx(source) : source;
             } finally {
                 Spvc.spvc_context_destroy(ctx);
             }
@@ -141,15 +148,209 @@ public final class ShaderCompiler implements AutoCloseable {
     }
 
     /**
-     * bgfx looks up {@code xlatMtlMain} unconditionally when building a Metal
-     * program, and SPIRV-Cross emits {@code main0}. Renaming the definition here
-     * keeps the SPIR-V untouched and avoids a round-trip through
-     * spvc_compiler_rename_entry_point, which would require re-running the cross.
+     * Rewrites SPIRV-Cross's output into the shape bgfx's Metal backend requires.
+     *
+     * <p>Three things have to change, and none of them can be expressed through
+     * SPIRV-Cross options in a way that survives every shader:
+     *
+     * <ul>
+     *   <li><b>Entry point</b> — bgfx looks up {@code xlatMtlMain}
+     *       unconditionally (renderer_mtl.cpp), and SPIRV-Cross emits
+     *       {@code main0}.</li>
+     *   <li><b>Uniform block name</b> — bgfx reflects each stage's argument list
+     *       and asserts the buffer at slot 0 is named {@code _mtl_u}
+     *       ({@code SHADER_UNIFORM_NAME}) and is a struct. Our merged block is
+     *       named after whatever GlslPrep chose, so it must be renamed.</li>
+     *   <li><b>Attribute names</b> — bgfx builds its vertex descriptor by name
+     *       against {@code s_attribName} ({@code a_position}, {@code a_color0},
+     *       {@code a_texcoord0}, ...). SPIRV-Cross emits the GLSL identifiers
+     *       ({@code Position}, {@code Color}, {@code UV0}). A name bgfx does not
+     *       recognise is silently dropped from the descriptor, so the vertex
+     *       stream is never bound.</li>
+     * </ul>
+     *
+     * <p>These are pure textual edits on generated code, which is why they live
+     * here rather than as a second SPIRV-Cross pass: the SPIR-V is already
+     * correct, and re-running the cross would cost more than it buys.
      */
+    private static String adaptToBgfx(String msl) {
+        String out = renameEntryPoint(msl);
+        out = renameUniformBlock(out);
+        out = renameVertexAttributes(out);
+        out = renumberTextureStages(out);
+        return out;
+    }
+
+    /**
+     * Renumbers {@code [[texture(N)]]} / {@code [[sampler(N)]]} from the sampler's
+     * name suffix.
+     *
+     * <p>SPIRV-Cross assigns texture indices per stage, in declaration order,
+     * starting at 0. That is wrong for bgfx, which keeps a single binding slot per
+     * index shared across the vertex and fragment stages. Vanilla's samplers are
+     * named {@code SamplerN}, where N is the texture unit it binds
+     * ({@code bindTexture("Sampler2", ...)} targets unit 2). A pipeline that
+     * samples two different textures on different units — {@code gui_text} reads
+     * the lightmap ({@code Sampler2}) in the vertex stage and the font atlas
+     * ({@code Sampler0}) in the fragment stage — gets both renumbered to 0, so they
+     * collide: the second bind overwrites the first in slot 0, the font atlas is
+     * never bound, and text samples the (bright, uniform) lightmap. The symptom is
+     * solid blocky glyphs.
+     *
+     * <p>Restoring the name's numeric suffix as the index gives each sampler the
+     * unit vanilla actually binds it to. A name without a {@code SamplerN} form
+     * (there are none in the vanilla corpus) is left untouched.
+     */
+    private static String renumberTextureStages(String msl) {
+        // `texture2d<float> Sampler2 [[texture(0)]]` -> `[[texture(2)]]`
+        java.util.regex.Matcher tex = java.util.regex.Pattern.compile(
+                        "\\b(\\w*?Sampler(\\d+))\\s*\\[\\[texture\\((\\d+)\\)\\]\\]")
+                .matcher(msl);
+        StringBuilder out = new StringBuilder();
+        while (tex.find()) {
+            tex.appendReplacement(out, java.util.regex.Matcher.quoteReplacement(
+                    tex.group(1) + " [[texture(" + tex.group(2) + ")]]"));
+        }
+        tex.appendTail(out);
+        // `sampler Sampler2Smplr [[sampler(0)]]` -> `[[sampler(2)]]`
+        java.util.regex.Matcher smp = java.util.regex.Pattern.compile(
+                        "\\b(\\w*?Sampler(\\d+)\\w*)\\s*\\[\\[sampler\\((\\d+)\\)\\]\\]")
+                .matcher(out.toString());
+        StringBuilder out2 = new StringBuilder();
+        while (smp.find()) {
+            smp.appendReplacement(out2, java.util.regex.Matcher.quoteReplacement(
+                    smp.group(1) + " [[sampler(" + smp.group(2) + ")]]"));
+        }
+        smp.appendTail(out2);
+        return out2.toString();
+    }
+
+    /** bgfx looks up {@code xlatMtlMain}; SPIRV-Cross emits {@code main0}. */
     private static String renameEntryPoint(String msl) {
         return msl.replaceAll("(?m)^(vertex|fragment)\\s+([A-Za-z_][A-Za-z0-9_<>]*(?:\\s*\\*)?)\\s+main0\\s*\\(",
                 "$1 $2 " + MSL_ENTRY_POINT + "(");
     }
+
+    /**
+     * bgfx asserts the stage's {@code [[buffer(0)]]} argument is named
+     * {@code _mtl_u} and is a struct.
+     *
+     * <p>Two separate identifiers have to change, and doing only the first is
+     * silent:
+     *
+     * <ul>
+     *   <li>The <b>struct type</b>, which SPIRV-Cross names after the SPIR-V
+     *       block ({@code McUniforms}).</li>
+     *   <li>The <b>parameter name</b>, which SPIRV-Cross invents as a numbered
+     *       temporary ({@code _20}, {@code _22}, ...). Metal argument-buffer
+     *       reflection reports the <em>parameter</em> name, and bgfx compares that
+     *       against {@code SHADER_UNIFORM_NAME} to find the uniform buffer
+     *       ({@code renderer_mtl.cpp}, {@code processArguments}: {@code if (0 ==
+     *       bx::strCmp(arg->name(), SHADER_UNIFORM_NAME))}). Renaming only the
+     *       type leaves the argument called {@code _20}, so bgfx never recognises
+     *       it: {@code m_vshConstantBufferSize} stays 0, no {@code set*UniformBuffer}
+     *       is issued, and every user uniform reads as zero. The draw is still
+     *       submitted and counted — positions collapse to a degenerate clip-space
+     *       point — so the failure looks like "nothing renders" with no error.
+     *       </li>
+     * </ul>
+     *
+     * <p>The parameter rename keys off the type name, which the first substitution
+     * has just made unique, so it only matches the uniform-buffer argument.
+     *
+     * <p>SPIRV-Cross does not emit the block type only on the entry point: any
+     * helper function that reads the uniform block takes its own
+     * {@code constant _mtl_u& <temp>} parameter (e.g. {@code end_portal_layer}).
+     * Renaming only the entry parameter produces MSL that does not compile — the
+     * helper's body still reads {@code _mtl_u.X} (because a global
+     * {@code <temp>.} substitution rewrote it if the temp name happens to recur)
+     * while its parameter is still called {@code <temp>}. So every block
+     * parameter is renamed to {@code _mtl_u}, and every {@code <temp>.} reference
+     * for each captured temp is rewritten to match.
+     */
+    private static String renameUniformBlock(String msl) {
+        String renamed = msl
+                .replaceAll("\\bstruct\\s+McUniforms\\b", "struct " + UNIFORM_BLOCK_NAME)
+                .replaceAll("\\bconstant\\s+McUniforms\\b", "constant " + UNIFORM_BLOCK_NAME);
+
+        java.util.regex.Pattern param = java.util.regex.Pattern.compile(
+                "\\bconstant\\s+" + java.util.regex.Pattern.quote(UNIFORM_BLOCK_NAME)
+                        + "\\s*&\\s*([A-Za-z_][A-Za-z0-9_]*)");
+        // Collect the temp names first: rewriting declarations while iterating the
+        // matcher would invalidate match offsets.
+        java.util.Set<String> temps = new java.util.LinkedHashSet<>();
+        java.util.regex.Matcher m = param.matcher(renamed);
+        while (m.find()) temps.add(m.group(1));
+
+        String out = renamed;
+        for (String temp : temps) {
+            if (temp.equals(UNIFORM_BLOCK_NAME)) continue;
+            // Declaration: `constant _mtl_u& _152` -> `constant _mtl_u& _mtl_u`.
+            out = out.replaceAll(
+                    "\\bconstant\\s+" + java.util.regex.Pattern.quote(UNIFORM_BLOCK_NAME)
+                            + "\\s*&\\s*" + java.util.regex.Pattern.quote(temp) + "\\b",
+                    "constant " + UNIFORM_BLOCK_NAME + "& " + UNIFORM_BLOCK_NAME);
+            // Every remaining reference: `_152.GameTime` (member read) and
+            // `end_portal_layer(param, _152)` (the temp passed as an argument) both
+            // have to become `_mtl_u`. Anchoring on the dot alone misses the call
+            // site, producing "use of undeclared identifier '_152'". The temp is
+            // `_` + digits, which cannot collide with anything else in generated
+            // MSL, so a bare whole-word rewrite is safe.
+            out = out.replaceAll("\\b" + java.util.regex.Pattern.quote(temp) + "\\b",
+                    UNIFORM_BLOCK_NAME);
+        }
+        return out;
+    }
+
+    /**
+     * Maps GLSL attribute identifiers onto bgfx's reflection table.
+     *
+     * <p>bgfx builds its Metal vertex descriptor by comparing each reflected
+     * argument name against {@code s_attribName} ({@code a_position},
+     * {@code a_color0}, {@code a_normal}, {@code a_texcoord0..13}). A name it
+     * does not recognise is dropped from the descriptor without a word, so the
+     * stream is never bound and the draw reads zeros. Vanilla writes
+     * {@code Position} / {@code Color} / {@code UV0}, so those must be mapped.
+     *
+     * <p>Both sites must be renamed, and it is easy to do only the first:
+     * SPIRV-Cross emits a member declaration ({@code float3 Position
+     * [[attribute(0)]];}) <em>and</em> reads it in the function body
+     * ({@code in.Position}). Renaming only the declaration produces MSL that
+     * does not compile, and because bgfx compiles shaders on its own render
+     * thread the failure surfaces as a {@code BGFX FATAL: Failed to create
+     * Vertex shader} abort rather than as a rejected handle.
+     *
+     * <p>The access rewrite is anchored to the {@code .} so it cannot touch an
+     * unrelated identifier that happens to share the name; a struct member name
+     * after a dot is unambiguous in generated MSL.
+     */
+    private static String renameVertexAttributes(String msl) {
+        String out = msl;
+        for (var e : ATTRIBUTE_NAMES.entrySet()) {
+            // e.g. `float4 Color [[attribute(1)]];` -> `float4 a_color0 [[attribute(1)]];`
+            out = out.replaceAll(
+                    "(?m)^(\\s*[A-Za-z_][A-Za-z0-9_]*\\s+)" + e.getKey()
+                            + "(\\s*\\[\\[attribute\\(\\d+\\)\\]\\])",
+                    "$1" + e.getValue() + "$2");
+            // e.g. `in.Color` -> `in.a_color0`
+            out = out.replaceAll("\\.\\b" + e.getKey() + "\\b",
+                    "." + e.getValue());
+        }
+        return out;
+    }
+
+    /**
+     * GLSL attribute identifier to bgfx attribute name. Ordered so that the
+     * {@code UV1}/{@code UV2} entries cannot shadow {@code UV0} through a prefix
+     * match — the regex anchors on a whole word via the surrounding group.
+     */
+    private static final java.util.Map<String, String> ATTRIBUTE_NAMES = java.util.Map.of(
+            "Position", "a_position",
+            "Normal", "a_normal",
+            "Color", "a_color0",
+            "UV0", "a_texcoord0",
+            "UV1", "a_texcoord1",
+            "UV2", "a_texcoord2");
 
     private static int backendId(Backend backend) {
         return switch (backend) {

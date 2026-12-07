@@ -34,15 +34,36 @@ import java.util.List;
  */
 public final class BgfxShaderBlob {
 
-    /** Encode version. bgfx rejects anything below 12. */
-    public static final int VERSION = 14;
+    /**
+     * Encode version. 12 matches the chunks bgfx embeds in the shipped native, so
+     * it is the version this backend was built against.
+     *
+     * <p>Version changes the wire format: {@code num} is a uint8 below 14 and a
+     * uint16 from 14 on ({@code readUniformNum}). Declaring a version the backend
+     * was not built for is not rejected up front — {@code bgfx_create_shader} is
+     * deferred — it misparses the chunk on the render thread and surfaces as an
+     * asynchronous "Failed to create shader" abort.
+     */
+    public static final int VERSION = 12;
 
     /** Uniform types, from {@code bgfx::UniformType}. */
     public static final int UNIFORM_TYPE_SAMPLER = 0;
     public static final int UNIFORM_TYPE_VEC4 = 2;
+    public static final int UNIFORM_TYPE_MAT3 = 3;
+    public static final int UNIFORM_TYPE_MAT4 = 4;
 
-    /** Texture dimensions, from {@code bgfx::TextureDimension}. */
-    public static final int DIMENSION_2D = 1;
+    /**
+     * Texture dimensions, from {@code bgfx::TextureDimension}.
+     *
+     * <p>{@code 0=None, 1=1D, 2=2D, 3=3D, 4=Cube, 5=Count}. The offset is real:
+     * 2 is 2D, not 1. Verified by parsing the sampler chunks bgfx embeds in the
+     * shipped native — every 2D sampler there carries {@code texInfo = 0x0200},
+     * i.e. dimension 2.
+     */
+    public static final int DIMENSION_1D = 1;
+    public static final int DIMENSION_2D = 2;
+    public static final int DIMENSION_3D = 3;
+    public static final int DIMENSION_CUBE = 4;
 
     /** One uniform as it appears in the shader binary. */
     public record Uniform(String name, int type, int num,
@@ -67,7 +88,7 @@ public final class BgfxShaderBlob {
                                List<Uniform> uniforms, byte[] payload) {
         int size = 4 + 4 + 4 + 4 + 4 + 2;
         for (Uniform u : uniforms) {
-            size += 1 + u.name().length() + 1 + 2 + 2 + 2 + 2 + 2;
+            size += 1 + u.name().length() + 1 + (VERSION < 14 ? 1 : 2) + 2 + 2 + 2 + 2;
         }
         size += 4;                  // shaderSize
         size += payload.length + 1; // payload + NUL
@@ -88,7 +109,12 @@ public final class BgfxShaderBlob {
             System.arraycopy(name, 0, out, p, name.length);
             p += name.length;
             out[p++] = (byte) u.type();
-            p = u16(out, p, u.num());
+            // `num` is uint8 before version 14, uint16 from 14 (readUniformNum).
+            if (VERSION < 14) {
+                out[p++] = (byte) u.num();
+            } else {
+                p = u16(out, p, u.num());
+            }
             p = u16(out, p, u.regIndex());
             p = u16(out, p, u.regCount());
             p = u16(out, p, (u.texComponent() & 0xff) | ((u.texDimension() & 0xff) << 8));
