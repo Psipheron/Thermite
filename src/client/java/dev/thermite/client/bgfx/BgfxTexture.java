@@ -161,12 +161,20 @@ public final class BgfxTexture extends GpuTexture {
 
     private int allocate() {
         int fmt = bgfxFormat(getFormat());
-        // Render targets must be created with BGFX_TEXTURE_RT so bgfx can bind them
-        // as frame-buffer attachments; a plain sampled texture is rejected as an
-        // attachment. Sampled-only textures keep the clamp/point sampler flags.
+        // Render targets must be created with BGFX_TEXTURE_RT so bgfx can bind
+        // them as frame-buffer attachments; a plain sampled texture is rejected
+        // as an attachment. The two flag sets live in the same uint64_t — OR
+        // them rather than picking one or the other. Vanilla's GUI atlas is the
+        // case where it matters: it is created with USAGE_RENDER_ATTACHMENT
+        // because vanilla draws cursor overlays and tooltip flashes into it, but
+        // it is also sampled every frame as the GUI texture atlas. Picking RT
+        // alone leaves the sampler flags unset and the Metal backend allocates a
+        // pixel format not configured for sampling — every sample comes back as
+        // a flat tint, which is exactly the "textures don't render" symptom.
+        long samplerFlags = FLAGS_CLAMP_POINT;
         long flags = isRenderTarget()
-                ? BgfxNative.TEXTURE_RT
-                : FLAGS_CLAMP_POINT;
+                ? BgfxNative.TEXTURE_RT | samplerFlags
+                : samplerFlags;
         int h = BgfxNative.createTexture2D(getWidth(0), getHeight(0),
                 getMipLevels() > 1, 1, fmt, flags, 0L);
         if (Boolean.getBoolean("thermite.textureTrace") && getLabel().contains("gui")) {
