@@ -558,6 +558,10 @@ public final class BgfxRenderPass implements RenderPass {
     private static final java.util.Map<String, Integer> ATLAS_FILL_COUNT =
             java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>());
 
+    /** One-shot guard for {@code thermite.uniformDump}; keys are block/member. */
+    private static final java.util.Set<String> DEBUG_DUMPED =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
     private void flushDraw(int indexCount, int firstIndex, int baseVertex) {
         if (!bindVertexBuffer(baseVertex, VERTEX_COUNT_UNBOUNDED)) {
             drawsDropped++;
@@ -647,6 +651,27 @@ public final class BgfxRenderPass implements RenderPass {
             // The Y reflection above reverses winding; without this the sprite
             // quads are all culled and the atlas stays empty. See FLIP_ATLAS.
             use &= ~(BgfxState.CULL_CW | BgfxState.CULL_CCW);
+        }
+        if (Boolean.getBoolean("thermite.noCull")) {
+            // Disable face culling only, leaving depth test and writes intact.
+            // forceState also drops depth, which confounds any winding test, so
+            // this is the clean A/B for "is the missing-face bug culling?".
+            use &= ~(BgfxState.CULL_CW | BgfxState.CULL_CCW);
+        }
+        if (Boolean.getBoolean("thermite.invertCull")) {
+            // Tests vanilla's actual triangle winding against bgfx's. bgfx's Metal
+            // backend defaults front-face winding to CLOCKWISE and maps
+            // CULL_CW -> setCullMode(Front), CULL_CCW -> setCullMode(Back). Vanilla
+            // (GL) is front=CCW + cull back, so the GL-equivalent is CULL_CW. This
+            // flip exists purely so the mapping can be measured against a running
+            // build instead of assumed; see the noCull flag for the definitive test.
+            if ((use & BgfxState.CULL_CW) != 0) {
+                use &= ~BgfxState.CULL_CW;
+                use |= BgfxState.CULL_CCW;
+            } else if ((use & BgfxState.CULL_CCW) != 0) {
+                use &= ~BgfxState.CULL_CCW;
+                use |= BgfxState.CULL_CW;
+            }
         }
         BgfxNative.setState(use, 0);
 
@@ -798,6 +823,26 @@ public final class BgfxRenderPass implements RenderPass {
                 byte[] src = block;
                 String memberName = slotName(m);
                 boolean intAsVec4 = m.kind() == 4;
+                if (Boolean.getBoolean("thermite.uniformDump")
+                        && m.kind() == 4 && DEBUG_DUMPED.add(blockEntry.getKey() + "/" + memberName)) {
+                    // One-shot: print the first few int32s of each integer member
+                    // so the actual chunk origin / atlas size can be eyeballed. A
+                    // chunk shader sampling the wrong TextureSize draws black, and a
+                    // wrong ChunkPosition draws at the origin; both are invisible
+                    // from the API, so read the bytes instead of guessing.
+                    int dumpN = Math.min(len, 16) / 4;
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < dumpN; i++) {
+                        int v = ((src[off + i * 4] & 0xff))
+                              | ((src[off + i * 4 + 1] & 0xff) << 8)
+                              | ((src[off + i * 4 + 2] & 0xff) << 16)
+                              | ((src[off + i * 4 + 3] & 0xff) << 24);
+                        if (i > 0) sb.append(", ");
+                        sb.append(v);
+                    }
+                    System.out.printf("uniformDump %s.%s off=%d len=%d ints=[%s]%n",
+                            blockEntry.getKey(), memberName, off, len, sb);
+                }
                 if (!Boolean.getBoolean("thermite.noProjFix")
                         && m.kind() == 1 && "ProjMat".equals(memberName)) {
                     // Only a mat4 (kind 1) is a candidate for the NDC conversion and
@@ -855,8 +900,20 @@ public final class BgfxRenderPass implements RenderPass {
                             // ints lose precision (and the std140 values we handle
                             // here — chunk origin, camera origin, atlas dimensions,
                             // menu blur, RGSS flag — are all small enough).
+                            float fv = (float) intBits;
+                            if (Boolean.getBoolean("thermite.noRgss")
+                                    && "UseRgss".equals(memberName)) {
+                                // Diagnostic: vanilla passes UseRgss=1, which routes
+                                // the chunk fragment shader through sampleRGSS. That
+                                // path was unreachable before the integer-binding fix
+                                // (UseRgss was unbound = 0 = sampleNearest), so a bug
+                                // in the generated RGSS sampler would only surface now.
+                                // Force it to 0 to fall back to sampleNearest and see
+                                // whether the black chunks come back.
+                                fv = 0f;
+                            }
                             seg.set(java.lang.foreign.ValueLayout.JAVA_FLOAT,
-                                    (long) i * 4, (float) intBits);
+                                    (long) i * 4, fv);
                         }
                     } else {
                         MemorySegment.copy(src, off, seg,

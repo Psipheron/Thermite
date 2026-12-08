@@ -175,8 +175,22 @@ public final class BgfxTexture extends GpuTexture {
         long flags = isRenderTarget()
                 ? BgfxNative.TEXTURE_RT | samplerFlags
                 : samplerFlags;
+        // Never allocate mip levels for a render target. We only ever write mip 0
+        // into one: the sprite blit that fills the blocks/GUI atlases renders into
+        // the attachment's base level, and nothing in this backend runs a mip
+        // generation pass. Vanilla's GL path calls glGenerateMipmap after
+        // stitching; there is no equivalent here. If the texture advertises N mips
+        // but only level 0 is populated, a shader that samples with an explicit or
+        // derivative-derived LOD > 0 reads the uninitialised black levels — which
+        // is precisely why terrain draws with the right geometry but no texture,
+        // and why flat/grazing faces (high screen-space derivative -> high LOD)
+        // vanish while face-on surfaces (LOD 0) are the only ones that survive.
+        // Advertising a single level makes every sample clamp to mip 0: slightly
+        // aliased at distance, but actually textured, which is the correct
+        // trade until a real mipgen pass exists.
+        boolean wantMips = getMipLevels() > 1 && !isRenderTarget();
         int h = BgfxNative.createTexture2D(getWidth(0), getHeight(0),
-                getMipLevels() > 1, 1, fmt, flags, 0L);
+                wantMips, 1, fmt, flags, 0L);
         if (Boolean.getBoolean("thermite.textureTrace") && getLabel().contains("gui")) {
             System.out.printf("allocate %s %dx%d mips=%d rt=%s -> 0x%x%n",
                     getLabel(), getWidth(0), getHeight(0), getMipLevels(),
@@ -285,6 +299,15 @@ public final class BgfxTexture extends GpuTexture {
                     usage(), isRenderTarget(), getWidth(0), getHeight(0),
                     getMipLevels(), fb, handle);
         }
+        if (getLabel() != null && getLabel().contains("atlas/blocks")) {
+            blocksAtlasHandle = handle;
+            blocksAtlasWidth = getWidth(0);
+            blocksAtlasHeight = getHeight(0);
+            blocksAtlasMips = getMipLevels();
+            System.out.printf("blocks atlas: %dx%d mips=%d fmt=%d handle=0x%x%n",
+                    blocksAtlasWidth, blocksAtlasHeight, blocksAtlasMips,
+                    bgfxFormat(getFormat()), handle);
+        }
         // Also capture the font atlas so the dump path itself can be validated:
         // it is CPU-uploaded and known to contain data, so if it dumps blank the
         // readback is broken rather than the atlas.
@@ -319,6 +342,20 @@ public final class BgfxTexture extends GpuTexture {
     static int guiAtlasFrameBuffer = 0xffff;
     static int guiAtlasWidth;
     static int guiAtlasHeight;
+
+    /**
+     * The blocks atlas's texture handle, captured whether or not tracing is on.
+     *
+     * <p>This is the texture every chunk face samples ({@code Sampler0} in the
+     * terrain shader). When terrain draws but comes out black, the two candidate
+     * causes are "the atlas is empty" and "the atlas is full but sampled wrong",
+     * and they need opposite fixes — so the atlas has to be read back and looked at,
+     * not inferred.
+     */
+    static int blocksAtlasHandle = 0;
+    static int blocksAtlasWidth;
+    static int blocksAtlasHeight;
+    static int blocksAtlasMips;
 
     /**
      * Maps Minecraft's four-format enum onto bgfx's much larger one.

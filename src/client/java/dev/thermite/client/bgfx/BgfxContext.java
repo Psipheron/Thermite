@@ -385,6 +385,10 @@ public final class BgfxContext {
     /** Set once the font-atlas control dump has been issued. */
     private static boolean fontDumpDone;
 
+    /** Blocks-atlas dump state, independent of the GUI/font chain above. */
+    private static boolean blocksDumpStarted;
+    private static boolean blocksDumpDone;
+
     /**
      * Presents. Exactly once per game frame, on the render thread.
      *
@@ -465,6 +469,42 @@ public final class BgfxContext {
                         fontDumpStarted, BgfxTexture.fontAtlasWidth,
                         BgfxTexture.fontAtlasHeight,
                         Integer.toHexString(BgfxTexture.fontAtlasHandle));
+            }
+        }
+
+        // Dump the BLOCKS atlas (the texture every chunk face samples) once, at a
+        // configurable frame. This is independent of the GUI/font chain above and
+        // gated on its own property so it can run without textureTrace.
+        //
+        // "Terrain draws but is black" has two possible causes that need opposite
+        // fixes: the atlas is empty (the sprite blit never wrote it) or it is full
+        // but sampled wrong (bad UV/TextureSize/mip). The only way to tell them
+        // apart is to read the atlas back and look — inferring from screenshots of
+        // the finished frame cannot distinguish "black because empty" from "black
+        // because mis-sampled".
+        long blocksDumpFrame = Long.getLong("thermite.blocksDump", -1);
+        if (blocksDumpFrame >= 0) {
+            if (blocksDumpStarted) {
+                int r = BgfxNative.pollTextureDump();
+                if (r != 0) {
+                    LOG.info("blocks atlas dump {}",
+                            r > 0 ? "written to blocks-atlas.tga" : "FAILED (read never completed)");
+                    blocksDumpStarted = false;
+                    blocksDumpDone = true;
+                }
+            } else if (!blocksDumpDone
+                    && framesPresented >= blocksDumpFrame
+                    && BgfxTexture.blocksAtlasHandle != 0) {
+                blocksDumpStarted = BgfxNative.beginTextureDump(
+                        BgfxTexture.blocksAtlasHandle,
+                        BgfxTexture.blocksAtlasWidth, BgfxTexture.blocksAtlasHeight,
+                        BLIT_VIEW,
+                        java.nio.file.Path.of(System.getProperty("user.dir"), "blocks-atlas"));
+                LOG.info("blocks atlas dump started={} at frame {} ({}x{} mips={} handle=0x{})",
+                        blocksDumpStarted, framesPresented,
+                        BgfxTexture.blocksAtlasWidth, BgfxTexture.blocksAtlasHeight,
+                        BgfxTexture.blocksAtlasMips,
+                        Integer.toHexString(BgfxTexture.blocksAtlasHandle));
             }
         }
 
