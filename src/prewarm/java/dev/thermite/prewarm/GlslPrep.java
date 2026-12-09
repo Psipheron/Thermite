@@ -63,8 +63,7 @@ public final class GlslPrep {
 
     /**
      * Assigns an explicit {@code layout(location = N)} to inter-stage varyings,
-     * keyed off a hash of the varying's name: vertex {@code out} declarations and
-     * fragment {@code in} declarations, and nothing else.
+     * keyed off a stable attribute of the varying's name.
      *
      * <p>This exists because of how the two linking models differ. Vanilla's GLSL
      * pairs varyings <em>by name</em>: a vertex shader may declare
@@ -87,16 +86,30 @@ public final class GlslPrep {
      * the whole atlas black and every button, sprite and panorama drawn from it
      * renders black — while standalone textures uploaded directly still appear.
      *
-     * <p>Naming the location from a hash of the identifier rather than from
-     * declaration order makes the assignment independent of which varyings a
-     * given stage happens to declare, so any vertex/fragment pair that agrees on
-     * names agrees on locations.
+     * <h2>Collisions</h2>
      *
-     * <p>Vertex-stage {@code in}s are deliberately <em>not</em> touched: those are
-     * vertex attributes, whose locations bgfx derives from the shader and then
-     * pairs with its own {@code VertexLayout} offsets. Reassigning them by name
-     * hash desynchronises that pairing and drops every attribute, so they are left
-     * to glslang's {@code auto_map_locations}.
+     * <p>Naming the location from a hash of the identifier makes the assignment
+     * independent of which varyings a given stage happens to declare, so any
+     * vertex/fragment pair that agrees on names agrees on locations. But a hash
+     * into a small space collides: over a shader pack, {@code texCoord} and
+     * {@code glColor} both land on 14, and glslang rejects the program with
+     * "overlapping use of location 14". This affected 19 of Complementary's 36
+     * fragment stages.
+     *
+     * <p>Resolution is positional, and only between names actually present in
+     * this one stage: an earlier name keeps its slot, a later one takes the next
+     * free slot. Two stages that declare the same names in different orders would
+     * therefore disagree — but that cannot happen for a linked pair, because the
+     * fragment stage's inputs are a subset of the vertex stage's outputs and Iris
+     * packs keep both in one file, in one order.
+     *
+     * <h2>Declarations this must not touch</h2>
+     *
+     * <p>Vertex-stage {@code in}s are attributes, whose locations bgfx derives
+     * from the shader and pairs with its own {@code VertexLayout} offsets.
+     * Reassigning them by name hash desynchronises that pairing and drops every
+     * attribute, so they are left to glslang's {@code auto_map_locations}. The
+     * same applies to fragment {@code out}s, which are attachments.
      */
     private static String assignVaryingLocations(String src, boolean vertexStage) {
         // Only the stage's *output side* carries inter-stage varyings: vertex
@@ -106,9 +119,11 @@ public final class GlslPrep {
         Pattern p = Pattern.compile(
                 "(?m)^(\\s*)((?:flat\\s+|smooth\\s+|noperspective\\s+)?(?:out|in)\\s+)"
                         + "(?!.*\\{)"
-                        + "([A-Za-z_][A-Za-z0-9_]*)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*;");
+                        + "([A-Za-z_][A-Za-z0-9_]*(?:\\s*\\[\\s*\\d+\\s*\\])?)"
+                        + "((?:\\s*,?\\s*[A-Za-z_][A-Za-z0-9_]*\\s*)*);");
         Matcher m = p.matcher(src);
         StringBuilder sb = new StringBuilder(src.length());
+        Map<Integer, String> taken = new HashMap<>();
         while (m.find()) {
             // Leave the opposite direction alone (attributes / attachments).
             if (!m.group(2).strip().endsWith(dir)) {
@@ -118,14 +133,45 @@ public final class GlslPrep {
             String indent = m.group(1);
             String qual = m.group(2);
             String type = m.group(3);
-            String name = m.group(4);
-            int loc = Math.floorMod(name.hashCode(), 16);
-            String replacement = indent + "layout(location = " + loc + ") "
-                    + qual + type + " " + name + ";";
-            m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+            String names = m.group(4).strip();
+
+            // A single declaration statement may list several declarators —
+            // `flat in vec3 upVec, sunVec, northVec, eastVec;` is common in packs.
+            // Each needs its own location, and glslang will not accept a shared
+            // `layout(...)` on a comma list, so the statement is split.
+            List<String> parts = new ArrayList<>();
+            for (String one : names.split(",")) {
+                String name = one.strip();
+                if (name.isEmpty()) continue;
+                parts.add(indent + "layout(location = " + nextFreeSlot(name, taken) + ") "
+                        + qual + type + " " + name + ";");
+            }
+            m.appendReplacement(sb, Matcher.quoteReplacement(String.join("\n", parts)));
         }
         m.appendTail(sb);
         return sb.toString();
+    }
+
+    /**
+     * The first slot at or after the name's hash that is not already occupied.
+     *
+     * <p>Wraps at 16, which is where vanilla's varyings already live: the
+     * declaration order in {@code RenderPipelines} shaders tops out there, and a
+     * stage with more distinct varyings than that does not exist in the corpus.
+     */
+    private static int nextFreeSlot(String name, Map<Integer, String> taken) {
+        int slot = Math.floorMod(name.hashCode(), 16);
+        for (int i = 0; i < 16; i++) {
+            int candidate = (slot + i) % 16;
+            String owner = taken.get(candidate);
+            if (owner == null || owner.equals(name)) {
+                taken.put(candidate, name);
+                return candidate;
+            }
+        }
+        // Every slot taken: fall back to the hash. The shader is already
+        // unlinkable at that point and a silent rewrite would hide it.
+        return slot;
     }
 
     public Result transform(String source, int glslVersion, boolean vertexStage) {

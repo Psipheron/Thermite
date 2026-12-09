@@ -23,6 +23,31 @@ repositories {
 			includeGroup 'net.caffeinemc'
 		}
 	}
+	// JUnit 5 is not on libraries.minecraft.net either, and the same mirror-first
+	// behaviour defeats the `mavenCentral()` above: the resolve fails against
+	// https://libraries.minecraft.net/org/junit/junit-bom/ and never falls back to
+	// Central. `exclusiveContent` both *selects* the repository for these groups
+	// and *removes* them from every other one, so the mirror is not consulted.
+	//
+	// The URL is spelled out rather than reusing `mavenCentral()` inside
+	// `forRepository` so the repository this resolves against is unambiguous — a
+	// second failed run costs more than the duplication.
+	//
+	// Groups: org.junit (the BOM), org.junit.jupiter / org.junit.platform (the
+	// artifacts), plus the two transitive libraries the Jupiter API depends on.
+	exclusiveContent {
+		forRepository {
+			maven {
+				name = 'MavenCentralForTests'
+				url = 'https://repo1.maven.org/maven2'
+			}
+		}
+		filter {
+			includeGroupByRegex 'org\\.junit.*'
+			includeGroup 'org.opentest4j'
+			includeGroup 'org.apiguardian'
+		}
+	}
 }
 
 loom {
@@ -41,6 +66,15 @@ loom {
 sourceSets {
 	prewarm {
 		java.srcDirs = ['src/prewarm/java']
+	}
+	// Tests cover the prewarm pipeline (GlslPrep, ShaderCompiler) because that is
+	// where the shader translation decisions live. Deliberately *not* wired to the
+	// client source set: a test that needs a Minecraft classpath, a GL context or
+	// a window is an integration test wearing a unit test's clothes, and those
+	// fail for environment reasons and get ignored. The prewarm tool is reflective
+	// by design so it can be exercised headlessly; the tests hold it to that.
+	test {
+		java.srcDirs = ['src/test/java']
 	}
 }
 
@@ -66,6 +100,37 @@ dependencies {
 	prewarmRuntimeOnly "org.lwjgl:lwjgl:3.4.3:natives-${lwjgl_natives}"
 	prewarmRuntimeOnly "org.lwjgl:lwjgl-shaderc:3.4.3:natives-${lwjgl_natives}"
 	prewarmRuntimeOnly "org.lwjgl:lwjgl-spvc:3.4.3:natives-${lwjgl_natives}"
+
+	// The tests exercise the real translator end to end, so they need the same
+	// shaderc/spvc stack the prewarm tool uses — including the natives, which are
+	// what actually turn GLSL into SPIR-V. Without them the compile tests would
+	// pass by never running the code they claim to test.
+	testImplementation sourceSets.prewarm.output
+	testImplementation "org.lwjgl:lwjgl:3.4.3"
+	testImplementation "org.lwjgl:lwjgl-shaderc:3.4.3"
+	testImplementation "org.lwjgl:lwjgl-spvc:3.4.3"
+	testRuntimeOnly "org.lwjgl:lwjgl:3.4.3:natives-${lwjgl_natives}"
+	testRuntimeOnly "org.lwjgl:lwjgl-shaderc:3.4.3:natives-${lwjgl_natives}"
+	testRuntimeOnly "org.lwjgl:lwjgl-spvc:3.4.3:natives-${lwjgl_natives}"
+
+	testImplementation platform('org.junit:junit-bom:5.11.4')
+	testImplementation 'org.junit.jupiter:junit-jupiter'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('test', Test) {
+	useJUnitPlatform()
+	// Shader compilation is the slow part (a few hundred ms per GLSL->SPIR-V
+	// round trip). Nothing here is timing-sensitive, so let the classes share a
+	// JVM rather than paying fork cost per class.
+	maxParallelForks = 1
+	testLogging {
+		events 'passed', 'failed', 'skipped'
+		exceptionFormat = 'full'
+	}
+	// glslang and SPIRV-Cross print to stdout on success paths too; keep them out
+	// of the report unless a test fails.
+	systemProperty 'org.slf4j.simpleLogger.defaultLogLevel', 'warn'
 }
 
 /**
@@ -127,6 +192,54 @@ dependencies {
 	// forbids.
 	if (project.hasProperty('sodiumRuntime')) {
 		modRuntimeOnly "net.caffeinemc:sodium-fabric:${project.sodium_version}"
+	}
+}
+
+/**
+ * Compiles a shader pack's entry points instead of the vanilla corpus.
+ *
+ * <p>Run with {@code ./gradlew prewarmPack -PpackDir=/path/to/pack}. Output goes
+ * to {@code build/prewarm-pack/} so it cannot be confused with, or silently
+ * copied over, the vanilla artifacts that ship.
+ *
+ * <p>Deliberately separate from {@code prewarmShaders}: that task needs
+ * {@code clientClasses} on the classpath so {@code PipelineCensus} can enumerate
+ * {@code RenderPipelines}. A pack declares none of those constants, so this task
+ * runs the prewarm tool alone — which is also why it can be exercised before the
+ * shader transpiler is finished.
+ */
+tasks.register('prewarmPack', JavaExec) {
+	group = 'thermite'
+	description = 'Compiles a shader pack (OptiFine/Iris) to bgfx artifacts'
+	// The prewarm tool is reflective and a pack needs no game classes, so this
+	// does not depend on clientClasses and can run on a clean checkout.
+	classpath = sourceSets.prewarm.runtimeClasspath
+	mainClass = 'dev.thermite.prewarm.Prewarm'
+	jvmArgs '-Xmx2G'
+	// LWJGL allocates shaderc's source string on its own thread-local memory
+	// stack, which defaults to 64 KB. A pack shader is not a vanilla one:
+	// `gbuffers_terrain.vsh` flattens to 404 KB across 94 includes, against 917
+	// bytes for vanilla's largest. Without this the compile fails with
+	// "OutOfMemoryError: Out of stack space" from inside
+	// shaderc_compile_into_spv, which reads as a shaderc bug rather than a
+	// sizing one.
+	jvmArgs '-Dorg.lwjgl.system.stackSize=4194304'
+	systemProperty 'java.awt.headless', 'true'
+	if (!project.hasProperty('packDir')) {
+		doFirst {
+			throw new GradleException(
+					"prewarmPack needs -PpackDir=/path/to/shaderpack (the directory containing shaders/)")
+		}
+	}
+	args = [
+		'--pack', project.findProperty('packDir') ?: '',
+		'--out', layout.buildDirectory.dir('prewarm-pack').get().asFile.absolutePath,
+	]
+	if (project.hasProperty('backend')) {
+		args '--backend', project.property('backend').toString()
+	}
+	if (project.hasProperty('metallib')) {
+		args '--metallib'
 	}
 }
 

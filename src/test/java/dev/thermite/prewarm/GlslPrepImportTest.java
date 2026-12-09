@@ -1,0 +1,133 @@
+package dev.thermite.prewarm;
+
+import org.junit.jupiter.api.Test;
+
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Baseline coverage for {@link GlslPrep}, the preprocessing half of the prewarm
+ * pipeline.
+ *
+ * <p>These tests pin the <em>current</em> behaviour that the shipped corpus
+ * depends on: vanilla's 85 shader files are {@code #version 330} with
+ * {@code #moj_import} and {@code layout(std140) uniform} blocks. A regression
+ * here does not produce a build error — it produces a silently wrong artifact
+ * that surfaces at runtime as a black atlas or a world drawn at the origin —
+ * which is why the coverage is worth more than the assertions look.
+ *
+ * <p>Nothing here touches Minecraft. {@code GlslPrep} takes its includes as a map
+ * and its source as a string, so the whole transform is exercisable headlessly.
+ */
+class GlslPrepImportTest {
+
+    private static GlslPrep prep() {
+        return new GlslPrep(Map.of());
+    }
+
+    private static GlslPrep prep(Map<String, String> includes) {
+        return new GlslPrep(includes);
+    }
+
+    @Test
+    void resolvesMojImportAndStripsItsVersionLine() {
+        String include = """
+                #version 330
+
+                float helper() { return 1.0; }
+                """;
+        String source = """
+                #version 330
+
+                #moj_import <test:helper.glsl>
+
+                void main() { float x = helper(); }
+                """;
+
+        GlslPrep.Result result = prep(Map.of("test:helper.glsl", include))
+                .transform(source, 450, true);
+
+        assertTrue(result.source().contains("float helper()"),
+                "the imported body must be inlined");
+        assertFalse(result.source().contains("#moj_import"),
+                "the import directive must be gone");
+        // Exactly one #version survives, and it is the one GlslPrep writes.
+        assertEquals(1, countOccurrences(result.source(), "#version"),
+                "every include's #version must be dropped, not just the first");
+        assertTrue(result.source().startsWith("#version 450"),
+                "the emitted version must be the one requested by the caller");
+    }
+
+    /**
+     * Vanilla re-imports the same file twice ({@code rendertype_end_portal.vsh}
+     * pulls {@code projection.glsl} both directly and via another include). MC's
+     * loader is idempotent, so ours must be; a second copy of a uniform block
+     * declaration would be a redefinition error.
+     */
+    @Test
+    void repeatedImportIsIdempotent() {
+        String include = """
+                #version 330
+                float twice() { return 2.0; }
+                """;
+        String source = """
+                #version 330
+                #moj_import <test:dup.glsl>
+                #moj_import <test:dup.glsl>
+                void main() { float x = twice(); }
+                """;
+
+        String out = prep(Map.of("test:dup.glsl", include))
+                .transform(source, 450, true).source();
+
+        assertEquals(1, countOccurrences(out, "float twice()"),
+                "an include imported twice must be inlined once");
+    }
+
+    /**
+     * The guard is per-{@code GlslPrep} instance and {@code inline} recurses, so
+     * this also covers the transitive case: a -> b -> a must terminate.
+     */
+    @Test
+    void transitiveImportTerminatesOnCycle() {
+        Map<String, String> includes = Map.of(
+                "a.glsl", "#version 330\n#moj_import <b.glsl>\nfloat a() { return 1.0; }\n",
+                "b.glsl", "#version 330\n#moj_import <a.glsl>\nfloat b() { return 2.0; }\n");
+
+        String out = prep(includes).transform(
+                "#version 330\n#moj_import <a.glsl>\nvoid main() { }\n", 450, true).source();
+
+        assertEquals(1, countOccurrences(out, "float a()"));
+        assertEquals(1, countOccurrences(out, "float b()"));
+    }
+
+    @Test
+    void missingImportFailsLoudly() {
+        IllegalStateException e = assertThrows(IllegalStateException.class,
+                () -> prep().transform("#version 330\n#moj_import <nope.glsl>\n", 450, true));
+        assertTrue(e.getMessage().contains("nope.glsl"),
+                "the failing path must be named; a silent skip produces an artifact "
+                        + "that fails much later with no breadcrumb");
+    }
+
+    @Test
+    void minecraftNamespacePrefixIsOptional() {
+        String include = "#version 330\nfloat ns() { return 3.0; }\n";
+        String out = prep(Map.of("inc.glsl", include))
+                .transform("#version 330\n#moj_import <minecraft:inc.glsl>\n", 450, true).source();
+        assertTrue(out.contains("float ns()"),
+                "#moj_import <minecraft:x> and <x> must resolve identically");
+    }
+
+    private static int countOccurrences(String haystack, String needle) {
+        int n = 0;
+        for (int i = haystack.indexOf(needle); i >= 0; i = haystack.indexOf(needle, i + 1)) {
+            n++;
+        }
+        return n;
+    }
+}

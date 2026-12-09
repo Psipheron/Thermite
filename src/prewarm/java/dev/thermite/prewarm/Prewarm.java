@@ -79,37 +79,75 @@ public final class Prewarm {
     public record Stats(int programs, int stages, int cached, int compiled, int failed,
                         long glslMillis, long crossMillis, long metalMillis) {}
 
-    private final Path mcJar;
+    private final ShaderSource source;
     private final Path outputDir;
     private final int threads;
 
-    public Prewarm(Path mcJar, Path outputDir, int threads) {
-        this.mcJar = mcJar;
+    /**
+     * The client jar, when the source is one. Only the post-effect scan needs it:
+     * post effects are declared by {@code assets/<ns>/post_effect/*.json}, which
+     * lives beside the shaders rather than in them, so {@link ShaderSource} — which
+     * models shader files — cannot express it. Null for a pack.
+     */
+    private final Path jarPath;
+
+    /**
+     * Vanilla: compile every {@code RenderPipelines} constant out of the client jar.
+     */
+    public Prewarm(Path mcJar, Path outputDir, int threads) throws IOException {
+        this(new JarSource(mcJar), mcJar, outputDir, threads);
+    }
+
+    public Prewarm(ShaderSource source, Path outputDir, int threads) {
+        this(source, null, outputDir, threads);
+    }
+
+    private Prewarm(ShaderSource source, Path jarPath, Path outputDir, int threads) {
+        this.source = source;
+        this.jarPath = jarPath;
         this.outputDir = outputDir;
         this.threads = threads;
     }
 
     public Stats run(ShaderCompiler.Backend backend, boolean buildMetallib) throws Exception {
-        List<PipelineCensus.Program> pipelines = PipelineCensus.enumerate();
+        return run(backend, buildMetallib, null);
+    }
 
-        // Distinct (asset, stage, defines) triples. Two pipelines sharing a shader
-        // and defines share a compile; that is the whole point of keying on the
-        // triple rather than on the pipeline name.
+    /**
+     * @param transpiler null for the vanilla corpus, which needs no rewrite
+     *                   beyond what {@link GlslPrep} does. A shader pack supplies
+     *                   one; see {@link PackTranspiler}.
+     */
+    public Stats run(ShaderCompiler.Backend backend, boolean buildMetallib,
+                     PackTranspiler transpiler) throws Exception {
+        List<PipelineCensus.Program> pipelines;
         Map<String, Job> jobs = new LinkedHashMap<>();
-        for (PipelineCensus.Program p : pipelines) {
-            addJob(jobs, p.vertexShader(), true, p.defines());
-            addJob(jobs, p.fragmentShader(), false, p.defines());
+        int postEffects = 0;
+
+        if (source instanceof PackSource pack) {
+            // A pack has no RenderPipeline constants: the census enumerates a
+            // class the pack never touches. Its entry points are files.
+            pipelines = List.of();
+            for (String entry : pack.entries()) {
+                if (pack.has(entry, true)) addJob(jobs, entry, true, List.of());
+                if (pack.has(entry, false)) addJob(jobs, entry, false, List.of());
+            }
+        } else {
+            pipelines = PipelineCensus.enumerate();
+            for (PipelineCensus.Program p : pipelines) {
+                addJob(jobs, p.vertexShader(), true, p.defines());
+                addJob(jobs, p.fragmentShader(), false, p.defines());
+            }
+            // Post-effect shaders are not RenderPipeline constants: vanilla builds
+            // them at runtime in PostChain from the JSON in assets/<ns>/post_effect/.
+            // The census therefore never sees them, and without this pass the blur,
+            // invert, spider and outline effects compile to nothing and have to be
+            // skipped at draw time.
+            postEffects = addPostEffectJobs(jobs);
         }
         jobs.remove(""); // pipelines may omit a stage
 
-        // Post-effect shaders are not RenderPipeline constants: vanilla builds
-        // them at runtime in PostChain from the JSON in assets/<ns>/post_effect/.
-        // The census therefore never sees them, and without this pass the blur,
-        // invert, spider and outline effects compile to nothing and have to be
-        // skipped at draw time.
-        int postEffects = addPostEffectJobs(jobs);
-
-        Map<String, String> includes = loadIncludes();
+        Map<String, String> includes = source.includes();
         Files.createDirectories(outputDir);
 
         ExecutorService pool = Executors.newFixedThreadPool(threads);
@@ -120,7 +158,8 @@ public final class Prewarm {
 
         long wallStart = System.nanoTime();
         for (Job job : jobs.values()) {
-            futures.add(pool.submit(() -> compileJob(job, includes, backend, metal, failures)));
+            futures.add(pool.submit(
+                    () -> compileJob(job, includes, backend, metal, failures, transpiler)));
         }
 
         long glsl = 0, cross = 0, metalMs = 0;
@@ -156,7 +195,7 @@ public final class Prewarm {
 
     private long[] compileJob(Job job, Map<String, String> includes,
                               ShaderCompiler.Backend backend, MetalToolchain metal,
-                              List<String> failures) {
+                              List<String> failures, PackTranspiler transpiler) {
         Path out = outputDir.resolve(cacheFile(job, backend));
         // The sidecars are part of the cache, not decoration: a stale pair is what
         // you get when the sidecar format changes, and reusing the shader while
@@ -167,8 +206,16 @@ public final class Prewarm {
             return new long[]{0, 0, 0, 1};
         }
         try {
+            String raw = source.load(job.asset(), job.vertex());
+            // A pack needs its compatibility-profile constructs rewritten before
+            // GlslPrep sees them; vanilla does not. Order matters: the transpiler
+            // runs first because it decides which outputs exist, and GlslPrep then
+            // assigns locations to whatever it produced.
+            if (transpiler != null) {
+                raw = transpiler.transpile(raw, job.vertex());
+            }
             GlslPrep.Result prepped = new GlslPrep(includes)
-                    .transform(loadAsset(job.asset(), job.vertex()), 450, job.vertex());
+                    .transform(raw, 450, job.vertex());
             // The Y-negated variant is produced after transform() so the uniform
             // block merge has already run: the flip only adds a wrapper around the
             // entry point, and the sidecar must describe the same merged block as
@@ -432,7 +479,7 @@ public final class Prewarm {
         try {
             // The whole jar is walked: post effects may live in any namespace, and
             // the set is small enough that a full scan costs nothing.
-            try (var fs = FileSystems.newFileSystem(mcJar)) {
+            try (var fs = FileSystems.newFileSystem(jarPath)) {
                 root = fs.getPath("assets");
                 if (!Files.exists(root)) return 0;
                 List<Path> found = new ArrayList<>();
@@ -484,52 +531,69 @@ public final class Prewarm {
         }
     }
 
-    /**
-     * RenderPipeline stores shader ids without a stage suffix, e.g.
-     * {@code minecraft:core/terrain}; the jar entry is
-     * {@code assets/minecraft/shaders/core/terrain.vsh}.
-     */
-    private String loadAsset(String path, boolean vertex) throws IOException {
-        String p = path.startsWith("minecraft:") ? path.substring("minecraft:".length()) : path;
-        String entry = "assets/minecraft/shaders/" + p + (vertex ? ".vsh" : ".fsh");
-        try (var fs = FileSystems.newFileSystem(mcJar)) {
-            Path f = fs.getPath(entry);
-            try (InputStream in = Files.newInputStream(f)) {
-                return new String(in.readAllBytes(), StandardCharsets.UTF_8);
-            }
-        } catch (NoSuchFileException e) {
-            throw new IOException("shader asset missing: " + entry);
-        }
-    }
-
-    private Map<String, String> loadIncludes() throws IOException {
-        Map<String, String> out = new HashMap<>();
-        try (var fs = FileSystems.newFileSystem(mcJar)) {
-            Path dir = fs.getPath("assets/minecraft/shaders/include");
-            if (!Files.exists(dir)) return out;
-            try (var stream = Files.list(dir)) {
-                for (Path p : stream.toList()) {
-                    String name = p.getFileName().toString();
-                    out.put(name, Files.readString(p));
-                    out.put("minecraft:" + name, out.get(name));
-                }
-            }
-        }
-        return out;
-    }
-
     public static void main(String[] args) throws Exception {
-        Path jar = Path.of(args.length > 0 ? args[0] : "build/mc-client.jar");
-        Path out = Path.of(args.length > 1 ? args[1] : "build/prewarm");
-        int threads = args.length > 2 ? Integer.parseInt(args[2]) : Runtime.getRuntime().availableProcessors();
-        boolean metallib = args.length > 3 && args[3].equals("--metallib");
-        boolean dump = Arrays.asList(args).contains("--dump");
+        java.util.List<String> rest = new java.util.ArrayList<>(Arrays.asList(args));
+        String backendArg = takeOption(rest, "--backend");
+        String packArg = takeOption(rest, "--pack");
+        String outArg = takeOption(rest, "--out");
+        String threadsArg = takeOption(rest, "--threads");
+        String transpilerArg = takeOption(rest, "--transpiler");
+        boolean metallib = rest.remove("--metallib");
+        boolean dump = rest.remove("--dump");
+        boolean diagnose = rest.remove("--diagnose");
 
         if (dump) {
             PipelineCensus.dump();
             return;
         }
 
-        new Prewarm(jar, out, threads).run(ShaderCompiler.Backend.MSL, metallib);
+        ShaderCompiler.Backend backend = backendArg == null
+                ? ShaderCompiler.Backend.MSL
+                : ShaderCompiler.Backend.valueOf(backendArg.toUpperCase(java.util.Locale.ROOT));
+        int threads = threadsArg != null
+                ? Integer.parseInt(threadsArg)
+                : Runtime.getRuntime().availableProcessors();
+
+        if (packArg != null) {
+            // A pack directory, not a jar. The census does not apply — a pack
+            // declares none of the RenderPipeline constants — so the jobs come from
+            // the pack's own entry points.
+            Path out = Path.of(outArg != null ? outArg : "build/prewarm");
+            PackSource pack = PackSource.of(Path.of(packArg));
+            // Identity is the default because it is the control: a stage that
+            // compiles under Identity but not under Standard means the rewrite is
+            // at fault, which is a far narrower question than "why does this fail".
+            PackTranspiler transpiler = "standard".equalsIgnoreCase(transpilerArg)
+                    ? new PackTranspiler.Standard()
+                    : new PackTranspiler.Identity();
+            System.out.printf("prewarm: %s, transpiler=%s, backend=%s%n",
+                    pack.describe(), transpiler.name(), backend);
+            if (diagnose) {
+                // Localises a failure to one stage per entry instead of writing
+                // artifacts. Exits non-zero when anything is blocked, so it works
+                // as a check as well as a report.
+                System.exit(PackDiagnostics.report(pack, null, transpiler));
+            }
+            new Prewarm(pack, out, threads).run(backend, metallib, transpiler);
+            return;
+        }
+
+        // Vanilla: a positional jar path is still accepted, since the Gradle task
+        // and any existing script pass it that way.
+        Path jar = Path.of(outArg != null ? rest.getFirst() : (rest.isEmpty()
+                ? "build/mc-client.jar" : rest.getFirst()));
+        Path out = Path.of(outArg != null ? outArg : "build/prewarm");
+        new Prewarm(jar, out, threads).run(backend, metallib);
+    }
+
+    /** Removes {@code --name value} from the list and returns the value. */
+    private static String takeOption(java.util.List<String> args, String name) {
+        int i = args.indexOf(name);
+        if (i < 0 || i + 1 >= args.size()) return null;
+        String value = args.get(i + 1);
+        args.remove(i + 1);
+        args.remove(i);
+        return value;
     }
 }
+

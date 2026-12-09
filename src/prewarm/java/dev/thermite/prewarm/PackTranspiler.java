@@ -1,0 +1,469 @@
+package dev.thermite.prewarm;
+
+/**
+ * OptiFine/Iris GLSL to the GLSL 450 that the rest of the pipeline accepts.
+ *
+ * <h2>Why the seam exists before the implementation</h2>
+ *
+ * <p>This is the expensive part of pack support — an AST rewrite of the
+ * compatibility-profile builtins. Defining the contract now lets the rest of the
+ * pipeline be built, exercised and measured against a real pack without waiting
+ * for it, which matters because the risky question is not "can GLSL be
+ * rewritten" but "does a pack's artifact load and bind in bgfx at all".
+ *
+ * <p>Two implementations, in increasing order of completeness:
+ *
+ * <ul>
+ *   <li>{@link Identity} — the stub. Texture-function renames and
+ *       {@code gl_FragData} only; every built-in is left in place so the compiler
+ *       names it. Useful as a baseline: it compiles 23 of Complementary's 72
+ *       stages, and anything it fails on is unambiguously something a real rewrite
+ *       has to handle.</li>
+ *   <li>{@link Standard} — the working rewrite. Every compatibility-profile
+ *       built-in becomes a declared uniform or attribute.</li>
+ * </ul>
+ *
+ * <p>Keeping both is deliberate: {@code Identity} is the control. If a stage
+ * compiles under {@code Identity} but not under {@code Standard}, the rewrite is
+ * at fault, and that is a much narrower question to answer than "why does this
+ * shader not compile".
+ *
+ * <h2>Contract</h2>
+ *
+ * <p>Input is a fully flattened source: includes already inlined by
+ * {@link PackSource}. Output must be valid GLSL 450 that
+ * {@link GlslPrep} accepts — that is, no {@code gl_}-prefixed identifiers (they
+ * are reserved), exactly one {@code #version}, and every attachment declared as a
+ * numbered {@code layout(location = N) out}.
+ *
+ * <p>Implementations must be stateless and safe to call from several threads:
+ * prewarm compiles on a pool.
+ */
+public interface PackTranspiler {
+
+    /**
+     * @param flattened a pack source with includes resolved and no surviving
+     *                  {@code #version}
+     * @param vertex    the stage, which decides how {@code gl_Position},
+     *                  {@code gl_FragData} and friends are rewritten
+     * @return GLSL 450, without a {@code #version} line — {@link GlslPrep} writes it
+     */
+    String transpile(String flattened, boolean vertex);
+
+    /** Named for log lines and sidecar provenance. */
+    String name();
+
+    /**
+     * The full rewrite: every compatibility-profile construct replaced by a real
+     * declaration.
+     *
+     * <h2>What it emits and why each is a uniform or an attribute</h2>
+     *
+     * <p>Nothing may keep a {@code gl_} prefix — glslang rejects the reserved
+     * prefix outright — so each built-in becomes an ordinary identifier that the
+     * runtime binds:
+     *
+     * <ul>
+     *   <li><b>{@code gl_TextureMatrix[N]}</b> → {@code u_textureMatrix[N]}, a
+     *       {@code uniform mat4[]}. Sized from the highest index actually used, so
+     *       a shader that only reads {@code [0]} does not declare a second slot.</li>
+     *   <li><b>{@code gl_MultiTexCoordN}</b> → {@code a_texcoordN}, a vertex
+     *       attribute. Named with the {@code a_} prefix bgfx's {@code s_attribName}
+     *       table expects, so its vertex descriptor picks it up.</li>
+     *   <li><b>{@code gl_Vertex}</b> → {@code a_position}, an attribute. Always
+     *       {@code vec4} in the compatibility profile, and every use in the pack is
+     *       arithmetic where a {@code vec4} is valid.</li>
+     *   <li><b>{@code gl_Color}</b> → {@code a_color0}, an attribute.</li>
+     *   <li><b>{@code gl_Normal}</b> → {@code a_normal}, an attribute.</li>
+     *   <li><b>{@code gl_ModelViewMatrix} / {@code gl_ProjectionMatrix} /
+     *       {@code gl_ModelViewProjectionMatrix} / {@code gl_NormalMatrix}</b> →
+     *       {@code u_modelView} etc., plain {@code mat4} uniforms. bgfx owns the
+     *       first four of these names in its own predefined-uniform set, so if the
+     *       runtime binds them through {@code bgfx_set_view_transform} they are
+     *       populated without any per-draw work.</li>
+     *   <li><b>{@code gl_Fog.X}</b> → {@code u_fogX} and
+     *       {@code gl_FogFragCoord} → {@code u_fogFragCoord}, all scalars or a
+     *       {@code vec4}. The whole struct is declared because a shader may read
+     *       any member.</li>
+     *   <li><b>{@code ftransform()}</b> → {@code (u_modelViewProjection * a_position)},
+     *       which is its definition.</li>
+     *   <li><b>{@code attribute}</b> → {@code in}, <b>{@code varying}</b> →
+     *       {@code out} in vertex and {@code in} in fragment.</li>
+     * </ul>
+     *
+     * <h2>Ordering</h2>
+     *
+     * <p>Rewrites run longest-first. {@code gl_ModelViewProjectionMatrix} must be
+     * replaced before {@code gl_ModelViewMatrix}, or the shorter one matches inside
+     * the longer and produces {@code u_modelViewProjection}; likewise
+     * {@code gl_FogFragCoord} before {@code gl_Fog}. This is the kind of mistake
+     * that produces a plausible-looking shader that is wrong, so the ordering is
+     * asserted by a test.
+     */
+    final class Standard implements PackTranspiler {
+
+        @Override
+        public String transpile(String flattened, boolean vertex) {
+            StringBuilder decls = new StringBuilder();
+
+            // The contract says the input carries no #version, and PackSource
+            // strips them. Dropping any survivor here costs one regex and removes
+            // a whole failure class: GlslPrep prepends "#version 450", so a stray
+            // one lands mid-file, where it is not a diagnostic about versions but
+            // a bare syntax error far from the cause.
+            String out = flattened.replaceAll("(?m)^\\s*#version[^\\n]*\\n?", "");
+
+            // Texture matrices: rename, and size the array from the highest index.
+            int maxTexMatrix = highestIndex(out, "gl_TextureMatrix");
+            if (maxTexMatrix >= 0) {
+                decls.append("uniform mat4 u_textureMatrix[").append(maxTexMatrix + 1)
+                        .append("];\n");
+                out = out.replaceAll("\\bgl_TextureMatrix\\b", "u_textureMatrix");
+            }
+
+            // Vertex attributes. `a_` names so bgfx's descriptor lookup finds them.
+            //
+            // Note the index is part of the *name* here — `gl_MultiTexCoord0`, not
+            // `gl_MultiTexCoord[0]` — so `highestIndex` (which looks for brackets)
+            // does not apply. Using it left the construct untouched and made this
+            // the single largest source of compile errors.
+            if (out.contains("gl_MultiTexCoord")) {
+                java.util.TreeSet<Integer> coords = new java.util.TreeSet<>();
+                java.util.regex.Matcher cm = java.util.regex.Pattern
+                        .compile("\\bgl_MultiTexCoord(\\d+)\\b").matcher(out);
+                while (cm.find()) coords.add(Integer.parseInt(cm.group(1)));
+                for (int i : coords) {
+                    decls.append("in vec4 a_texcoord").append(i).append(";\n");
+                    out = out.replaceAll("\\bgl_MultiTexCoord" + i + "\\b", "a_texcoord" + i);
+                }
+            }
+            out = replaceWithDecl(out, decls, "gl_Vertex", "a_position", "in vec4 a_position;");
+            out = replaceWithDecl(out, decls, "gl_Color", "a_color0", "in vec4 a_color0;");
+            out = replaceWithDecl(out, decls, "gl_Normal", "a_normal", "in vec3 a_normal;");
+
+            // Matrices. Longest name first: gl_ModelViewProjectionMatrix contains
+            // gl_ModelViewMatrix as a prefix, so the shorter one must not match
+            // inside it.
+            out = replaceWithDecl(out, decls, "gl_ModelViewProjectionMatrix",
+                    "u_modelViewProjection", "uniform mat4 u_modelViewProjection;");
+            out = replaceWithDecl(out, decls, "gl_NormalMatrix",
+                    "u_normalMatrix", "uniform mat3 u_normalMatrix;");
+            out = replaceWithDecl(out, decls, "gl_ModelViewMatrix",
+                    "u_modelView", "uniform mat4 u_modelView;");
+            out = replaceWithDecl(out, decls, "gl_ProjectionMatrix",
+                    "u_projection", "uniform mat4 u_projection;");
+
+            // Fog. gl_FogFragCoord before gl_Fog, or the struct prefix wins.
+            out = replaceWithDecl(out, decls, "gl_FogFragCoord",
+                    "u_fogFragCoord", "uniform float u_fogFragCoord;");
+            if (out.contains("gl_Fog.")) {
+                decls.append("uniform vec4 u_fogColor;\n")
+                        .append("uniform float u_fogDensity;\n")
+                        .append("uniform float u_fogStart;\n")
+                        .append("uniform float u_fogScale;\n");
+                out = out.replaceAll("\\bgl_Fog\\.color\\b", "u_fogColor")
+                        .replaceAll("\\bgl_Fog\\.density\\b", "u_fogDensity")
+                        .replaceAll("\\bgl_Fog\\.start\\b", "u_fogStart")
+                        .replaceAll("\\bgl_Fog\\.scale\\b", "u_fogScale")
+                        // Any member not covered above is left for the compiler to
+                        // name, rather than silently rewritten to a wrong uniform.
+                        .replaceAll("\\bgl_Fog\\b", "u_fog");
+            }
+
+            // ftransform() is the definition of the fixed-function vertex path.
+            if (out.contains("ftransform")) {
+                decls.append("uniform mat4 u_modelViewProjection;\n");
+                out = out.replaceAll("\\bftransform\\s*\\(\\s*\\)",
+                        "(u_modelViewProjection * a_position)");
+                // ftransform implies a position attribute even if gl_Vertex was
+                // never written.
+                if (!out.contains("in vec4 a_position;") && !decls.toString().contains("a_position")) {
+                    decls.append("in vec4 a_position;\n");
+                }
+            }
+
+            // Legacy declaration keywords.
+            out = out.replaceAll("(?m)^(\\s*)attribute\\s+", "$1in ");
+            out = out.replaceAll("(?m)^(\\s*)varying\\s+", vertex ? "$1out " : "$1in ");
+
+            // OptiFine's shadow sampling.
+            //
+            // `shadow2D(s, vec3)` is not GLSL — it is an OptiFine builtin returning a
+            // `vec4` whose `.x` is the comparison result and `.z` is the depth. The
+            // pack relies on both: `.x` reads the shadow factor, `.z` reads the depth
+            // back, and two call sites use the whole vec4.
+            //
+            // The type of `s` decides what the right GLSL is, and that type is not
+            // knowable here: `lib/uniforms.glsl` declares `shadowtex0` as
+            // `sampler2D` under `#ifdef COMPOSITE1` and `sampler2DShadow` otherwise,
+            // so the same name changes type per program. Rather than guess, emit
+            // both overloads and let the compiler's overload resolution pick —
+            // it has the declaration, which is exactly the information this pass
+            // does not.
+            if (out.contains("shadow2D")) {
+                decls.append("""
+                        vec4 thermite_shadow2D(sampler2DShadow s, vec3 c) {
+                            return vec4(texture(s, c), 0.0, c.z, 1.0);
+                        }
+                        vec4 thermite_shadow2D(sampler2D s, vec3 c) {
+                            return texture(s, c.xy);
+                        }
+                        """);
+                out = out.replaceAll("\\bshadow2DLod\\s*\\(", "thermite_shadow2DLod(")
+                        .replaceAll("\\bshadow2D\\s*\\(", "thermite_shadow2D(");
+                if (out.contains("thermite_shadow2DLod(")) {
+                    decls.append("""
+                            vec4 thermite_shadow2DLod(sampler2DShadow s, vec3 c, float l) {
+                                return vec4(textureLod(s, c, l), 0.0, c.z, 1.0);
+                            }
+                            """);
+                }
+            }
+
+            // Texture function renames, longest first.
+            out = out.replaceAll("\\btexture2DLod\\s*\\(", "textureLod(")
+                    .replaceAll("\\btexture2DGrad\\s*\\(", "textureGrad(")
+                    .replaceAll("\\btexture2DProj\\s*\\(", "textureProj(")
+                    .replaceAll("\\btexture2D\\s*\\(", "texture(")
+                    .replaceAll("\\btextureCubeLod\\s*\\(", "textureLod(")
+                    .replaceAll("\\btextureCube\\s*\\(", "texture(");
+
+            if (!vertex) {
+                out = declareFragData(out, decls);
+            }
+
+            // Insert the declarations after any leading comment / preprocessor
+            // block, which is where a real GLSL declaration may legally go.
+            String declarations = decls.toString();
+            if (!declarations.isEmpty()) {
+                int at = insertPoint(out);
+                out = out.substring(0, at) + declarations + out.substring(at);
+            }
+            return out;
+        }
+
+        /**
+         * Replaces {@code from} with {@code to} and appends its declaration, but
+         * only if the identifier is actually present — a shader that never uses
+         * {@code gl_Normal} must not grow an unused attribute, because bgfx builds
+         * its vertex layout from what is declared and an extra stream costs a
+         * binding slot.
+         */
+        private static String replaceWithDecl(String src, StringBuilder decls,
+                                              String from, String to, String declaration) {
+            if (!src.contains(from)) return src;
+            if (!decls.toString().contains(declaration)) decls.append(declaration).append('\n');
+            return src.replaceAll("\\b" + java.util.regex.Pattern.quote(from) + "\\b", to);
+        }
+
+        /** Highest {@code [N]} index applied to {@code name}, or -1 when absent. */
+        private static int highestIndex(String src, String name) {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile(java.util.regex.Pattern.quote(name) + "\\s*\\[\\s*(\\d+)\\s*\\]")
+                    .matcher(src);
+            int max = -1;
+            while (m.find()) max = Math.max(max, Integer.parseInt(m.group(1)));
+            return max;
+        }
+
+        private static String declareFragData(String src, StringBuilder decls) {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("gl_FragData\\s*\\[\\s*(\\d+)\\s*\\]").matcher(src);
+            java.util.TreeSet<Integer> indices = new java.util.TreeSet<>();
+            while (m.find()) indices.add(Integer.parseInt(m.group(1)));
+            String out = m.reset().replaceAll("fragData$1");
+            for (int i : indices) {
+                decls.append("layout(location = ").append(i).append(") out vec4 fragData")
+                        .append(i).append(";\n");
+            }
+            if (out.contains("gl_FragColor")) {
+                if (indices.isEmpty()) {
+                    decls.append("layout(location = 0) out vec4 fragData0;\n");
+                }
+                out = out.replaceAll("\\bgl_FragColor\\b", "fragData0");
+            }
+            return out;
+        }
+
+        /**
+         * Index just past the last leading comment or preprocessor line.
+         *
+         * <p>Tracks block-comment state: a pack's banner is a multi-line comment, so
+         * checking only the first line's prefix puts the declarations inside it,
+         * where they are invisible and every reference is an undeclared identifier.
+         */
+        private static int insertPoint(String src) {
+            int pos = 0;
+            boolean inBlockComment = false;
+            for (String line : src.split("\n", -1)) {
+                String t = line.strip();
+                if (inBlockComment) {
+                    pos += line.length() + 1;
+                    if (t.contains("*/")) inBlockComment = false;
+                    continue;
+                }
+                if (t.startsWith("/*")) {
+                    pos += line.length() + 1;
+                    if (!t.contains("*/")) inBlockComment = true;
+                    continue;
+                }
+                if (t.isEmpty() || t.startsWith("//") || t.startsWith("#extension")
+                        || t.startsWith("#pragma") || t.startsWith("#version")
+                        || t.startsWith("#define") || t.startsWith("#ifdef")
+                        || t.startsWith("#ifndef") || t.startsWith("#if")) {
+                    pos += line.length() + 1;
+                    continue;
+                }
+                break;
+            }
+            return Math.min(pos, src.length());
+        }
+
+        @Override
+        public String name() {
+            return "standard";
+        }
+    }
+
+    /**
+     * The minimum viable implementation: the rewrites that are unambiguous
+     * without knowing the surrounding declaration.
+     *
+     * <h2>What it does</h2>
+     *
+     * <ul>
+     *   <li>{@code texture2D} → {@code texture}, {@code texture2DLod} →
+     *       {@code textureLod}, {@code shadow2D} → {@code texture}. The first two
+     *       are pure renames.</li>
+     *   <li>{@code gl_FragData[N]} → a numbered {@code out}, with the declaration
+     *       inserted. {@code DRAWBUFFERS} is ignored here; the indices actually
+     *       written are the ones that must exist.</li>
+     * </ul>
+     *
+     * <h2>What it deliberately does not do, and why each is a real gap</h2>
+     *
+     * <ul>
+     *   <li><b>{@code gl_Vertex}, {@code gl_Color}, {@code gl_MultiTexCoord0},
+     *       {@code gl_ModelViewMatrix}, {@code gl_ProjectionMatrix},
+     *       {@code gl_TextureMatrix}, {@code gl_Normal}, {@code gl_Fog.*},
+     *       {@code gl_FogFragCoord}, {@code ftransform()}</b> — each needs a
+     *       declaration whose type depends on use. {@code gl_Vertex} is a
+     *       {@code vec4}; a naive substitution of {@code vec4(a_position, 1.0)}
+     *       inside a {@code mat4 * vec4} works, but the same substitution inside
+     *       {@code float x = gl_Vertex;} silently changes meaning. These are left
+     *       untouched so the compiler names them.</li>
+     *   <li><b>{@code shadow2D(...).z}</b> — the one rewrite that is actively
+     *       wrong to do textually. In OptiFine {@code shadow2D} returns a
+     *       {@code vec4} whose {@code .z} is the depth and {@code .x} the
+     *       comparison result; a plain {@code texture()} against a
+     *       {@code sampler2DShadow} returns a {@code float}, so {@code .z} is
+     *       invalid, and against a {@code sampler2D} a {@code vec3} coordinate is
+     *       invalid. Resolving it needs the call site. It is left alone
+     *       on purpose.</li>
+     * </ul>
+     *
+     * <p>Leaving these in place means a program that uses them fails to compile
+     * with the builtin named in the error, instead of producing a plausible
+     * artifact that renders wrongly. That is the correct failure mode for a stub.
+     */
+    final class Identity implements PackTranspiler {
+
+        @Override
+        public String transpile(String flattened, boolean vertex) {
+            String out = flattened
+                    // Longest first: `texture2DLod(` must not be partly matched by
+                    // a `texture2D(` rule.
+                    .replaceAll("\\btexture2DLod\\s*\\(", "textureLod(")
+                    .replaceAll("\\btexture2DGrad\\s*\\(", "textureGrad(")
+                    .replaceAll("\\btexture2DProj\\s*\\(", "textureProj(")
+                    .replaceAll("\\btexture2D\\s*\\(", "texture(")
+                    .replaceAll("\\btextureCubeLod\\s*\\(", "textureLod(")
+                    .replaceAll("\\btextureCube\\s*\\(", "texture(")
+                    // OptiFine shadows: see the class note. Renamed to `texture`
+                    // only so the diagnostic mentions a real function; the call
+                    // still fails, which is intended.
+                    .replaceAll("\\bshadow2DLod\\s*\\(", "textureLod(")
+                    .replaceAll("\\bshadow2D\\s*\\(", "texture(");
+
+            if (!vertex) {
+                out = declareFragData(out);
+                out = out.replaceAll("\\bgl_FragColor\\b", "fragData0");
+            }
+            return out;
+        }
+
+        /**
+         * Hoists {@code gl_FragData[N]} to {@code fragDataN} and declares each
+         * index it finds.
+         *
+         * <p>Declared indices come from the writes, not from
+         * {@code DRAWBUFFERS}. That is the safer direction for a stub: a shader
+         * that writes {@code gl_FragData[1]} into an attachment that was never
+         * declared fails to compile, whereas declaring an attachment nothing
+         * writes is merely an unused output.
+         */
+        private static String declareFragData(String src) {
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("gl_FragData\\s*\\[\\s*(\\d+)\\s*\\]")
+                    .matcher(src);
+            java.util.TreeSet<Integer> indices = new java.util.TreeSet<>();
+            while (m.find()) {
+                indices.add(Integer.parseInt(m.group(1)));
+            }
+            String rewritten = m.reset().replaceAll("fragData$1");
+            if (indices.isEmpty()) return rewritten;
+
+            StringBuilder decl = new StringBuilder();
+            for (int i : indices) {
+                decl.append("layout(location = ").append(i).append(") out vec4 fragData")
+                        .append(i).append(";\n");
+            }
+            // After any leading `#extension` directives, before the first
+            // declaration. Appending at the end would put the declaration after
+            // `main`, which is a syntax error.
+            int insert = insertPoint(rewritten);
+            return rewritten.substring(0, insert) + decl + rewritten.substring(insert);
+        }
+
+        /**
+         * Index just past the last leading comment / preprocessor line.
+         *
+         * <p>Tracks block-comment state. A first attempt here skipped any line
+         * beginning {@code /*} and then stopped at the next line, which for a pack
+         * is the ASCII-art banner inside a multi-line comment — so the emitted
+         * declarations landed <em>inside</em> that comment and every write to them
+         * was an undeclared identifier. Line-prefix checks alone cannot see that.
+         */
+        private static int insertPoint(String src) {
+            int pos = 0;
+            boolean inBlockComment = false;
+            for (String line : src.split("\n", -1)) {
+                String t = line.strip();
+                if (inBlockComment) {
+                    pos += line.length() + 1;
+                    if (t.contains("*/")) inBlockComment = false;
+                    continue;
+                }
+                if (t.startsWith("/*")) {
+                    pos += line.length() + 1;
+                    // `/* ... */` closed on the same line does not open a block.
+                    if (!t.contains("*/")) inBlockComment = true;
+                    continue;
+                }
+                if (t.isEmpty() || t.startsWith("//")
+                        || t.startsWith("#extension") || t.startsWith("#pragma")
+                        || t.startsWith("#version")) {
+                    pos += line.length() + 1;
+                    continue;
+                }
+                break;
+            }
+            return Math.min(pos, src.length());
+        }
+
+        @Override
+        public String name() {
+            return "identity";
+        }
+    }
+}
