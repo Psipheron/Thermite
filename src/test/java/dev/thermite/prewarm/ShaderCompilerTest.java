@@ -1,10 +1,14 @@
 package dev.thermite.prewarm;
 
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -262,5 +266,38 @@ class ShaderCompilerTest {
         assertTrue(msl.contains("[[attribute(0)]]"));
         assertTrue(msl.contains("[[attribute(1)]]"));
         assertTrue(msl.contains("[[attribute(2)]]"));
+    }
+
+    /**
+     * The Metal validator must actually reject bad MSL.
+     *
+     * <p>It did not, on any host where the Metal toolchain ships as a downloadable
+     * cryptex: {@code xcrun -sdk macosx metal} fails with "cannot execute tool
+     * 'metal' due to missing Metal Toolchain" even though {@code xcrun --find
+     * metal} returns a working path, and that string was interpreted as "cannot
+     * validate" and turned into a pass. Every shader validated; none compiled. All
+     * 96 real pack artifacts were broken and the build reported success.
+     *
+     * <p>This asserts the pair: a valid shader is accepted and an invalid one is
+     * not. Only asserting the invalid case would pass on a host with no toolchain
+     * at all, where {@code validateSource} legitimately returns null.
+     */
+    @Test
+    @DisplayName("MetalToolchain.validateSource rejects invalid MSL")
+    void metalValidationActuallyRejects() {
+        Assumptions.assumeTrue(MetalToolchain.isAvailable(),
+                "no Metal compiler on this host");
+
+        String valid = "kernel void good(device float* a [[buffer(0)]]) { a[0] = 1.0; }";
+        assertNull(MetalToolchain.validateSource(valid),
+                "a compilable shader must be accepted");
+
+        String invalid = "kernel void bad() { this is not metal }";
+        String err = MetalToolchain.validateSource(invalid);
+        assertNotNull(err,
+                "invalid MSL was accepted: the validator is not running the compiler. "
+                        + "On macOS this usually means the toolchain is only reachable by "
+                        + "path and xcrun refuses to launch it.");
+        assertTrue(err.contains("error"), "expected a compiler diagnostic, got: " + err);
     }
 }

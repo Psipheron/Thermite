@@ -31,9 +31,49 @@ public final class MetalToolchain {
         Files.createDirectories(workDir);
     }
 
+    /**
+     * The {@code metal} binary to invoke, or null when there is none.
+     *
+     * <p>Resolved once, because {@code xcrun -sdk macosx metal} is not reliable on
+     * current macOS: when the Metal toolchain ships as a downloadable cryptex,
+     * {@code xcrun} reports {@code "cannot execute tool 'metal' due to missing
+     * Metal Toolchain"} even though {@code xcrun --find metal} returns a perfectly
+     * working path. Invoking that path directly compiles fine.
+     *
+     * <p>This mattered more than it looks: {@link #validateSource} treats "missing
+     * Metal Toolchain" as "cannot validate", so on such a host <em>every</em>
+     * shader validated successfully and no MSL was ever checked. Zero of 96 real
+     * pack artifacts compiled, and the build reported none of it.
+     *
+     * <p>{@code PATH} is searched last, for the ordinary Xcode-select case.
+     */
+    private static final String METAL = resolveMetal();
+
+    private static String resolveMetal() {
+        // The toolchain path first: it is the one xcrun refuses to launch here.
+        Proc found = run(List.of("xcrun", "--find", "metal"), null);
+        if (found.exitCode == 0) {
+            String path = found.stdout.strip();
+            if (!path.isEmpty() && Files.isExecutable(Path.of(path))
+                    && run(List.of(path, "--version"), null).exitCode == 0) {
+                return path;
+            }
+        }
+        Proc tool = run(List.of("xcrun", "-sdk", "macosx", "metal", "--version"), null);
+        if (tool.exitCode == 0) return "xcrun -sdk macosx metal";
+        return null;
+    }
+
     public static boolean isAvailable() {
-        return run(List.of("xcrun", "-sdk", "macosx", "metal", "--version"), null)
-                .exitCode == 0;
+        return METAL != null;
+    }
+
+    /** The command prefix for the Metal compiler, or null when unavailable. */
+    private static List<String> metalCommand() {
+        if (METAL == null) return null;
+        // Resolved paths are absolute; the fallback needs the xcrun prefix split.
+        if (METAL.startsWith("xcrun ")) return List.of("xcrun", "-sdk", "macosx", "metal");
+        return List.of(METAL);
     }
 
     /**
@@ -49,8 +89,9 @@ public final class MetalToolchain {
         Files.writeString(metal, msl, StandardCharsets.UTF_8);
 
         long t0 = System.nanoTime();
-        Proc r = run(List.of("xcrun", "-sdk", "macosx", "metal",
-                "-std=" + profile, "-c", metal.toString(), "-o", air.toString()), null);
+        List<String> cmd = new ArrayList<>(metalCommand());
+        cmd.addAll(List.of("-std=" + profile, "-c", metal.toString(), "-o", air.toString()));
+        Proc r = run(cmd, null);
         if (r.exitCode != 0) {
             throw new IOException("metal compile failed for " + label + ":\n" + r.stderr);
         }
@@ -89,17 +130,17 @@ public final class MetalToolchain {
     }
 
     static String validateSource(String msl, String profile) {
-        List<String> cmd = List.of("xcrun", "-sdk", "macosx", "metal",
-                "-std=" + profile, "-x", "metal", "-c", "-o", "-", "-");
+        List<String> cmd = new ArrayList<>(metalCommand());
+        cmd.addAll(List.of("-std=" + profile, "-x", "metal", "-c", "-o", "-", "-"));
         Proc r = runWithInput(cmd, msl);
-        // A missing toolchain is not a shader problem; say so distinctly rather
-        // than reporting every shader as broken. Two wordings occur in the wild:
-        // "unable to find utility \"metal\"" when xcrun has no such tool, and
-        // "cannot execute tool 'metal' due to missing Metal Toolchain" when the
-        // SDK ships xcrun but not the Metal compiler component.
-        if (r.exitCode != 0
-                && (r.stderr.contains("unable to find utility")
-                || r.stderr.contains("missing Metal Toolchain"))) {
+        // No compiler at all is not a shader problem, so it is reported as
+        // "cannot validate" rather than as a broken shader. Note this branch must
+        // NOT catch "missing Metal Toolchain": that string is what xcrun says on a
+        // host whose toolchain exists as a cryptex and is launchable by path. It
+        // used to be caught here, which made every shader validate and hid the
+        // fact that none of them compiled.
+        if (metalCommand() == null
+                || r.stderr.contains("unable to find utility")) {
             return null;
         }
         return r.exitCode == 0 ? null : r.stderr.strip();
