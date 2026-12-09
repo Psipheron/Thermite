@@ -456,4 +456,111 @@ class GlslPrepUniformsTest {
         }
         return n;
     }
+
+    /**
+     * Loose uniforms must become one std140 block, or the shader cannot compile
+     * on Metal at all.
+     *
+     * <p>Vanilla declares uniforms in blocks; a pack declares them loose, one per
+     * scalar (Complementary has ~97). SPIRV-Cross turns each loose uniform into
+     * its own Metal constant-buffer argument, and Metal allows 14 per stage —
+     * measured 82 of 96 pack artifacts rejected for exactly this, with the
+     * largest stage emitting 39 arguments.
+     *
+     * <p>It also has to be one block, not several: bgfx binds one uniform buffer
+     * per stage.
+     */
+    @Test
+    @DisplayName("loose uniforms are consolidated into one std140 block")
+    void looseUniformsAreConsolidated() {
+        String src = """
+                #version 330
+                uniform mat4 projectionMatrix;
+                uniform float far;
+                uniform vec3 cameraPosition;
+                void main() { gl_FragColor = vec4(far); }
+                """;
+
+        GlslPrep.Result r = prep().transform(src, 450, false);
+
+        assertEquals(1, countOccurrences(r.source(), "layout(std140) uniform"),
+                "exactly one block is bindable per stage, got:\n" + r.source());
+        assertFalse(r.source().contains("uniform mat4 projectionMatrix;"),
+                "the loose declaration must be gone, got:\n" + r.source());
+        assertEquals(3, r.members().size(), "all three must be block members");
+        for (String name : new String[]{"projectionMatrix", "far", "cameraPosition"}) {
+            assertTrue(r.members().stream().anyMatch(m -> m.name().equals(name)),
+                    name + " missing from members: " + r.members());
+        }
+    }
+
+    /**
+     * Samplers and images are opaque handles that cannot be block members, and a
+     * type is matched on substring because {@code usampler3D} starts with {@code u}
+     * — matching a leading {@code sampler} let it through and produced
+     * "member of block cannot be or contain a sampler".
+     */
+    @Test
+    @DisplayName("samplers, images and bools stay out of the block")
+    void unblockableTypesStayLoose() {
+        String src = """
+                #version 330
+                uniform sampler2D colortex0;
+                uniform usampler3D voxel_sampler;
+                uniform writeonly image2D player_img;
+                uniform bool heavyFog;
+                uniform float far;
+                void main() { gl_FragColor = vec4(far); }
+                """;
+
+        GlslPrep.Result r = prep().transform(src, 450, false);
+
+        assertTrue(r.source().contains("uniform sampler2D colortex0;"),
+                "a sampler cannot be a block member, got:\n" + r.source());
+        assertTrue(r.source().contains("uniform usampler3D voxel_sampler;"),
+                "usampler3D is a sampler and must not be blockable, got:\n" + r.source());
+        assertTrue(r.source().contains("uniform writeonly image2D player_img;"),
+                "an image cannot be a block member, got:\n" + r.source());
+        assertTrue(r.source().contains("uniform bool heavyFog;"),
+                "bool has a different std140 size and is left loose, got:\n" + r.source());
+        assertEquals(1, r.members().size(),
+                "only `far` is blockable, got: " + r.members());
+    }
+
+    /**
+     * A name the pack declares as a uniform in one {@code #if} branch and as a
+     * plain variable in the other must not be declared twice.
+     *
+     * <p>Complementary does exactly this with {@code inIceCaves}: {@code uniform
+     * float} under {@code #if MC_VERSION >= 260400}, plain {@code float} otherwise.
+     * Hoisting the uniform and leaving the other branch alone is a redefinition in
+     * one of the two configurations — and which one depends on a preprocessor
+     * value, so it would break only for some users.
+     */
+    @Test
+    @DisplayName("a shadowing definition of a hoisted name is removed")
+    void shadowingDefinitionIsRemoved() {
+        String src = """
+                #version 330
+                #if MC_VERSION >= 260400
+                    uniform float inIceCaves;
+                #else
+                    float inIceCaves = 0.0;
+                #endif
+                void main() { gl_FragColor = vec4(inIceCaves); }
+                """;
+
+        GlslPrep.Result r = prep().transform(src, 450, false);
+        String out = r.source();
+
+        // Exactly one *declaration*: `float inIceCaves;` appears only in the block.
+        assertEquals(1, countOccurrences(out, "float inIceCaves;"),
+                "the name must be declared once (as a block member), got:\n" + out);
+        // The initialiser belongs to the shadowing declaration, so it goes with it.
+        assertFalse(out.contains("inIceCaves = 0.0"),
+                "the shadowing definition must be removed, got:\n" + out);
+        assertTrue(r.members().stream().anyMatch(m -> m.name().equals("inIceCaves")),
+                "it must survive as a block member, got: " + r.members());
+    }
+
 }

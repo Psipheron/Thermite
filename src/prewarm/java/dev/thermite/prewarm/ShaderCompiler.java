@@ -178,7 +178,86 @@ public final class ShaderCompiler implements AutoCloseable {
         out = renameUniformBlock(out);
         out = rewriteIntegerUniformMembers(out);
         out = renameVertexAttributes(out);
+        out = repairConstParameters(out);
         out = renumberTextureStages(out);
+        return out;
+    }
+
+    /** A function parameter written by its body. */
+    private static final java.util.regex.Pattern WRITE_TO = java.util.regex.Pattern.compile(
+            "(?<![.\\w])%s\\s*(?:\\[[^\\]]*\\]|\\.\\w+)*\\s*(?:[*/+\\-]?=(?!=)|\\+\\+|--)");
+
+    private static boolean writesTo(String src, String name) {
+        return java.util.regex.Pattern
+                .compile(String.format(WRITE_TO.pattern(), java.util.regex.Pattern.quote(name)))
+                .matcher(src).find();
+    }
+
+    /**
+     * Repairs two SPIRV-Cross emission bugs that Metal rejects and glslang never
+     * sees, because both only exist in the cross-compiled output.
+     *
+     * <h2>1. A {@code const} by-value parameter that the body writes</h2>
+     *
+     * <p>For an inlined GLSL function that takes a scalar and modifies it,
+     * SPIRV-Cross emits
+     * {@code void f(..., const float emission, ...)} and then
+     * {@code emission *= 1.0 - ...} in the body. Metal reports
+     * <em>"cannot assign to variable with const-qualified type"</em>. Dropping the
+     * {@code const} is the whole fix: nothing depends on the qualifier for a
+     * by-value parameter.
+     *
+     * <h2>2. A {@code thread T&amp;} parameter that receives a {@code stage_in} member</h2>
+     *
+     * <p>A pack's {@code gl_MultiTexCoord1} becomes a vertex input, which
+     * SPIRV-Cross passes to helpers as
+     * {@code GetLightMapCoordinates(thread float4&amp; a_texcoord1)} called as
+     * {@code GetLightMapCoordinates(in.a_texcoord1)}. A {@code stage_in} struct is
+     * {@code const}, so a {@code thread} reference cannot bind to its member —
+     * <em>"no matching function for call"</em>, on all 16 of Complementary's vertex
+     * stages. The parameter is never written, so taking it by value removes the
+     * address space and the reference together.
+     *
+     * <p>Both rules are restricted to parameters that are genuinely never written
+     * (rule 1) or never written (rule 2), so a real out-parameter is left alone.
+     */
+    private static String repairConstParameters(String msl) {
+        java.util.Set<String> written = new java.util.LinkedHashSet<>();
+
+        // Rule 1: by-value `const T name` in a signature.
+        java.util.regex.Matcher decl = java.util.regex.Pattern
+                .compile("(?<!&)(?:^|,)\\s*const\\s+([A-Za-z][A-Za-z0-9_]*)\\s+"
+                        + "([A-Za-z_][A-Za-z0-9_]*)")
+                .matcher(msl);
+        String out = msl;
+        while (decl.find()) {
+            String name = decl.group(2);
+            if (!writesTo(out, name)) continue;
+            written.add(name);
+            out = out.replaceAll("(?<![&\\w])const\\s+([A-Za-z][A-Za-z0-9_]*)\\s+"
+                    + java.util.regex.Pattern.quote(name) + "\\b", "$1 " + name);
+        }
+
+        // Rule 2: `thread T& name` where nothing writes it. Skip names rule 1
+        // already un-consted, or this puts the const straight back.
+        java.util.regex.Matcher ref = java.util.regex.Pattern
+                .compile("thread\\s+(?:const\\s+)?([A-Za-z0-9_<>, ]+?)\\s*&\\s*"
+                        + "([A-Za-z_][A-Za-z0-9_]*)")
+                .matcher(out);
+        java.util.Set<String> byValue = new java.util.LinkedHashSet<>();
+        while (ref.find()) {
+            String name = ref.group(2);
+            // `operator` is not a parameter; guard against the spvUnsafeArray
+            // member declaration matching the pattern.
+            if (name.equals("operator") || written.contains(name)) continue;
+            if (writesTo(out, name)) continue;
+            byValue.add(name);
+        }
+        for (String name : byValue) {
+            out = out.replaceAll("thread\\s+(?:const\\s+)?([A-Za-z0-9_<>, ]+?)\\s*&\\s*"
+                            + java.util.regex.Pattern.quote(name) + "\\b",
+                    "const $1 " + name);
+        }
         return out;
     }
 

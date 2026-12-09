@@ -43,6 +43,38 @@ public final class GlslPrep {
     private static final Pattern IDENT = Pattern.compile("\\b[A-Za-z_][A-Za-z0-9_]*\\b");
 
     /**
+     * A loose file-scope uniform: {@code uniform mat4 projectionMatrix;} and
+     * friends, with an optional initialiser.
+     *
+     * <p>Deliberately excludes samplers, images, atomics and {@code bool}. None of
+     * those may be a std140 block member (and {@code bool} is a different size in
+     * std140 than in a plain uniform), so they stay where they are and keep their
+     * own bindings.
+     */
+    private static final Pattern LOOSE_UNIFORM = Pattern.compile(
+            "(?m)^[ \\t]*uniform[ \\t]+"
+                    + "((?:lowp|mediump|highp)[ \\t]+)?"
+                    + "([A-Za-z_][A-Za-z0-9_]*)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)"
+                    + "[ \\t]*(?:=[^;]+)?;");
+
+    /**
+     * True for a type that cannot be a std140 block member.
+     *
+     * <p>Samplers, images and atomics are opaque handles, not data. {@code bool} is
+     * excluded too: its std140 layout differs from a plain uniform's, and the pack
+     * only has three of them, so leaving them loose costs nothing.
+     *
+     * <p>Matched on the substring rather than a prefix: {@code usampler3D} begins
+     * with {@code u}, and matching a leading {@code sampler} silently let it
+     * through into the block.
+     */
+    private static boolean isBlockableUniformType(String type, String precision) {
+        if (precision != null && !precision.isBlank()) return false;
+        if (type.equals("bool") || type.equals("void")) return false;
+        return !(type.contains("sampler") || type.contains("image") || type.contains("atomic"));
+    }
+
+    /**
      * Identifiers that are legal in GLSL but are types or address-space keywords
      * in Metal Shading Language.
      *
@@ -177,9 +209,14 @@ public final class GlslPrep {
     public Result transform(String source, int glslVersion, boolean vertexStage) {
         String inlined = inline(source);
 
+        // Collapse loose uniforms into one std140 block *before* the block merge,
+        // so both paths produce exactly one uniform buffer. See the method note:
+        // without this a pack shader emits one Metal constant buffer per uniform.
+        String consolidated = consolidateLooseUniforms(inlined);
+
         // Strip the blocks, recording them in declaration order.
         List<Block> blocks = new ArrayList<>();
-        String stripped = stripUniformBlocks(inlined, blocks);
+        String stripped = stripUniformBlocks(consolidated, blocks);
 
         if (blocks.isEmpty()) {
             // No uniform block, but varyings still need explicit locations or a
@@ -442,6 +479,105 @@ public final class GlslPrep {
             members.add(new Member(name, type));
         }
         return members;
+    }
+
+    /**
+     * Rewrites every loose file-scope uniform into a single {@code std140} block.
+     *
+     * <h2>Why this is not cosmetic</h2>
+     *
+     * <p>Vanilla declares uniforms in {@code layout(std140)} blocks, so SPIRV-Cross
+     * emits one struct argument and bgfx sees a single {@code _mtl_u} buffer. A
+     * shader pack instead declares loose uniforms — Complementary has ~97 of them,
+     * one per scalar — and SPIRV-Cross turns each into its own argument:
+     *
+     * <pre>
+     *   xlatMtlMain(main0_in in [[stage_in]],
+     *               constant int&amp; worldDay [[buffer(5)]],
+     *               constant float3&amp; cameraPosition [[buffer(7)]], ...)
+     * </pre>
+     *
+     * <p>That does not compile. Metal caps a stage at 14 constant buffers
+     * ("number of constant buffers exceeds maximum supported (14)"), and the
+     * largest pack stage emits 39. Measured against Complementary r5.10.1:
+     * <b>0 of 96 artifacts compiled</b> — 82 for the buffer count, 14 for a
+     * buffer index above 30. Consolidating first takes those stages to a single
+     * buffer argument and all 63 transpilable stages compile.
+     *
+     * <h2>Why the declaration is hoisted rather than left in place</h2>
+     *
+     * <p>Every declaration must be removed from its original position and the
+     * merged block emitted once, unconditionally. Complementary proves why: it
+     * declares {@code inIceCaves} as {@code uniform float} under
+     * {@code #if MC_VERSION &gt;= 260400} and as a plain {@code float} otherwise.
+     * Hoisting the uniform but leaving the other branch alone is a redefinition in
+     * exactly one of the two configurations — and which one depends on a
+     * preprocessor value, so it would appear only for some users.
+     *
+     * <p>So the shadowing declaration is removed too. That is safe because a
+     * hoisted name is a uniform by definition: any other file-scope definition of
+     * it is the pack's own fallback for a configuration it cannot compile under.
+     *
+     * <h2>Bindings</h2>
+     *
+     * <p>Members keep their names, so the runtime binds them exactly as it does
+     * vanilla's: by name, through one uniform buffer. The sidecar records offsets,
+     * which is what makes a per-draw {@code bgfx_set_uniform} land on the right
+     * bytes.
+     */
+    private static String consolidateLooseUniforms(String src) {
+        Matcher m = LOOSE_UNIFORM.matcher(src);
+        Map<String, String> byName = new LinkedHashMap<>();
+        while (m.find()) {
+            String type = m.group(2);
+            if (!isBlockableUniformType(type, m.group(1))) continue;
+            byName.putIfAbsent(m.group(3), type);
+        }
+        if (byName.isEmpty()) return src;
+
+        // Remove the declarations.
+        StringBuilder out = new StringBuilder(src.length());
+        m.reset();
+        int last = 0;
+        while (m.find()) {
+            if (!isBlockableUniformType(m.group(2), m.group(1))) continue;
+            out.append(src, last, m.start());
+            last = m.end();
+        }
+        out.append(src, last, src.length());
+
+        // Remove any other file-scope declaration that would shadow a hoisted name
+        // (the pack switches a name between `uniform float x` and `float x = 0.0`
+        // per #if branch; see the note above).
+        String body = out.toString();
+        for (String name : byName.keySet()) {
+            body = body.replaceAll(
+                    "(?m)^[ \\t]*(?:float|int|uint|bool|vec[234]|ivec[234]|uvec[234]|mat[234])"
+                            + "[ \\t]+" + Pattern.quote(name) + "[ \\t]*(?:=[^;]+)?;[ \\t]*$", "");
+        }
+
+        StringBuilder block = new StringBuilder("layout(std140) uniform McUniforms {\n");
+        for (Map.Entry<String, String> e : byName.entrySet()) {
+            block.append("    ").append(e.getValue()).append(' ')
+                    .append(e.getKey()).append(";\n");
+        }
+        block.append("};\n");
+
+        // After the leading preprocessor lines, which is where a declaration may
+        // legally go. Not at the very top: a pack opens with #version (already
+        // stripped by PackSource) and sometimes #extension.
+        int at = 0;
+        for (String line : body.split("\n", -1)) {
+            String t = line.strip();
+            if (t.startsWith("#extension") || t.startsWith("#pragma")
+                    || t.startsWith("#define") || t.isEmpty()) {
+                at += line.length() + 1;
+                continue;
+            }
+            break;
+        }
+        at = Math.min(at, body.length());
+        return body.substring(0, at) + block + body.substring(at);
     }
 
     static int std140Align(String type) {
