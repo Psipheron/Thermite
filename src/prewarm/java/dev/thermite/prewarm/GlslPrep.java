@@ -282,12 +282,19 @@ public final class GlslPrep {
      * the original entry point: the body is renamed and the wrapper runs after it.
      */
     static String flipClipY(String src) {
-        // Rename the existing entry point. Vanilla shaders declare exactly one
-        // `void main()`; a shader without it would not compile anyway, and leaving
-        // it unrenamed would produce two `main`s, which glslang rejects loudly
-        // rather than silently miscompiling.
+        // Rename *every* entry point, not just the first.
+        //
+        // A pack's program file is two shaders in one: `#ifdef FRAGMENT_SHADER`
+        // around one `void main()` and `#ifdef VERTEX_SHADER` around another. This
+        // runs before the preprocessor, so both are physically present even though
+        // only one survives conditional compilation. `replaceFirst` renamed one and
+        // left the other, and the appended wrapper then made it a second `main` —
+        // "function already has a body", reported against a line that looks fine.
+        //
+        // Renaming all of them is safe: whichever survives gets the wrapper, and
+        // the other is discarded with its branch.
         Matcher m = Pattern.compile("\\bvoid\\s+main\\s*\\(\\s*(?:void\\s*)?\\)").matcher(src);
-        String sb = m.replaceFirst("void thermite_main()");
+        String sb = m.replaceAll("void thermite_main()");
         // gl_Position is a vertex-stage builtin; negating y after the original
         // main has assigned it flips the whole draw without reordering anything.
         return sb + "\nvoid main() {\n"

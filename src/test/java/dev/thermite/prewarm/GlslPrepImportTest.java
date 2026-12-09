@@ -1,5 +1,6 @@
 package dev.thermite.prewarm;
 
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
@@ -121,6 +122,47 @@ class GlslPrepImportTest {
                 .transform("#version 330\n#moj_import <minecraft:inc.glsl>\n", 450, true).source();
         assertTrue(out.contains("float ns()"),
                 "#moj_import <minecraft:x> and <x> must resolve identically");
+    }
+
+    /**
+     * A pack's program file holds two `void main()` bodies, one under
+     * `#ifdef FRAGMENT_SHADER` and one under `#ifdef VERTEX_SHADER`. The wrapper
+     * runs before the preprocessor, so both are physically present. Renaming only
+     * the first left a real `main` behind and the appended wrapper became a second
+     * one — "function already has a body", reported against a line that looks fine.
+     *
+     * <p>Every entry point must be renamed, so whichever branch survives gets the
+     * wrapper and the other is discarded with its branch.
+     */
+    @Test
+    @DisplayName("flipClipY renames every main, not just the first")
+    void flipRenamesAllEntryPoints() {
+        String src = """
+                #ifdef FRAGMENT_SHADER
+                void main() { float a = 1.0; }
+                #endif
+                #ifdef VERTEX_SHADER
+                void main() { float b = 2.0; }
+                #endif
+                """;
+        String out = GlslPrep.flipClipY(src);
+
+        assertEquals(2, countOccurrences(out, "void thermite_main()"),
+                "both branch bodies must be renamed, got:\n" + out);
+        // Exactly one `main` may remain, and it is the wrapper.
+        assertEquals(1, countOccurrences(out, "void main()"),
+                "the appended wrapper must be the only main, got:\n" + out);
+        assertTrue(out.contains("gl_Position.y = -gl_Position.y;"),
+                "the wrapper must still negate clip-space y, got:\n" + out);
+    }
+
+    /** The single-main case must keep working, which is the vanilla shape. */
+    @Test
+    @DisplayName("flipClipY still wraps a single main")
+    void flipWrapsSingleEntryPoint() {
+        String out = GlslPrep.flipClipY("void main() { float a = 1.0; }");
+        assertEquals(1, countOccurrences(out, "void thermite_main()"), "got:\n" + out);
+        assertEquals(1, countOccurrences(out, "void main()"), "got:\n" + out);
     }
 
     private static int countOccurrences(String haystack, String needle) {

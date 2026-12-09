@@ -178,6 +178,56 @@ class PackSourceTest {
         assertEquals(0, countOf(out, "#version"), "got:\n" + out);
     }
 
+    /**
+     * `Prewarm` flattens on a thread pool, so `load` is called concurrently on one
+     * instance. The conditional chain used to be an instance field, which two
+     * stages flattened at once would corrupt — observed as
+     * `ConcurrentModificationException` from `ArrayDeque` and, when it did not
+     * throw, as an include silently deduped in the wrong scope.
+     *
+     * <p>This asserts the chain is per-call: every concurrent load must produce
+     * exactly the same text as a sequential one.
+     */
+    @Test
+    @DisplayName("concurrent loads on one instance agree with sequential loads")
+    void concurrentLoadsAreIndependent() throws Exception {
+        Path root = pack(Path.of("/tmp").resolve("pk10"), "a.fsh", """
+                #ifdef FRAGMENT_SHADER
+                    #include "/lib/util.glsl"
+                    void frag() { util(); }
+                #endif
+                #ifdef VERTEX_SHADER
+                    #include "/lib/util.glsl"
+                    void vert() { util(); }
+                #endif
+                """, "/lib/util.glsl", "void util() { }\n");
+
+        PackSource src = PackSource.of(root);
+        String sequential = src.load("a", false);
+
+        int threads = 8;
+        java.util.List<String> results = java.util.Collections.synchronizedList(
+                new java.util.ArrayList<>());
+        java.util.concurrent.ExecutorService pool =
+                java.util.concurrent.Executors.newFixedThreadPool(threads);
+        try {
+            java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < 200; i++) {
+                futures.add(pool.submit(() -> results.add(src.load("a", false))));
+            }
+            for (java.util.concurrent.Future<?> f : futures) f.get();
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertEquals(200, results.size(), "every load must complete");
+        for (String r : results) {
+            assertEquals(sequential, r,
+                    "a concurrent load must produce exactly the sequential text; a "
+                            + "difference means flatten state leaked between calls");
+        }
+    }
+
     @Test
     @DisplayName("entry points are listed without a stage suffix")
     void entriesAreListed() throws IOException {

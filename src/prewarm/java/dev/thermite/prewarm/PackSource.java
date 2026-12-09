@@ -61,19 +61,25 @@ final class PackSource implements ShaderSource {
     private final Path dimensionDir;
 
     /**
-     * The chain of enclosing {@code #if}/{@code #ifdef} conditions, innermost last.
+     * No mutable state.
      *
-     * <p>Carried across the whole recursive flatten because a pack opens
+     * <p>The chain of enclosing {@code #if}/{@code #ifdef} conditions has to be
+     * threaded through the recursion because a pack opens
      * {@code #ifdef FRAGMENT_SHADER} in the program file and closes it after the
-     * includes inside it. Reset per {@link #load}.
+     * includes inside it — but it must reach {@link #flatten} as a parameter, not
+     * an instance field. Prewarm calls {@link #load} from a thread pool, so a
+     * field here is shared mutable state: two stages flattening at once corrupt
+     * each other's chain and the run dies with
+     * {@code ConcurrentModificationException} (or, worse, silently mis-dedups an
+     * include). It was a field, and that is exactly what happened.
      *
-     * <p>The whole chain, not just its length: {@code jitter.glsl} is included once
-     * under {@code [#ifdef FRAGMENT_SHADER, #ifdef TAA]} and once under
+     * <p>The chain is the <em>whole</em> condition text, not just its depth:
+     * {@code jitter.glsl} is included once under
+     * {@code [#ifdef FRAGMENT_SHADER, #ifdef TAA]} and once under
      * {@code [#ifdef VERTEX_SHADER, #ifdef TAA]}. Both are depth 2, so a depth
      * counter keys them identically and the second is wrongly deduped away — which
-     * is exactly the bug this replaced.
+     * is the bug that replaced the depth counter.
      */
-    private final java.util.Deque<String> conditions = new java.util.ArrayDeque<>();
 
     /**
      * @param shadersDir the pack's {@code shaders/} directory, which is the root
@@ -150,9 +156,8 @@ final class PackSource implements ShaderSource {
         // Per-load, not per-instance: two stages of the same program share files,
         // but the guard only has to prevent a cycle *within* one expansion.
         Set<String> seen = new LinkedHashSet<>();
-        conditions.clear();
         StringBuilder out = new StringBuilder(8192);
-        flatten(file, out, seen, 0);
+        flatten(file, out, seen, new java.util.ArrayDeque<>(), 0);
         return out.toString();
     }
 
@@ -193,7 +198,8 @@ final class PackSource implements ShaderSource {
      * cause. Only one such line exists in the pack and it is decorative, so the
      * backslash is dropped.
      */
-    private void flatten(Path file, StringBuilder out, Set<String> seen, int depth) throws IOException {
+    private void flatten(Path file, StringBuilder out, Set<String> seen,
+                         java.util.Deque<String> conditions, int depth) throws IOException {
         if (depth > 64) {
             throw new IOException("include depth exceeded at " + shadersDir.relativize(file));
         }
@@ -228,7 +234,7 @@ final class PackSource implements ShaderSource {
                 }
                 out.append("// --- begin include: ").append(inc.group(1))
                         .append(" (scope [").append(scope).append("]) ---\n");
-                flatten(target, out, seen, depth + 1);
+                flatten(target, out, seen, conditions, depth + 1);
                 out.append("// --- end include: ").append(inc.group(1)).append(" ---\n");
                 continue;
             }

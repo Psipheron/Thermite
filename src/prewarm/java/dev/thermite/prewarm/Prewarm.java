@@ -255,7 +255,15 @@ public final class Prewarm {
                         metalMs, 0};
             }
         } catch (Exception e) {
-            failures.add(job.label() + ": " + e.getMessage());
+            // A null message is common (NPE, or a wrapper with no detail) and
+            // "label: null" is unactionable, so the type is always included and a
+            // null message falls back to the first stack frame instead.
+            String detail = e.getMessage();
+            if (detail == null) {
+                StackTraceElement[] trace = e.getStackTrace();
+                detail = trace.length > 0 ? "at " + trace[0] : "(no message)";
+            }
+            failures.add(job.label() + ": " + e.getClass().getSimpleName() + ": " + detail);
             return new long[]{0, 0, 0, 2};
         }
     }
