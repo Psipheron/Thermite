@@ -78,6 +78,36 @@ public final class VertexLayoutBuilder {
         public int stride() { return dstStride; }
 
         /**
+         * A key identifying bgfx's decoding of a vertex, i.e. everything that
+         * decides where bgfx reads each attribute from.
+         *
+         * <p>The stride alone is <em>not</em> a sufficient key. bgfx derives an
+         * attribute's offset by accumulating the sizes of the attributes declared
+         * before it, so two layouts can share a stride while placing the same
+         * attribute at different offsets. Vanilla 1.21.11 has exactly that:
+         * {@code pipeline/gui_text} declares
+         * {@code Position, Color, UV, UV2} and {@code pipeline/opaque_particle}
+         * declares {@code Position, UV, Color, UV2} — both 28 bytes, but the color
+         * sits at offset 24 in the first and 12 in the second.
+         *
+         * <p>A bgfx dynamic vertex buffer is created with one layout and every
+         * vertex in it is decoded with that layout for the life of the handle, so
+         * ranges from incompatible pipelines must not share one.
+         */
+        public String signature() {
+            StringBuilder sb = new StringBuilder(96);
+            sb.append(dstStride).append('|');
+            for (int i = 0; i < attribs.length; i++) {
+                sb.append(attribs[i]).append(':').append(counts[i]).append(':')
+                        .append(types[i])
+                        .append(normalized[i] ? 'n' : '-')
+                        .append(asInt[i] ? 'i' : '-')
+                        .append(';');
+            }
+            return sb.toString();
+        }
+
+        /**
          * True when vanilla's packing differs from bgfx's, so raw vertices cannot
          * be uploaded directly.
          *

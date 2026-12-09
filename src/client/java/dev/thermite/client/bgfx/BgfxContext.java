@@ -75,8 +75,40 @@ public final class BgfxContext {
      * overrunning into the blit or backbuffer ids).
      */
     public static int allocView() {
-        return nextOffscreenView < BLIT_VIEW ? nextOffscreenView++ : BLIT_VIEW - 1;
+        if (nextOffscreenView < BLIT_VIEW) {
+            int v = nextOffscreenView++;
+            if (v + 1 > peakViews) peakViews = v + 1;
+            return v;
+        }
+        // Every pass past the limit would otherwise share BLIT_VIEW-1. submit()
+        // rebinds that shared view's framebuffer on each draw, so at frame time
+        // only the last pass's target survives and every collapsed draw renders
+        // into it. Report it once so the collapse is visible rather than silent.
+        if (VIEW_CLAMP_WARNED.compareAndSet(false, true)) {
+            LOG.error("offscreen view limit ({}) exhausted; further passes this frame "
+                    + "share view {} and their framebuffers will collide. "
+                    + "Item/GUI-heavy frames are the usual cause.", BLIT_VIEW, BLIT_VIEW - 1);
+        }
+        return BLIT_VIEW - 1;
     }
+
+    /** True once a frame has exhausted the offscreen view ids. */
+    private static final java.util.concurrent.atomic.AtomicBoolean VIEW_CLAMP_WARNED =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /** Highest offscreen view id handed out this frame. */
+    private static int peakViews;
+
+    /**
+     * {@link #peakViews} as it stood at the end of the last frame.
+     *
+     * <p>Separate because the counter is reset inside {@link #frame()} — before
+     * the periodic log line that reports it runs — so reading {@code peakViews}
+     * there would always print 0 regardless of how many views a frame used.
+     * View-count exhaustion is silent apart from one log line, so a diagnostic
+     * that cannot report a non-zero value is worse than no diagnostic.
+     */
+    private static int peakViewsLastFrame;
 
     private static boolean initialised;
     private static int backbufferWidth;
@@ -339,27 +371,38 @@ public final class BgfxContext {
     private static long framesPresented;
 
     /**
-     * One vertex arena per distinct pipeline layout, keyed by stride.
+     * One vertex arena per distinct bgfx vertex layout, keyed by
+     * {@link VertexLayoutBuilder.VbLayout#signature()}.
      *
-     * <p>Keyed on stride because a bgfx dynamic vertex buffer carries one layout:
-     * sections drawn with different vertex formats cannot share a slab. In
-     * practice there are one or two strides among the chunk layers, so this map
-     * stays tiny and the slab count stays in the tens.
+     * <p>Keyed on the full attribute signature, not the stride. A bgfx dynamic
+     * vertex buffer is created with one {@code VertexLayout} and every vertex in
+     * it is decoded with that layout for the life of the handle, so two pipelines
+     * that place their attributes differently must not share a slab even when the
+     * total stride matches. Vanilla 1.21.11 has several such pairs — 28-byte
+     * {@code gui_text} (Position, Color, UV, UV2) and {@code opaque_particle}
+     * (Position, UV, Color, UV2) among them — and sharing put a pipeline's
+     * geometry through the other's offsets: positions survived, but the UVs
+     * sampled from wherever the other layout kept its texture coordinate.
      */
-    private static final java.util.Map<Integer, ChunkVertexArena> CHUNK_ARENAS =
+    private static final java.util.Map<String, ChunkVertexArena> CHUNK_ARENAS =
             new java.util.LinkedHashMap<>();
 
     /** The arena for a layout, created on first use. */
     static ChunkVertexArena chunkArena(VertexLayoutBuilder.VbLayout layout) {
-        return CHUNK_ARENAS.computeIfAbsent(layout.stride(),
-                s -> new ChunkVertexArena("stride" + s, s));
+        return CHUNK_ARENAS.computeIfAbsent(layout.signature(),
+                key -> new ChunkVertexArena("stride" + layout.stride(), layout.stride()));
     }
 
-    /** Returns a range to whichever arena owns it. */
+    /**
+     * Returns a range to the arena that issued it.
+     *
+     * <p>The range carries its arena directly rather than naming it by stride: a
+     * stride can now be served by several arenas, so a lookup by stride would
+     * return a range to the wrong slab and corrupt its free list.
+     */
     static void freeArenaRange(ChunkVertexArena.Range range) {
         if (range == null) return;
-        ChunkVertexArena arena = CHUNK_ARENAS.get(range.stride());
-        if (arena != null) arena.free(range);
+        range.arena().free(range);
     }
 
     /** Arena occupancy, for the periodic log line. */
@@ -388,6 +431,32 @@ public final class BgfxContext {
     /** Blocks-atlas dump state, independent of the GUI/font chain above. */
     private static boolean blocksDumpStarted;
     private static boolean blocksDumpDone;
+
+    /** Lightmap dump state, independent of the chains above. */
+    private static boolean lightmapDumpStarted;
+    private static boolean lightmapDumpDone;
+
+    /** Item-atlas dump state, independent of the chains above. */
+    private static boolean itemsDumpStarted;
+
+    /** Which atlas generation the last items dump captured; see {@link #frame()}. */
+    private static int itemsDumpGen = -1;
+
+    /** The atlas handle/dimensions captured for the in-flight items dump. */
+    private static int itemsDumpHandle;
+    private static int itemsDumpW;
+    private static int itemsDumpH;
+
+    /** Next frame the repeating items-atlas series dump may fire; see {@link #frame()}. */
+    private static long itemsDumpNextFrame;
+
+    /** Sequence number of the last series dump, for the file name. */
+    private static int itemsDumpSeq;
+
+    /** Last reported per-frame item-atlas fill tally; see {@link #frame()}. */
+    private static int lastItemsPasses = -1;
+    private static int lastItemsDraws = -1;
+    private static int lastItemsClears = -1;
 
     /**
      * Presents. Exactly once per game frame, on the render thread.
@@ -508,10 +577,157 @@ public final class BgfxContext {
             }
         }
 
+        // Item-atlas dump. GUI item icons are rasterised into this render target by
+        // a set of "Immediate draw for X" passes and afterwards only sampled, so an
+        // icon that is missing from the slot (rather than black) means this target
+        // is empty or was cleared after being filled. Nothing else distinguishes
+        // those two, so read it back and look.
+        // The atlas is destroyed and recreated at a larger size when more icon
+        // tiles are needed (512x512 -> 1024x1024, observed at a fixed frame). A
+        // one-shot dump at an absolute frame therefore captures only one side of
+        // that event and cannot answer the actual question: whether the icons
+        // survive the resize, or whether the new atlas is never repopulated.
+        //
+        // So the dump fires N frames after *each* creation, keyed on
+        // BgfxTexture.itemsAtlasGeneration (bumped on every create), and writes a
+        // per-generation file. Two dumps then prove the whole story: a full atlas
+        // before the resize and a blank one after is the resize bug; full both
+        // times means the icons are lost later, in sampling rather than storage.
+        // A REPORTED symptom is "the icons appear for a frame and then vanish",
+        // which is a completely different failure from "the icons are never
+        // drawn": a flash means the atlas held correct content at least once, so
+        // something removes or overwrites it afterwards. A single dump per
+        // generation cannot see that, because it always samples the same moment.
+        //
+        // -Dthermite.itemsDumpSeries=N instead dumps the atlas every N frames,
+        // writing a numbered sequence, so the frame that erases the icons is
+        // bracketed by a full image and an empty one. Only the transition
+        // distinguishes "erased" from "never sampled again".
+        long itemsDumpSeries = Long.getLong("thermite.itemsDumpSeries", -1);
+        long itemsDumpDelay = Long.getLong("thermite.itemsDump", -1);
+        if (itemsDumpSeries > 0) {
+            if (itemsDumpStarted) {
+                int r = BgfxNative.pollTextureDump();
+                if (r != 0) {
+                    LOG.info("items atlas series dump {} #{} (frame={} gen={} {}x{} handle=0x{})",
+                            r > 0 ? "written" : "FAILED",
+                            itemsDumpSeq, framesPresented, itemsDumpGen,
+                            itemsDumpW, itemsDumpH, Integer.toHexString(itemsDumpHandle));
+                    itemsDumpStarted = false;
+                    itemsDumpNextFrame = framesPresented + itemsDumpSeries;
+                }
+            } else if (BgfxTexture.itemsAtlasHandle != 0
+                    && framesPresented >= itemsDumpNextFrame) {
+                if (framesPresented >= BgfxTexture.itemsAtlasCreatedFrame) {
+                    itemsDumpGen = BgfxTexture.itemsAtlasGeneration;
+                    itemsDumpHandle = BgfxTexture.itemsAtlasHandle;
+                    itemsDumpW = BgfxTexture.itemsAtlasWidth;
+                    itemsDumpH = BgfxTexture.itemsAtlasHeight;
+                    itemsDumpSeq++;
+                    itemsDumpStarted = BgfxNative.beginTextureDump(
+                            itemsDumpHandle, itemsDumpW, itemsDumpH, BLIT_VIEW,
+                            java.nio.file.Path.of(System.getProperty("user.dir"),
+                                    "items-seq" + itemsDumpSeq + "-gen" + itemsDumpGen));
+                } else {
+                    // Atlas not created yet; retry shortly rather than spinning.
+                    itemsDumpNextFrame = BgfxTexture.itemsAtlasCreatedFrame;
+                }
+            }
+        } else if (itemsDumpDelay >= 0) {
+            if (itemsDumpStarted) {
+                int r = BgfxNative.pollTextureDump();
+                if (r != 0) {
+                    LOG.info("items atlas dump {} (gen {}, {}x{}, handle=0x{})",
+                            r > 0 ? "written" : "FAILED (read never completed)",
+                            itemsDumpGen, itemsDumpW, itemsDumpH,
+                            Integer.toHexString(itemsDumpHandle));
+                    itemsDumpStarted = false;
+                }
+            } else if (BgfxTexture.itemsAtlasHandle != 0
+                    && BgfxTexture.itemsAtlasGeneration != itemsDumpGen
+                    && framesPresented >= BgfxTexture.itemsAtlasCreatedFrame + itemsDumpDelay) {
+                itemsDumpGen = BgfxTexture.itemsAtlasGeneration;
+                itemsDumpHandle = BgfxTexture.itemsAtlasHandle;
+                itemsDumpW = BgfxTexture.itemsAtlasWidth;
+                itemsDumpH = BgfxTexture.itemsAtlasHeight;
+                itemsDumpStarted = BgfxNative.beginTextureDump(
+                        itemsDumpHandle, itemsDumpW, itemsDumpH, BLIT_VIEW,
+                        java.nio.file.Path.of(System.getProperty("user.dir"),
+                                "items-atlas-gen" + itemsDumpGen));
+                LOG.info("items atlas dump started={} gen={} frame={} ({}x{} handle=0x{})",
+                        itemsDumpStarted, itemsDumpGen, framesPresented,
+                        itemsDumpW, itemsDumpH, Integer.toHexString(itemsDumpHandle));
+            }
+        }
+
+        // Lightmap dump: the 16x16 lightmap is sampled by every lit surface as
+        // `lightmap(UV2)`, where UV2.x is the block-light axis and UV2.y the
+        // sky-light axis. "The world is lit by torches but never by daylight" is
+        // either the sky axis of this texture being black or the UV2 y coordinate
+        // being wrong; reading the texture back distinguishes them.
+        long lightmapDumpFrame = Long.getLong("thermite.lightmapDump", -1);
+        if (lightmapDumpFrame >= 0) {
+            if (lightmapDumpStarted) {
+                int r = BgfxNative.pollTextureDump();
+                if (r != 0) {
+                    LOG.info("lightmap dump {}",
+                            r > 0 ? "written to lightmap.tga" : "FAILED (read never completed)");
+                    lightmapDumpStarted = false;
+                    lightmapDumpDone = true;
+                }
+            } else if (!lightmapDumpStarted && !lightmapDumpDone
+                    && framesPresented >= lightmapDumpFrame
+                    && BgfxTexture.lightmapHandle != 0) {
+                int w = BgfxTexture.lightmapWidth;
+                int h = BgfxTexture.lightmapHeight;
+                lightmapDumpStarted = BgfxNative.beginTextureDump(
+                        BgfxTexture.lightmapHandle, w, h, BLIT_VIEW,
+                        java.nio.file.Path.of(System.getProperty("user.dir"), "lightmap"));
+                LOG.info("lightmap dump started={} at frame {} ({}x{} handle=0x{})",
+                        lightmapDumpStarted, framesPresented, w, h,
+                        Integer.toHexString(BgfxTexture.lightmapHandle));
+            }
+        }
+
         // Reset offscreen view allocation for the next frame. Done before the
         // actual frame() so passes recorded after this point (none — frame() is
         // the last call of the game frame) start fresh next time.
+        //
+        // The peak is carried across the reset: the periodic log below runs after
+        // this point, so reading `peakViews` directly there would always report 0.
+        peakViewsLastFrame = peakViews;
         nextOffscreenView = 0;
+        peakViews = 0;
+
+        // Report and reset the per-frame item-atlas fill tally. This is what found
+        // the icon bug: the atlas held 138,513 non-black pixels at one sample and
+        // 2,432 (exactly one 64x64 icon) from the next frame onward, and the fix
+        // was not in this tally at all — it was a clear in CommandEncoder being
+        // applied to the whole texture instead of one icon slot. Kept because the
+        // numbers still separate "something clears the target" (few draws, no
+        // growth) from "every icon is re-drawn onto one shelf" (many draws, no
+        // growth), which a readback alone cannot. Printed only when the tally
+        // changes, so a steady state costs one line per transition.
+        if (Boolean.getBoolean("thermite.itemsTrace")) {
+            int p = BgfxRenderPass.ITEM_ATLAS_PASSES_THIS_FRAME.getAndSet(0);
+            int d = BgfxRenderPass.ITEM_ATLAS_DRAWS_THIS_FRAME.getAndSet(0);
+            int c = BgfxRenderPass.ITEM_ATLAS_CLEARS_THIS_FRAME.getAndSet(0);
+            int rowLo = BgfxRenderPass.ITEM_ATLAS_MIN_ROW.getAndSet(Integer.MAX_VALUE);
+            int rowHi = BgfxRenderPass.ITEM_ATLAS_MAX_ROW.getAndSet(-1);
+            int slots = BgfxRenderPass.ITEM_ATLAS_ROWS_THIS_FRAME.size();
+            BgfxRenderPass.ITEM_ATLAS_ROWS_THIS_FRAME.clear();
+            if (p != lastItemsPasses || d != lastItemsDraws || c != lastItemsClears) {
+                lastItemsPasses = p;
+                lastItemsDraws = d;
+                lastItemsClears = c;
+                LOG.info("item-atlas fill frame={} passes={} draws={} clears={} "
+                                + "slots={} rows={}..{} atlasGen={} {}x{}",
+                        framesPresented, p, d, c, slots,
+                        rowLo == Integer.MAX_VALUE ? -1 : rowLo, rowHi,
+                        BgfxTexture.itemsAtlasGeneration,
+                        BgfxTexture.itemsAtlasWidth, BgfxTexture.itemsAtlasHeight);
+            }
+        }
 
         BgfxNative.frame(false);
         framesPresented++;
@@ -553,15 +769,22 @@ public final class BgfxContext {
                     // an error. Caps are 4096 per pool.
                     java.util.Arrays.toString(BgfxNative.poolStats()),
                     arenaSummary());
+            // Buffer churn: created minus closed is the number of BgfxBuffer
+            // instances that still hold arena memory. If this climbs while the
+            // arena log shows `live` growing and `blocked` rising, vanilla is
+            // abandoning buffers and the arena is being filled with geometry no
+            // draw will ever reference again.
+            LOG.info("buffers created={} closed={} live={} peakViews={}/{}",
+                    BgfxBuffer.CREATED.get(), BgfxBuffer.CLOSED.get(),
+                    BgfxBuffer.CREATED.get() - BgfxBuffer.CLOSED.get(),
+                    peakViewsLastFrame, BLIT_VIEW);
             for (String p : skipped) {
                 LOG.info("  skipped (no bgfx program): {}", p);
             }
         }
     }
 
-    /**
-     * Frames to capture, from {@code -Dthermite.captureFrames=120,240}.
-     */
+    /** Frames to capture, from {@code -Dthermite.captureFrames=120,240}. */
     private static final java.util.Set<Integer> CAPTURE_FRAMES =
             java.util.Arrays.stream(System.getProperty("thermite.captureFrames", "")
                             .split(","))
@@ -570,8 +793,58 @@ public final class BgfxContext {
                     .map(Integer::parseInt)
                     .collect(java.util.stream.Collectors.toUnmodifiableSet());
 
+    /**
+     * Capture a frame every N presented frames, from
+     * {@code -Dthermite.captureEvery=N}; 0 disables it.
+     *
+     * <p>Exists because the terrain-corruption symptom is intermittent. A handful of
+     * fixed frames can easily all land on the good state, and then the absence of a
+     * capture says nothing. A time series makes the window where it appears
+     * inspectable, and the frame number in the file name ties it to the log line
+     * that reports that frame's arena occupancy.
+     *
+     * <p>Deliberately separate from {@link #CAPTURE_FRAMES}: that one is an exact
+     * set, which cannot express "every N" without enumerating frames up front.
+     */
+    private static final int CAPTURE_EVERY =
+            Integer.getInteger("thermite.captureEvery", 0);
+
     private static boolean captureWanted() {
-        return CAPTURE_FRAMES.contains((int) framesPresented);
+        if (CAPTURE_FRAMES.contains((int) framesPresented)) return true;
+        if (CAPTURE_EVERY > 0 && framesPresented > 0 && framesPresented % CAPTURE_EVERY == 0) {
+            return true;
+        }
+        return consumeCaptureRequest();
+    }
+
+    /** Marker file that triggers a one-off capture; deleted once consumed. */
+    private static final java.nio.file.Path CAPTURE_REQUEST =
+            java.nio.file.Path.of(System.getProperty("user.dir"), "capture-request");
+
+    /**
+     * Captures a frame when {@code run/capture-request} exists, then deletes it.
+     *
+     * <p>Exact-frame capture for an intermittent fault: guessing frame numbers
+     * wastes whole runs on the wrong moment, and a periodic series mostly lands on
+     * frames that are fine. Creating the marker the instant the artefact appears on
+     * screen pins the capture to a frame that visibly has it.
+     *
+     * <p>Usage, from the project root while the client is running:
+     * {@code touch run/capture-request}. The next presented frame is written to
+     * {@code run/bgfx-frame-<n>.tga} and the file is removed so it does not fire
+     * again.
+     *
+     * <p>Checked every frame. That is one {@code stat} per frame, which is
+     * negligible next to the draw calls it precedes.
+     */
+    private static boolean consumeCaptureRequest() {
+        try {
+            if (!Files.exists(CAPTURE_REQUEST)) return false;
+            Files.deleteIfExists(CAPTURE_REQUEST);
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /**

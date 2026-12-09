@@ -181,16 +181,43 @@ tasks.named('compileClientJava') {
 
 tasks.matching { it.name == 'runClient' }.configureEach {
 	jvmArgs '--enable-preview'
+	// Opt-in GC logging, for measuring allocation rate: -PgcLog
+	// The heap sawtooth is a *rate* question — MB/s of garbage — which a heap
+	// monitor cannot answer because it only shows the post-collection level.
+	// A gc log shows allocation stalls, young-gen size and collection frequency,
+	// which is what distinguishes "allocating a lot" from "holding on to memory".
+	// Written to build/reports/gc.log so it does not pollute the project root.
+	if (project.hasProperty('gcLog')) {
+		// Absolute path: runClient's working directory is run/, so a relative path
+		// relative to the project root does not exist from there and the JVM refuses
+		// to start ("Error opening log file ... No such file or directory").
+		jvmArgs "-Xlog:gc*:file=${layout.buildDirectory.get().asFile.absolutePath}/gc.log:time,uptime,level,tags"
+	}
 	// Boot straight into a world, e.g. -PquickPlay="New World". Vanilla's
 	// --quickPlaySingleplayer skips the menus, which is the only way to get
 	// repeatable chunk-render measurements without driving the GUI by hand.
 	if (project.hasProperty('quickPlay')) {
 		args '--quickPlaySingleplayer', project.property('quickPlay').toString()
 	}
-	// The JBR 21 C2 compiler crashes intermittently on this class hierarchy
-	// (DebugInformationRecorder::serialize_scope_values). C1-only is slower but
-	// deterministic, which matters far more when reading logs.
-	jvmArgs '-XX:TieredStopAtLevel=1'
+	// C1-only was here on the theory that "the JBR 21 C2 compiler crashes
+	// intermittently (DebugInformationRecorder::serialize_scope_values)". That
+	// claim does not hold up: the only crash log in the repo
+	// (run/hs_err_pid45423.log) is a SIGSEGV in objc_msgSend, from
+	// bgfx::mtl::isWindowOccluded during the bgfx render thread's
+	// currentDrawableTexture() — a bgfx/Metal fault on the native thread, with no
+	// Java frame in the stack and nothing from the JIT. So the flag was paying a
+	// large, permanent throughput cost to avoid a crash it never prevented.
+	//
+	// It is also self-defeating for a renderer: C1-only leaves the per-draw Java
+	// path (uniform expansion, buffer bookkeeping) at C1 code quality forever, and
+	// that path runs 686 times a frame. Measured before/after, this is a real share
+	// of the CPU time. Restored to the default tiered mode; the JIT crash, if it
+	// ever does appear, will say so in its own hs_err log rather than be guessed at.
+	//
+	// Opt back in with -Pc1Only if a genuine C2 fault is ever identified.
+	if (project.hasProperty('c1Only')) {
+		jvmArgs '-XX:TieredStopAtLevel=1'
+	}
 	// Capture a backbuffer screenshot at the given frames, e.g.
 	// ./gradlew runClient -PcaptureFrames=200
 	if (project.hasProperty('captureFrames')) {
@@ -215,11 +242,19 @@ tasks.matching { it.name == 'runClient' }.configureEach {
 	if (project.hasProperty("uniformDump")) jvmArgs "-Dthermite.uniformDump=true"
 	if (project.hasProperty("noRgss")) jvmArgs "-Dthermite.noRgss=true"
 	if (project.hasProperty('blocksDump')) jvmArgs "-Dthermite.blocksDump=${project.property('blocksDump')}"
+	if (project.hasProperty('lightmapDump')) jvmArgs "-Dthermite.lightmapDump=${project.property('lightmapDump')}"
 	if (project.hasProperty('traceFrame')) jvmArgs "-Dthermite.traceFrame=${project.property('traceFrame')}"
 	if (project.hasProperty('textureTrace')) jvmArgs "-Dthermite.textureTrace=true"
+	if (project.hasProperty('clearTrace')) jvmArgs "-Dthermite.clearTrace=true"
 	if (project.hasProperty('atlasDump')) jvmArgs "-Dthermite.atlasDump=${project.property('atlasDump')}"
 	if (project.hasProperty("noFlipSpriteY")) jvmArgs "-Dthermite.noFlipSpriteY=true"
-	if (project.hasProperty("bufferTrace")) jvmArgs "-Dthermite.bufferTrace=true"
+	if (project.hasProperty("noFlipClipY")) jvmArgs "-Dthermite.noFlipClipY=true"
+	if (project.hasProperty("arenaCheck")) jvmArgs "-Dthermite.arenaCheck=true"
+	if (project.hasProperty('captureEvery')) jvmArgs "-Dthermite.captureEvery=${project.property('captureEvery')}"
+	if (project.hasProperty('itemsDump')) jvmArgs "-Dthermite.itemsDump=${project.property('itemsDump')}"
+	if (project.hasProperty('itemsDumpSeries')) jvmArgs "-Dthermite.itemsDumpSeries=${project.property('itemsDumpSeries')}"
+	if (project.hasProperty('itemsTrace')) jvmArgs '-Dthermite.itemsTrace=true'
+	if (project.hasProperty("noFlipItemAtlas")) jvmArgs "-Dthermite.noFlipItemAtlas=true"
 }
 
 java {

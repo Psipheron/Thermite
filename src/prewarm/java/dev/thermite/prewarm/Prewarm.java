@@ -66,7 +66,15 @@ public final class Prewarm {
      */
     public static final int CACHE_FORMAT = 13;
 
-    public record Job(String label, String asset, boolean vertex, List<String> defines) {}
+    /**
+     * One shader stage to compile.
+     *
+     * @param flipY true for the clip-space-Y-negated variant of a vertex shader,
+     *              which offscreen (render-target) passes use so a sampled target
+     *              has OpenGL's storage orientation. See {@link GlslPrep#flipClipY}.
+     */
+    public record Job(String label, String asset, boolean vertex, List<String> defines,
+                      boolean flipY) {}
 
     public record Stats(int programs, int stages, int cached, int compiled, int failed,
                         long glslMillis, long crossMillis, long metalMillis) {}
@@ -161,9 +169,14 @@ public final class Prewarm {
         try {
             GlslPrep.Result prepped = new GlslPrep(includes)
                     .transform(loadAsset(job.asset(), job.vertex()), 450, job.vertex());
+            // The Y-negated variant is produced after transform() so the uniform
+            // block merge has already run: the flip only adds a wrapper around the
+            // entry point, and the sidecar must describe the same merged block as
+            // the unflipped artifact or the runtime would read the wrong offsets.
+            String glsl = job.flipY() ? GlslPrep.flipClipY(prepped.source()) : prepped.source();
             try (ShaderCompiler compiler = new ShaderCompiler()) {
                 ShaderCompiler.Output result = compiler.compile(
-                        job.label(), prepped.source(), job.vertex(), job.defines(), backend, 20100);
+                        job.label(), glsl, job.vertex(), job.defines(), backend, 20100);
 
                 long metalMs = 0;
                 byte[] payload = result.source().getBytes(StandardCharsets.UTF_8);
@@ -368,14 +381,24 @@ public final class Prewarm {
         String label = asset.substring(asset.lastIndexOf('/') + 1)
                 + (sorted.isEmpty() ? "" : "_" + String.join("_", sorted))
                 + (vertex ? ".v" : ".f");
-        Job job = new Job(label, asset, vertex, sorted);
-        Job existing = jobs.putIfAbsent(label, job);
-        if (existing != null && !existing.asset().equals(asset)) {
+        // A fragment shader has no clip-space output, so there is nothing to flip;
+        // only vertex stages get a second, Y-negated artifact. Bumping CACHE_FORMAT
+        // is not needed for the extra file, because the flip is part of the label
+        // and therefore already part of the key.
+        addOne(jobs, new Job(label, asset, vertex, sorted, false));
+        if (vertex) {
+            addOne(jobs, new Job(label + ".flipy", asset, vertex, sorted, true));
+        }
+    }
+
+    private static void addOne(Map<String, Job> jobs, Job job) {
+        Job existing = jobs.putIfAbsent(job.label(), job);
+        if (existing != null && !existing.asset().equals(job.asset())) {
             // The cache key is derived from the label alone, so two assets that
             // share a basename would silently share one artifact. Nothing in the
             // vanilla corpus collides today; say so loudly if that changes.
             System.out.printf("prewarm: asset name collision on '%s': %s vs %s%n",
-                    label, existing.asset(), asset);
+                    job.label(), existing.asset(), job.asset());
         }
     }
 

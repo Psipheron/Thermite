@@ -26,15 +26,47 @@ import java.util.function.Supplier;
  * submission and are ordered into the current view. This encoder therefore holds
  * no command list; it translates each call straight through.
  *
- * <p>Skeleton status: the buffer/texture upload paths are implemented far enough
- * to be exercised, and the draw paths are stubs that record intent. Nothing here
- * allocates a bgfx resource yet, because a shader container is required before a
- * draw can be expressed.
+ * <p>Draws and resource creation do not happen here: a render pass owns those, and
+ * {@link BgfxRenderPass} forwards each of them straight to bgfx. This class
+ * covers what vanilla asks the encoder for outside a pass — clears, buffer and
+ * texture uploads, mapped buffers, copies and fences.
  */
 public final class BgfxCommandEncoder implements CommandEncoder {
 
     private static final org.slf4j.Logger LOG =
             org.slf4j.LoggerFactory.getLogger("thermite/encoder");
+
+    /**
+     * Enables the per-clear tracing in {@link #clearOffscreen}.
+     *
+     * <p>Hoisted to a static final because the label lookup it guards is itself an
+     * allocation: {@code getLabel()} builds a new String on every call, and this
+     * path runs once per item-atlas slot fill.
+     */
+    private static final boolean DEBUG_CLEAR_TRACE =
+            Boolean.getBoolean("thermite.clearTrace");
+
+    /**
+     * Reusable fill buffer for {@link #clearOffscreen}.
+     *
+     * <p>A clear allocates {@code width * height * 4} bytes and fills it with one
+     * colour. For the 512x512 item atlas that is 1 MiB — over G1's humongous
+     * threshold, so each clear became a humongous allocation that has to be
+     * collected by a full or concurrent cycle rather than promoted cheaply.
+     * Measured with JFR: {@code clearOffscreen} was 11.7% of sampled allocation
+     * (9.8 GB of 83.4 GB) and the run logged 328 humongous allocations plus 8
+     * evacuation failures, which is the humongous path failing to keep up.
+     *
+     * <p>Reused only for clears of textures that already have a handle, because those
+     * bytes are consumed synchronously by {@link BgfxTexture#upload} before it
+     * returns. A clear of a texture with no handle yet may be retained in that
+     * texture's pending list, so it keeps its own array — a shared buffer would be
+     * overwritten by the next clear before the replay ran. The buffer is refilled
+     * only when the requested colour differs from the one already in it, so a run of
+     * identical clears costs no writes at all.
+     */
+    private byte[] clearScratch;
+    private int clearScratchArgb = -1;
 
     private final BgfxDevice device;
 
@@ -99,51 +131,132 @@ public final class BgfxCommandEncoder implements CommandEncoder {
         // whatever was last rendered into them, so the window appears to strobe
         // between two frames, and geometry draws over stale pixels.
         if (!isMainTarget(color)) {
-            clearOffscreen(color, clearColor);
+            // clearColorTexture has no rect: it means the whole surface.
+            clearOffscreen(color, clearColor, 0, 0,
+                    color.getWidth(0), color.getHeight(0));
             return;
         }
         BgfxContext.clearTo(clearColor);
     }
 
     /**
-     * Fills an offscreen render-target texture with a solid colour.
+     * Fills a <b>rectangle</b> of an offscreen render-target texture with a solid
+     * colour.
      *
-     * <p>This is not an optimisation of a bgfx view clear — it replaces one.
-     * Vanilla calls {@code clearColorTexture} on an intermediate target to give it
-     * defined initial contents; the one that matters here is the lightmap:
-     * {@code LightTexture}'s constructor clears its 16x16 texture to
-     * {@code 0xFFFFFFFF} (white), and on any frame where the lightmap is not
-     * rebuilt (there is no player to sample light from — the title screen, the
-     * loading overlay) that white is what every lit fragment multiplies by.
-     * Dropping the clear left the texture black, so every text/sprite drew as
-     * black. bgfx evaluates a view's clear at frame time and a texture is not a
-     * view, so the equivalent here is to write the pixels directly through the
-     * texture's upload path, which is synchronous and therefore already ordered
-     * before the pass that samples it.
+     * <p>This is not an optimisation of a bgfx view clear — it replaces one. bgfx
+     * evaluates a view's clear at frame time and a texture is not a view, so the
+     * equivalent is to write the pixels through the texture's upload path, which is
+     * synchronous and therefore already ordered before the pass that samples it.
+     * The case that first needed it is the lightmap: {@code LightTexture}'s
+     * constructor clears its 16x16 texture to white, and on any frame where the
+     * lightmap is not rebuilt that white is what every lit fragment multiplies by.
+     * Dropping the clear left it black, so every lit surface drew black.
+     *
+     * <p>The RECTANGLE is not an optimisation either, and ignoring it is what made
+     * the inventory icons disappear. {@code ItemRenderer} fills its atlas one icon
+     * slot at a time and, for each slot, clears exactly that slot before rendering
+     * the icon into it, through the 8-argument
+     * {@code clearColorAndDepthTextures(color, color, depth, depth, x, y, w, h)}.
+     * Treating that as "clear the whole texture" erases every icon already
+     * rasterised into the other slots, so only the LAST icon of the batch survives.
+     * Measured: the atlas held 138,513 non-black pixels at frame 858 and 2,432 —
+     * one 64x64 icon — from frame 881 onward, with no frame-buffer collision and no
+     * per-view clear involved. The log names the caller directly: consecutive
+     * {@code CLEAR-OFFSCREEN 'UI items atlas' ... 1024x1024} lines, one per slot.
      *
      * <p>Only RGBA8 is handled; the other formats (single-channel, depth) are not
      * used for intermediates that get cleared this way.
      */
-    private static void clearOffscreen(GpuTexture color, int argb) {
+    private void clearOffscreen(GpuTexture color, int argb,
+                                int x, int y, int width, int height) {
         if (!(color instanceof BgfxTexture t) || !t.isRenderTarget()) return;
         int bpp = BgfxTexture.bytesPerPixel(t.getFormat());
-        int width = t.getWidth(0);
-        int height = t.getHeight(0);
-        if (bpp != 4 || width <= 0 || height <= 0) return;
+        int texWidth = t.getWidth(0);
+        int texHeight = t.getHeight(0);
+        if (bpp != 4 || texWidth <= 0 || texHeight <= 0) return;
 
-        int a = (argb >>> 24) & 0xff;
-        int r = (argb >>> 16) & 0xff;
-        int g = (argb >>> 8) & 0xff;
-        int b = argb & 0xff;
-        int rowBytes = width * bpp;
-        byte[] pixels = new byte[rowBytes * height];
-        for (int i = 0; i < pixels.length; i += 4) {
-            pixels[i] = (byte) r;
-            pixels[i + 1] = (byte) g;
-            pixels[i + 2] = (byte) b;
-            pixels[i + 3] = (byte) a;
+        // Clamp the requested rect to the texture rather than trusting the caller:
+        // a region that runs off the edge would otherwise upload past the end of a
+        // row, which shears the image instead of failing loudly.
+        //
+        // The rect arrives from ItemRenderer already converted to the convention
+        // this upload uses, so no Y mirror belongs here. Its bytecode passes
+        // y = atlasHeight - allocY - size (verified by disassembling the caller),
+        // which is the same pre-conversion the scissor gets, and BgfxRenderPass
+        // forwards a scissored rect unchanged on a flipped target. Since the item
+        // atlas is a flipped target, the icon for a slot is rasterised into storage
+        // rows [y, y+size) — measured — so the clear for that slot must cover the
+        // same storage rows. Mirroring y here would clear a band 512 rows away from
+        // the icon and leave the previous attempt's pixels in place.
+        int x0 = Math.max(0, x);
+        int y0 = Math.max(0, y);
+        int x1 = Math.min(texWidth, x + width);
+        int y1 = Math.min(texHeight, y + height);
+        int w = x1 - x0;
+        int h = y1 - y0;
+        if (w <= 0 || h <= 0) return;
+
+        if (DEBUG_CLEAR_TRACE) {
+            String clrLabel = null;
+            try { clrLabel = t.getLabel(); } catch (RuntimeException ignored) { }
+            if (clrLabel != null && clrLabel.contains("items atlas")) {
+                // Region, not just colour: a full-texture clear and a per-slot clear
+                // are indistinguishable from the colour alone, and that difference is
+                // the whole bug. LOG.info rather than System.out.printf because
+                // stdout is not captured by the runClient log config.
+                LOG.info("CLEAR-OFFSCREEN '{}' frame={} argb=0x{} region=({},{}) {}x{} of {}x{}",
+                        clrLabel, BgfxContext.framesPresented(), Integer.toHexString(argb),
+                        x0, y0, w, h, texWidth, texHeight);
+            }
         }
-        t.upload(0, 0, 0, 0, width, height, pixels, rowBytes);
+
+        int rowBytes = w * bpp;
+        int needed = rowBytes * h;
+        // A texture that already has a handle uploads immediately, so the bytes are
+        // consumed synchronously and one buffer can serve every clear. See
+        // clearScratch: a fresh 1 MiB array per slot fill made this path 11.7% of
+        // all allocation and the largest source of humongous objects.
+        //
+        // A texture with no handle yet may instead *retain* the array in its
+        // pending list (BgfxTexture.upload defers when the handle is absent and the
+        // deferral budget allows), and a shared buffer would then be overwritten by
+        // the next clear before the replay ran. Those calls keep their own array.
+        boolean mayRetain = t.handleOrZero() == 0;
+        byte[] pixels;
+        if (mayRetain) {
+            pixels = new byte[needed];
+            int a = (argb >>> 24) & 0xff;
+            int r = (argb >>> 16) & 0xff;
+            int g = (argb >>> 8) & 0xff;
+            int b = argb & 0xff;
+            for (int i = 0; i < pixels.length; i += 4) {
+                pixels[i] = (byte) r;
+                pixels[i + 1] = (byte) g;
+                pixels[i + 2] = (byte) b;
+                pixels[i + 3] = (byte) a;
+            }
+        } else {
+            pixels = clearScratch;
+            if (pixels == null || pixels.length != needed) {
+                pixels = new byte[needed];
+                clearScratch = pixels;
+                clearScratchArgb = -1; // contents unknown, force the refill below
+            }
+            if (clearScratchArgb != argb) {
+                int a = (argb >>> 24) & 0xff;
+                int r = (argb >>> 16) & 0xff;
+                int g = (argb >>> 8) & 0xff;
+                int b = argb & 0xff;
+                for (int i = 0; i < pixels.length; i += 4) {
+                    pixels[i] = (byte) r;
+                    pixels[i + 1] = (byte) g;
+                    pixels[i + 2] = (byte) b;
+                    pixels[i + 3] = (byte) a;
+                }
+                clearScratchArgb = argb;
+            }
+        }
+        t.upload(0, 0, x0, y0, w, h, pixels, rowBytes);
     }
 
     @Override
@@ -164,7 +277,19 @@ public final class BgfxCommandEncoder implements CommandEncoder {
         // that fails the comparison vanishes, which looks like polygons randomly
         // disappearing and reappearing.
         if (!isMainTarget(color)) {
-            clearOffscreen(color, clearColor);
+            // The rect is load-bearing: ItemRenderer clears ONE icon slot of the
+            // item atlas through this overload before rasterising that slot's icon.
+            // Ignoring x/y/w/h and clearing the whole texture destroys every icon
+            // already drawn into the other slots, which is the "icons flash and
+            // then vanish" symptom.
+            //
+            // The depth argument is dropped for offscreen targets: there is no
+            // upload path that writes a depth texture from the CPU, so the atlas's
+            // depth attachment accumulates across the fill passes instead of being
+            // reset per slot. That is not known to break anything — each icon is
+            // rasterised into its own slot with nothing overlapping — but it is a
+            // real difference from GL, where the call clears both.
+            clearOffscreen(color, clearColor, x, y, width, height);
             return;
         }
         BgfxContext.clearColorAndDepth(clearColor, (float) clearDepth);
@@ -315,27 +440,23 @@ public final class BgfxCommandEncoder implements CommandEncoder {
 
         // Repack the region row-tight before handing it over: the deferred upload
         // may not run until the first draw, by which time the NativeImage has
-        // been closed. bgfx wants a Memory* whose size matches the packed data,
-        // and the pitch is then exactly width * bpp.
-        // Repack the region row-tight: the source image's stride is wider than
-        // the region, and bgfx reads `height` rows of the pitch we declare.
-        // The copy is also what lets the upload be deferred — the deferred replay
-        // happens after the NativeImage may have been closed.
-        int bpp = image.format().components();
-        int stride = image.getWidth() * bpp;
-        int rowBytes = width * bpp;
-        byte[] pixels = new byte[rowBytes * height];
+        // been closed. bgfx wants a Memory* whose size matches the packed data.
+        int srcBpp = image.format().components();
+        int stride = image.getWidth() * srcBpp;
+        int srcRow = width * srcBpp;
+        byte[] pixels = new byte[srcRow * height];
         java.lang.foreign.MemorySegment src = java.lang.foreign.MemorySegment
                 .ofAddress(image.getPointer())
                 .reinterpret((long) image.getHeight() * stride);
         for (int row = 0; row < height; row++) {
-            long from = (long) (sourceY + row) * stride + (long) sourceX * bpp;
+            long from = (long) (sourceY + row) * stride + (long) sourceX * srcBpp;
             java.lang.foreign.MemorySegment.copy(src, from,
                     java.lang.foreign.MemorySegment.ofArray(pixels),
-                    (long) row * rowBytes, rowBytes);
+                    (long) row * srcRow, srcRow);
         }
 
-        t.upload(mipLevel, depthOrLayer, x, y, width, height, pixels, rowBytes);
+        uploadConverted(t, pixels, image.format(), mipLevel, depthOrLayer, x, y,
+                width, height, height);
     }
 
     @Override
@@ -344,18 +465,120 @@ public final class BgfxCommandEncoder implements CommandEncoder {
                                int width, int height) {
         if (!(texture instanceof BgfxTexture t)) return;
         if (Boolean.getBoolean("thermite.textureTrace")) {
-            System.out.printf("WRITEBUF %s %dx%d at (%d,%d)%n",
-                    texture.getLabel(), width, height, x, y);
+            System.out.printf("WRITEBUF %s %dx%d at (%d,%d) fmt=%s dest=%s%n",
+                    texture.getLabel(), width, height, x, y, format, texture.getFormat());
         }
 
-        int bpp = BgfxTexture.bytesPerPixel(texture.getFormat());
-        int rowBytes = width * bpp;
-        byte[] pixels = new byte[rowBytes * height];
-        java.nio.ByteBuffer src = data.duplicate();
-        src.rewind();
-        src.get(pixels);
+        // `data` holds tightly packed rows of `width` pixels in `format` — the
+        // SOURCE format's stride, not the destination texture's. Vanilla's GL
+        // backend proves it: it sets GL_UNPACK_ROW_LENGTH to the region width in
+        // pixels and GL derives the byte stride from the `format` handed to
+        // glTexSubImage2D, which is this parameter. Its precondition check agrees:
+        // it rejects when `width * height * format.components() > data.remaining()`.
+        //
+        // Using the destination's bytesPerPixel instead is only equivalent when the
+        // two agree (RGBA data into RGBA8). Vanilla also uploads RGB and
+        // LUMINANCE/LUMINANCE_ALPHA images through this overload while the
+        // destination stays RGBA8/RED8; reading 4 bytes per source pixel out of a
+        // 3-byte-per-pixel buffer shifts every row one byte further than the last,
+        // so the image shears diagonally and the tail wraps — the reported
+        // "diagonal and tiled" corruption.
+        int srcBpp = format.components();
+        int srcRow = width * srcBpp;
+        int rows = srcBpp <= 0 ? 0 : Math.min(height, data.remaining() / srcRow);
+        byte[] pixels = new byte[srcRow * rows];
+        // Read from the buffer's current position, exactly as glTexSubImage2D does.
+        // `duplicate()` preserves position and limit, so a caller that has already
+        // consumed a header keeps it consumed; rewinding would re-read those bytes
+        // as pixels.
+        data.duplicate().get(pixels);
 
-        t.upload(mipLevel, depthOrLayer, x, y, width, height, pixels, rowBytes);
+        uploadConverted(t, pixels, format, mipLevel, depthOrLayer, x, y, width,
+                rows, height);
+    }
+
+    /**
+     * Converts tightly packed {@code srcFormat} pixels into the texture's format
+     * and uploads them, reproducing GL's pixel-transfer conversion.
+     *
+     * <p>bgfx performs no format conversion on {@code bgfx_update_texture_2d}: it
+     * reads {@code bytesPerPixel(texture)} per texel out of the memory block. GL,
+     * by contrast, converts the client {@code format} to the texture's internal
+     * format during the transfer — {@code RGB} expands to {@code RGBA} with alpha
+     * set to 1, and {@code LUMINANCE} replicates its single channel across RGB.
+     * Without that step, an {@code RGB} image uploaded into an {@code RGBA8}
+     * texture is read 4 bytes at a time out of 3-byte texels, so each row starts
+     * one byte further into the source than it should: the image shears diagonally
+     * and the tail wraps around.
+     *
+     * <p>{@code rowsWritten} is the number of rows actually present in {@code src};
+     * a short buffer leaves the rest of the region untouched rather than throwing,
+     * because vanilla can issue a partial write while a resource is still loading.
+     */
+    private static void uploadConverted(BgfxTexture t, byte[] src, NativeImage.Format format,
+                                        int mip, int layer, int x, int y,
+                                        int width, int rowsWritten, int height) {
+        int srcBpp = format.components();
+        int dstBpp = BgfxTexture.bytesPerPixel(t.getFormat());
+        int srcRow = width * srcBpp;
+        int dstRow = width * dstBpp;
+
+        // Fast path: source and destination agree, so the packed rows are already
+        // in bgfx's expected layout. This is the common case (RGBA8 atlases) and
+        // avoids a per-texel loop over multi-megabyte images.
+        if (srcBpp == dstBpp) {
+            t.upload(mip, layer, x, y, width, height, src, srcRow);
+            return;
+        }
+
+        if (Boolean.getBoolean("thermite.textureTrace")) {
+            System.out.printf("CONVERT %s %s(%d)->%s(%d) %dx%d%n",
+                    t.getLabel(), format, srcBpp, t.getFormat(), dstBpp, width, rowsWritten);
+        }
+
+        byte[] pixels = new byte[dstRow * height];
+        for (int row = 0; row < rowsWritten; row++) {
+            int srcBase = row * srcRow;
+            int dstBase = row * dstRow;
+            for (int col = 0; col < width; col++) {
+                int s = srcBase + col * srcBpp;
+                int d = dstBase + col * dstBpp;
+                if (dstBpp == 4) {
+                    pixels[d]     = channel(src, s, format.redOffset(), format.hasRed(),
+                            format.luminanceOffset(), format.hasLuminance(), (byte) 0);
+                    pixels[d + 1] = channel(src, s, format.greenOffset(), format.hasGreen(),
+                            format.luminanceOffset(), format.hasLuminance(), (byte) 0);
+                    pixels[d + 2] = channel(src, s, format.blueOffset(), format.hasBlue(),
+                            format.luminanceOffset(), format.hasLuminance(), (byte) 0);
+                    pixels[d + 3] = channel(src, s, format.alphaOffset(), format.hasAlpha(),
+                            -1, false, (byte) 0xff);
+                } else {
+                    // Single-channel destination (RED8 / RED8I): luminance if the
+                    // source has it, otherwise red. GL's RED path takes the same.
+                    pixels[d] = format.hasLuminance()
+                            ? src[s + format.luminanceOffset()]
+                            : channel(src, s, format.redOffset(), format.hasRed(),
+                                    -1, false, (byte) 0);
+                }
+            }
+        }
+        t.upload(mip, layer, x, y, width, height, pixels, dstRow);
+    }
+
+    /**
+     * Reads one channel out of a source pixel, with GL's pixel-transfer fallback.
+     *
+     * <p>@param off offset of the channel within the source pixel
+     * @param present whether the source format has that channel
+     * @param lumOff luminance channel offset, or -1 when there is none
+     * @param hasLum whether the source format is a luminance format
+     * @param fallback value used when neither the channel nor luminance is present
+     */
+    private static byte channel(byte[] src, int base, int off, boolean present,
+                                int lumOff, boolean hasLum, byte fallback) {
+        if (present) return src[base + off];
+        if (hasLum) return src[base + lumOff];
+        return fallback;
     }
 
     @Override

@@ -191,6 +191,66 @@ public final class GlslPrep {
     }
 
     /**
+     * Emits a variant of a vertex shader that negates clip-space {@code y}.
+     *
+     * <h2>Why this exists</h2>
+     *
+     * <p>Vanilla's fragment/vertex pairs assume OpenGL's framebuffer orientation:
+     * a render target's storage row 0 is the <em>bottom</em> of clip space
+     * ({@code y_ndc = -1}), so a texture sampled at {@code v = 0} returns what was
+     * rasterised at {@code y_ndc = -1}. Sampling and rasterisation agree, so any
+     * producer/consumer pair composes without either side knowing about it.
+     *
+     * <p>Metal (and therefore bgfx's Metal backend) puts {@code y_ndc = +1} at
+     * storage row 0 — a top-left origin. Rasterisation and sampling still agree
+     * with <em>each other</em>, which is why the error is invisible for anything
+     * whose value is symmetric in {@code v}. It becomes visible when the two sides
+     * are authored against different assumptions, and the lightmap is exactly
+     * that case: {@code screenquad.vsh} emits {@code texCoord.y = 0} at
+     * {@code y_ndc = -1} (written to row {@code H-1}), while
+     * {@code terrain.vsh} samples sky light {@code s} at {@code v = (s+0.5)/16},
+     * i.e. {@code v = 0} for sky 0. Row 0 under Metal holds the
+     * {@code texCoord.y = 1} content, so sky 0 samples the <em>brightest</em> row
+     * and sky 15 the darkest: daylight is unlit while the block-light axis
+     * (horizontal {@code u}, unaffected by a vertical flip) still works. That is
+     * precisely "torches light the world but the sun does not".
+     *
+     * <p>Negating clip-space {@code y} for passes that render into a sampled
+     * texture restores GL's storage orientation, so {@code v = 0} reads what was
+     * drawn at {@code y_ndc = -1}. Applying it to <em>every</em> offscreen draw
+     * keeps producer and consumer consistent, which is why this is one rule
+     * rather than a per-target special case.
+     *
+     * <h2>Why the vertex stage, and not the projection matrix</h2>
+     *
+     * <p>Negating a {@code ProjMat} row (the earlier {@code FLIP_ATLAS} approach)
+     * only reaches shaders that multiply by a projection. {@code screenquad.vsh}
+     * writes {@code gl_Position} from {@code gl_VertexID} with no matrix at all,
+     * so no uniform can flip it — the change has to be in the shader itself.
+     *
+     * <p>Applied to GLSL before SPIR-V generation rather than to SPIRV-Cross
+     * output, so the SPIR-V stays a faithful translation of its source and the
+     * variant is distinguishable by cache key.
+     *
+     * <p>Implementing it as a wrapper avoids touching (or even correctly parsing)
+     * the original entry point: the body is renamed and the wrapper runs after it.
+     */
+    static String flipClipY(String src) {
+        // Rename the existing entry point. Vanilla shaders declare exactly one
+        // `void main()`; a shader without it would not compile anyway, and leaving
+        // it unrenamed would produce two `main`s, which glslang rejects loudly
+        // rather than silently miscompiling.
+        Matcher m = Pattern.compile("\\bvoid\\s+main\\s*\\(\\s*(?:void\\s*)?\\)").matcher(src);
+        String sb = m.replaceFirst("void thermite_main()");
+        // gl_Position is a vertex-stage builtin; negating y after the original
+        // main has assigned it flips the whole draw without reordering anything.
+        return sb + "\nvoid main() {\n"
+                + "    thermite_main();\n"
+                + "    gl_Position.y = -gl_Position.y;\n"
+                + "}\n";
+    }
+
+    /**
      * Renames bare GLSL identifiers that collide with MSL keywords. Runs on the
      * GLSL side rather than post-processing SPIRV-Cross output so the SPIR-V stays
      * consistent with the source, and so the rename shows up in the cache key.

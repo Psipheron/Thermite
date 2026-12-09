@@ -251,8 +251,10 @@ public final class BgfxNative {
             setViewRect$, setViewClear$, setViewTransform$, setState$, setScissor$,
             setVertexBuffer$, setIndexBuffer$, setTexture$, setUniform$, createUniform$,
             submit$, getCaps$, getStats$, setDebug$, setMarker$, update$, touch$, copy$,
-            createShader$, createProgram$, createTexture2D$, setViewFrameBuffer$,
-            getRenderTarget$, destroyProgram$, createVertexLayout$, setVertexCount$,
+            createShader$, createProgram$, createTexture2D$, createTextureCube$,
+            setViewFrameBuffer$,
+            setViewMode$, getRenderTarget$, destroyProgram$, createVertexLayout$,
+            setVertexCount$,
             setInstanceCount$,
             dbgTextClear$, dbgTextPrintf$, requestScreenshot$, readTexture$, blit$,
             beginLayout$, addLayout$, endLayout$,
@@ -261,7 +263,7 @@ public final class BgfxNative {
             updateDynamicVertexBuffer$, updateDynamicIndexBuffer$,
             destroyDynamicVertexBuffer$, destroyDynamicIndexBuffer$,
             setDynamicVertexBuffer$, setDynamicIndexBuffer$,
-            updateTexture2D$, destroyTexture$, makeRef$,
+            updateTexture2D$, updateTextureCube$, destroyTexture$, makeRef$,
             createFrameBufferFromHandles$, createFrameBufferFromAttachment$,
             destroyFrameBuffer$;
 
@@ -320,7 +322,23 @@ public final class BgfxNative {
                 /*width*/ int.class, /*height*/ int.class, /*hasMips*/ boolean.class,
                 /*numLayers*/ int.class, /*format*/ int.class,
                 /*flags*/ long.class, /*mem*/ long.class, /*external*/ long.class);
+        // bgfx_create_texture_cube(uint16 _size, bool _hasMips, uint16 _numLayers,
+        //   texture_format _format, uint64 _flags, const Memory* _mem,
+        //   uint64 _external)  -- from bgfx's c99 header.
+        //
+        // Note the differences from the 2D form: a single `_size` rather than
+        // width/height (cube faces are square), and `_numLayers` counts CUBE MAPS,
+        // not faces. One cube map is 6 faces, so vanilla's depthOrLayers == 6 maps
+        // to numLayers == 1.
+        createTextureCube$ = handle("bgfx_create_texture_cube",
+                int.class,
+                /*size*/ int.class, /*hasMips*/ boolean.class,
+                /*numLayers*/ int.class, /*format*/ int.class,
+                /*flags*/ long.class, /*mem*/ long.class, /*external*/ long.class);
         setViewFrameBuffer$ = handle("bgfx_set_view_frame_buffer", void.class, int.class, int.class);
+        // bgfx_set_view_mode(ViewId, ViewMode::Enum). Bound optionally so a native
+        // predating the symbol simply keeps bgfx's default (program-sorted) order.
+        setViewMode$ = tryHandle("bgfx_set_view_mode", void.class, int.class, int.class);
         destroyProgram$ = handle("bgfx_destroy_program", void.class, int.class);
         createVertexLayout$ = handle("bgfx_create_vertex_layout", int.class, long.class);
         setVertexCount$ = handle("bgfx_set_vertex_count", void.class, int.class);
@@ -387,6 +405,18 @@ public final class BgfxNative {
         updateTexture2D$ = handle("bgfx_update_texture_2d", void.class,
                 int.class, int.class, int.class, int.class, int.class,
                 int.class, int.class, long.class, int.class);
+        // bgfx_update_texture_cube(handle, uint16 _layer, uint8 _side, uint8 _mip,
+        //   uint16 _x, uint16 _y, uint16 _width, uint16 _height,
+        //   const Memory* _mem, uint16 _pitch)
+        //
+        // Two extra parameters over the 2D form: _side is the cube face (0..5) and
+        // _layer the array layer the cube map lives in. Collapsing them (or using
+        // update_texture_2d) writes to a layer a cube-map sampler never reads, so
+        // the six panorama faces all land in one unreachable slot.
+        updateTextureCube$ = handle("bgfx_update_texture_cube", void.class,
+                int.class, int.class, int.class, int.class,
+                int.class, int.class, int.class, int.class,
+                long.class, int.class);
         destroyTexture$ = handle("bgfx_destroy_texture", void.class, int.class);
         // bgfx_make_ref: copies into a bgfx-owned Memory with no refcount dance;
         // unlike bgfx_copy it does not expect the caller to keep the source alive.
@@ -627,6 +657,49 @@ public final class BgfxNative {
     }
 
     /**
+     * Creates a cube-map texture with no initial contents.
+     *
+     * <p>{@code numCubeMaps} counts cube maps, not faces: one cube map is 6
+     * faces, and {@code size} is the edge length of a (square) face.
+     *
+     * <p>Vanilla asks for this through {@code GpuDevice.createTexture} with
+     * {@code depthOrLayers == 6} and {@code USAGE_CUBEMAP_COMPATIBLE}. That flag
+     * is not advisory: the panorama shader declares
+     * {@code uniform samplerCube Sampler0}, so a texture created through
+     * {@code bgfx_create_texture_2d} is sampled as a single 2D face regardless
+     * of how its layers were filled, and the title/pause backdrop comes out
+     * blank.
+     */
+    public static int createTextureCube(int size, boolean hasMips, int numCubeMaps,
+                                        int format, long flags, long memory) {
+        try {
+            return (int) createTextureCube$.invokeExact(size, hasMips, numCubeMaps,
+                    format, flags, memory, 0L);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Uploads pixels into one face of a cube map.
+     *
+     * <p>Distinct from {@link #updateTexture2D}: the {@code side} argument is the
+     * cube face index (0..5) and is separate from the array {@code layer}. Passing
+     * a face index as the 2D form's layer instead writes into a layer that a
+     * cube-map sampler never reads.
+     */
+    public static void updateTextureCube(int handle, int layer, int side, int mip,
+                                         int x, int y, int width, int height,
+                                         long mem, int pitch) {
+        try {
+            updateTextureCube$.invokeExact(handle, layer, side, mip, x, y,
+                    width, height, mem, pitch);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
      * Uploads pixels into a new 2D texture.
      *
      * <p>The {@code mem} argument of {@code bgfx_create_texture_2d} is a
@@ -655,6 +728,30 @@ public final class BgfxNative {
             throw rethrow(t);
         }
     }
+
+    /**
+     * {@code bgfx_set_view_mode}: how bgfx orders the draws submitted into a view.
+     *
+     * <p>This is load-bearing for a backend that multiplexes vanilla's many
+     * render passes into one view. bgfx's {@code Default} mode sorts every draw in
+     * the view by {@code (blend, program, depth)} — not by submission order — so
+     * passes that must run in vanilla's exact sequence (sky, then terrain, then
+     * translucent water) end up reordered by program id: water (a lower program id)
+     * draws <em>before</em> the opaque terrain it should blend over, and the sky's
+     * celestial quads are no longer occluded by the depth the terrain wrote first.
+     * {@code Sequential} restores submit order, which is exactly the semantics the
+     * one-view design relies on.
+     *
+     * @param mode {@code bgfx::ViewMode::Enum}: 0 Default, 1 Sequential,
+     *             2 DepthAscending, 3 DepthDescending
+     */
+    public static void setViewMode(int view, int mode) {
+        if (setViewMode$ == null) return; // older native without the symbol
+        inv(setViewMode$, view, mode);
+    }
+
+    /** {@code bgfx::ViewMode::Sequential}. */
+    public static final int VIEW_MODE_SEQUENTIAL = 1;
 
     /**
      * Backbuffer frame handle.
@@ -689,7 +786,7 @@ public final class BgfxNative {
      * @return the frame buffer handle, or 0xffff on failure
      */
     public static int createFrameBuffer(int colorTexture) {
-        return createFrameBuffer(colorTexture, 0xffff);
+        return createFrameBuffer(colorTexture, 0xffff, 0);
     }
 
     /**
@@ -712,13 +809,34 @@ public final class BgfxNative {
      * @return the frame buffer handle, or 0xffff on failure
      */
     public static int createFrameBuffer(int colorTexture, int depthTexture) {
+        return createFrameBuffer(colorTexture, depthTexture, 0);
+    }
+
+    /**
+     * Creates a frame buffer whose colour attachment is a specific mip level.
+     *
+     * <p>The attachment's {@code mip} field is not cosmetic: bgfx's Metal backend
+     * sets it as the render target's {@code level} ({@code setAttachment}), so a
+     * pass that names mip <em>N</em> rasterises into that slice of the texture.
+     * Vanilla's {@code SpriteLoader} fills an atlas by issuing one render pass per
+     * mip level, each through a {@code GpuTextureView} whose {@code baseMipLevel}
+     * is that level; dropping it and always writing mip 0 makes every level's pass
+     * overwrite level 0, so the atlas ends up holding whichever pass ran last —
+     * the coarsest, i.e. each sprite's average colour.
+     *
+     * @param colorTexture colour attachment, created with {@link #TEXTURE_RT}
+     * @param depthTexture depth attachment, or 0xffff for none
+     * @param colorMip     mip level of {@code colorTexture} to attach
+     * @return the frame buffer handle, or 0xffff on failure
+     */
+    public static int createFrameBuffer(int colorTexture, int depthTexture, int colorMip) {
         int count = depthTexture == 0xffff ? 1 : 2;
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment attachments = arena.allocate((long) ATTACHMENT_SIZE * count,
                     ATTACHMENT_SIZE);
             attachments.fill((byte) 0);
-            writeAttachment(attachments, 0, colorTexture);
-            if (count == 2) writeAttachment(attachments, 1, depthTexture);
+            writeAttachment(attachments, 0, colorTexture, colorMip);
+            if (count == 2) writeAttachment(attachments, 1, depthTexture, 0);
 
             return (int) createFrameBufferFromAttachment$.invokeExact(
                     count, attachments.address(), false);
@@ -728,11 +846,11 @@ public final class BgfxNative {
     }
 
     /** Fills one 16-byte {@code bgfx_attachment_t} in place. */
-    private static void writeAttachment(MemorySegment base, int index, int texture) {
+    private static void writeAttachment(MemorySegment base, int index, int texture, int mip) {
         long at = (long) index * ATTACHMENT_SIZE;
         base.set(ValueLayout.JAVA_INT, at + ATT_OFF_ACCESS, ACCESS_WRITE);
         base.set(ValueLayout.JAVA_SHORT, at + ATT_OFF_HANDLE, (short) texture);
-        base.set(ValueLayout.JAVA_SHORT, at + ATT_OFF_MIP, (short) 0);
+        base.set(ValueLayout.JAVA_SHORT, at + ATT_OFF_MIP, (short) mip);
         base.set(ValueLayout.JAVA_SHORT, at + ATT_OFF_LAYER, (short) 0);
         base.set(ValueLayout.JAVA_SHORT, at + ATT_OFF_NUM_LAYERS, (short) 1);
         base.set(ValueLayout.JAVA_BYTE, at + ATT_OFF_RESOLVE, (byte) RESOLVE_NONE);

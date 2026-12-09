@@ -73,6 +73,24 @@ public final class BgfxTexture extends GpuTexture {
             | 0x0000000000000040L // BGFX_SAMPLER_MIN_POINT
             | 0x0000000000000100L; // BGFX_SAMPLER_MAG_POINT
 
+    /**
+     * {@code BGFX_TEXTURE_MIP_COUNT(n)} — the exact mip-level count.
+     *
+     * <p>Unlike {@code _hasMips}, which allocates the <em>full</em> chain for the
+     * dimensions (12 levels for a 2048² atlas), this allocates exactly {@code n}.
+     * That matters because vanilla fills only the levels it declared (5 for the
+     * 2048² blocks atlas) — an atlas that advertised a longer chain would sample
+     * uninitialised black levels at distance, which is the "distant terrain draws
+     * black" symptom. Setting the count here makes the sampler clamp to the last
+     * populated level instead.
+     */
+    private static final int MIP_COUNT_SHIFT = 49;
+    private static final long MIP_COUNT_MASK = 0x003e000000000000L;
+
+    private static long mipCountFlag(int levels) {
+        return ((long) levels << MIP_COUNT_SHIFT) & MIP_COUNT_MASK;
+    }
+
     /** One deferred {@code bgfx_update_texture_2d}. */
     private record Upload(int mip, int layer, int x, int y, int width, int height,
                           byte[] pixels, int pitch) {}
@@ -106,6 +124,28 @@ public final class BgfxTexture extends GpuTexture {
     }
 
     /**
+     * Uploads one region, routing cube maps to {@code bgfx_update_texture_cube}.
+     *
+     * <p>For a cube map vanilla passes the face index as {@code depthOrLayer}
+     * ({@code CubeMapTexture} uploads six times, once per face). bgfx's 2D update
+     * has no face argument — its {@code layer} is an array slice — so a cube face
+     * written through it never becomes reachable to a {@code samplerCube}. The cube
+     * entry point takes the face separately, which is what makes the six uploads
+     * land in the six faces the sampler actually reads.
+     */
+    private void uploadRegion(int layer, int mip, int x, int y, int width, int height,
+                              byte[] pixels, int pitch) {
+        if (isCubeMap()) {
+            // One cube map, so the array layer is always 0 and the face varies.
+            BgfxNative.updateTextureCube(handle, 0, layer, mip, x, y, width, height,
+                    BgfxNative.memory(pixels), pitch);
+        } else {
+            BgfxNative.updateTexture2D(handle, layer, mip, x, y, width, height,
+                    BgfxNative.memory(pixels), pitch);
+        }
+    }
+
+    /**
      * Records an upload, applying it now if a handle already exists.
      *
      * @param pixels row-tight pixels, {@code pitch == width * bpp}
@@ -113,12 +153,34 @@ public final class BgfxTexture extends GpuTexture {
     void upload(int mip, int layer, int x, int y, int width, int height,
                 byte[] pixels, int pitch) {
         if (closed) return;
+
+        // Every CPU-side write to the item atlas passes through here, including the
+        // clears. ItemRenderer rasterises each icon into the atlas by RENDERING, so
+        // the CPU path is only ever `CommandEncoder.clearColorAndDepthTextures`,
+        // which arrives as a solid fill of one icon slot. It is logged because
+        // whether that write covers one slot or the whole texture is precisely what
+        // broke the icons: the encoder ignored the rect and uploaded 1024x1024 of
+        // transparent black per slot, erasing every icon already rasterised and
+        // leaving only the last. `{}x{}@({},{})` and `atlas={}x{}` make a full-surface
+        // write obvious.
+        //
+        // `deferred=` distinguishes a write that lands now from one replayed later at
+        // first bind, which matters because the latter executes at an unpredictable
+        // point relative to the fills.
+        if (Boolean.getBoolean("thermite.itemsTrace") && isItemAtlas()) {
+            LOG.info("ITEM-ATLAS UPLOAD frame={} mip={} layer={} {}x{}@({},{}) {}B "
+                            + "deferred={} handle=0x{} atlas={}x{}",
+                    BgfxContext.framesPresented(), mip, layer, width, height, x, y,
+                    pixels.length == 0 ? -1 : pixels.length / Math.max(1, height),
+                    handle == 0, Integer.toHexString(handle),
+                    getWidth(0), getHeight(0));
+        }
+
         if (Boolean.getBoolean("thermite.textureTrace")) {
             System.out.printf("UPLOAD %s %dx%d%n", getLabel(), width, height);
         }
         if (handle != 0) {
-            BgfxNative.updateTexture2D(handle, layer, mip, x, y, width, height,
-                    BgfxNative.memory(pixels), pitch);
+            uploadRegion(layer, mip, x, y, width, height, pixels, pitch);
             return;
         }
 
@@ -129,8 +191,7 @@ public final class BgfxTexture extends GpuTexture {
             // startup from OOMing when the churn is larger than the budget.
             DEFERRED_BYTES.addAndGet(-pixels.length);
             if (allocate() != 0) {
-                BgfxNative.updateTexture2D(handle, layer, mip, x, y, width, height,
-                        BgfxNative.memory(pixels), pitch);
+                uploadRegion(layer, mip, x, y, width, height, pixels, pitch);
             }
             return;
         }
@@ -154,9 +215,62 @@ public final class BgfxTexture extends GpuTexture {
         return allocate();
     }
 
+    /**
+     * True when this texture is a cube map rather than a 2D texture (array).
+     *
+     * <p>Vanilla signals it two ways at once: {@code USAGE_CUBEMAP_COMPATIBLE} in
+     * the usage bits and {@code depthOrLayers == 6} (one layer per face). Both are
+     * checked because a 2D texture array with six layers is also legal, and only
+     * the usage flag distinguishes "sample with samplerCube" from "six unrelated
+     * slices".
+     *
+     * <p>This mattered for the title and pause screens: the panorama shader
+     * declares {@code uniform samplerCube Sampler0}, but every texture was created
+     * through {@code bgfx_create_texture_2d}, so the six faces were uploaded as
+     * six layers of a 2D array that a cube sampler never reads. The shader sampled
+     * one face's worth of undefined data and the backdrop came out blank.
+     */
+    boolean isCubeMap() {
+        return (usage() & USAGE_CUBEMAP_COMPATIBLE) != 0 && getDepthOrLayers() == 6;
+    }
+
     /** True when vanilla will render <em>into</em> this texture, not just sample it. */
     boolean isRenderTarget() {
         return (usage() & GpuTexture.USAGE_RENDER_ATTACHMENT) != 0;
+    }
+
+    /**
+     * True for the colour texture vanilla rasterises GUI item icons into.
+     *
+     * <p>The depth companion ("UI items atlas depth") matches the same label
+     * prefix and must not be treated as the atlas: its contents are a depth
+     * buffer, so a "clear" of it says nothing about the icons.
+     */
+    private boolean isItemAtlas() {
+        String l;
+        try {
+            l = getLabel();
+        } catch (RuntimeException e) {
+            return false;
+        }
+        return l != null && l.contains("UI items atlas") && !l.contains("depth");
+    }
+
+    /**
+     * The sampler flags this texture was created with.
+     *
+     * <p>bgfx has no per-texture sampler state object: filtering and wrap live in
+     * the flags passed to {@code bgfx_set_texture}, and those flags REPLACE rather
+     * than merge with the creation flags. So anything that needs "sample this
+     * texture the way it was made" — in practice, a draw that binds a texture
+     * without naming a sampler, which vanilla does for the item atlas — has to
+     * restate these. Returning 0 there would mean linear filtering with repeat
+     * wrap, which blurs atlas tiles and pulls a dark fringe in from the opposite
+     * edge of the atlas.
+     */
+    int samplerFlags() {
+        long flags = FLAGS_CLAMP_POINT;
+        return (int) (flags & 0xffffffffL);
     }
 
     private int allocate() {
@@ -172,25 +286,39 @@ public final class BgfxTexture extends GpuTexture {
         // pixel format not configured for sampling — every sample comes back as
         // a flat tint, which is exactly the "textures don't render" symptom.
         long samplerFlags = FLAGS_CLAMP_POINT;
-        long flags = isRenderTarget()
-                ? BgfxNative.TEXTURE_RT | samplerFlags
-                : samplerFlags;
-        // Never allocate mip levels for a render target. We only ever write mip 0
-        // into one: the sprite blit that fills the blocks/GUI atlases renders into
-        // the attachment's base level, and nothing in this backend runs a mip
-        // generation pass. Vanilla's GL path calls glGenerateMipmap after
-        // stitching; there is no equivalent here. If the texture advertises N mips
-        // but only level 0 is populated, a shader that samples with an explicit or
-        // derivative-derived LOD > 0 reads the uninitialised black levels — which
-        // is precisely why terrain draws with the right geometry but no texture,
-        // and why flat/grazing faces (high screen-space derivative -> high LOD)
-        // vanish while face-on surfaces (LOD 0) are the only ones that survive.
-        // Advertising a single level makes every sample clamp to mip 0: slightly
-        // aliased at distance, but actually textured, which is the correct
-        // trade until a real mipgen pass exists.
-        boolean wantMips = getMipLevels() > 1 && !isRenderTarget();
-        int h = BgfxNative.createTexture2D(getWidth(0), getHeight(0),
-                wantMips, 1, fmt, flags, 0L);
+        long flags = isRenderTarget() ? BgfxNative.TEXTURE_RT | samplerFlags : samplerFlags;
+        // Allocate exactly the mip levels vanilla declared, including on render
+        // targets. Vanilla fills a sprite atlas by rendering one pass per mip level,
+        // each into a GpuTextureView whose baseMipLevel selects that level; the
+        // texture must therefore actually have those levels or the per-mip
+        // framebuffers cannot be built. An earlier revision forced a single level on
+        // render targets; that was a workaround for the mip passes landing in level
+        // 0, and it both discarded the real mip content and is no longer needed once
+        // each pass targets its own level (see BgfxRenderPass and
+        // BgfxNative.createFrameBuffer(color, depth, mip)).
+        //
+        // The count flag is used rather than `_hasMips` because `_hasMips` allocates
+        // the FULL chain for the dimensions (12 levels for 2048²), while vanilla only
+        // populates the levels it declared (5). Advertising a longer chain leaves the
+        // tail uninitialised, and a sampler that reaches those black levels at
+        // distance is exactly the "distant terrain draws black" symptom.
+        int mipLevels = getMipLevels();
+        boolean wantMips = mipLevels > 1;
+        if (wantMips) {
+            flags |= mipCountFlag(mipLevels);
+        }
+        // A cube map must be created with bgfx_create_texture_cube, not the 2D
+        // form: bgfx records the dimensionality in the handle's texture info and
+        // the Metal backend binds it as MTLTextureTypeCube. Creating six layers of
+        // a 2D array instead leaves every samplerCube read undefined, which is why
+        // the panorama behind the menus rendered as nothing.
+        //
+        // numLayers is 1 (one cube map), not 6: bgfx counts cube maps here, while
+        // vanilla's depthOrLayers counts faces.
+        int h = isCubeMap()
+                ? BgfxNative.createTextureCube(getWidth(0), wantMips, 1, fmt, flags, 0L)
+                : BgfxNative.createTexture2D(getWidth(0), getHeight(0),
+                        wantMips, 1, fmt, flags, 0L);
         if (Boolean.getBoolean("thermite.textureTrace") && getLabel().contains("gui")) {
             System.out.printf("allocate %s %dx%d mips=%d rt=%s -> 0x%x%n",
                     getLabel(), getWidth(0), getHeight(0), getMipLevels(),
@@ -219,17 +347,82 @@ public final class BgfxTexture extends GpuTexture {
         }
 
         if (!pending.isEmpty()) {
+            // A deferred write replays HERE, at first bind, which is an arbitrary
+            // point in the frame rather than the point the write was recorded. For
+            // an ordinary source texture that is invisible; for the item atlas it
+            // means a whole-surface clear recorded during resource load could land
+            // after the icons were rasterised. Report it so the two cases are
+            // distinguishable in the log.
+            if (Boolean.getBoolean("thermite.itemsTrace") && isItemAtlas()) {
+                LOG.info("ITEM-ATLAS UPLOAD-REPLAY frame={} count={} handle=0x{}",
+                        BgfxContext.framesPresented(), pending.size(),
+                        Integer.toHexString(handle));
+            }
             for (Upload u : pending) {
-                BgfxNative.updateTexture2D(handle, u.layer(), u.mip(), u.x(), u.y(),
-                        u.width(), u.height(), BgfxNative.memory(u.pixels()), u.pitch());
+                uploadRegion(u.layer(), u.mip(), u.x(), u.y(),
+                        u.width(), u.height(), u.pixels(), u.pitch());
             }
             pending.clear();
             DEFERRED_BYTES.addAndGet(-deferredBytes);
             deferredBytes = 0;
         }
 
+        captureDiagnosticHandle();
+
         if (total % 256 == 0) reportLive();
         return handle;
+    }
+
+    /**
+     * Records this texture's handle under whichever diagnostic slot its label matches.
+     *
+     * <p>Runs at allocation so it covers plain sampled textures as well as render
+     * targets: the lightmap may be either, depending on whether vanilla fills it by
+     * CPU upload or by a draw into an attachment, and diagnostics must not silently
+     * miss it because it happened not to be bound as a frame buffer.
+     */
+    private void captureDiagnosticHandle() {
+        String label = getLabel();
+        if (label == null) return;
+        if (label.contains("atlas/blocks")) {
+            blocksAtlasHandle = handle;
+            blocksAtlasWidth = getWidth(0);
+            blocksAtlasHeight = getHeight(0);
+            blocksAtlasMips = getMipLevels();
+            System.out.printf("blocks atlas: %dx%d mips=%d fmt=%d rt=%s handle=0x%x%n",
+                    blocksAtlasWidth, blocksAtlasHeight, blocksAtlasMips,
+                    bgfxFormat(getFormat()), isRenderTarget(), handle);
+        }
+        // Only the COLOUR texture is the atlas whose contents matter. Vanilla also
+        // creates a companion "UI items atlas depth" texture, and both match the
+        // label prefix, so without this guard the depth texture would overwrite the
+        // tracked handle and the dump would read a depth buffer back as colour.
+        if (label.contains("UI items atlas") && !label.contains("depth")) {
+            itemsAtlasHandle = handle;
+            itemsAtlasWidth = getWidth(0);
+            itemsAtlasHeight = getHeight(0);
+            itemsAtlasGeneration++;
+            itemsAtlasCreatedFrame = BgfxContext.framesPresented();
+            // LOG.info, not System.out.printf: printf goes to stdout, which the
+            // runClient log configuration does not capture, so an earlier version of
+            // this line was invisible in latest.log and the atlas create/resize
+            // history could not be seen at all.
+            LOG.info("ITEM-ATLAS CREATE frame={} gen={} {}x{} fmt={}->{} rt={} usage={} "
+                            + "mips={} handle=0x{}",
+                    itemsAtlasCreatedFrame, itemsAtlasGeneration,
+                    itemsAtlasWidth, itemsAtlasHeight,
+                    getFormat(), bgfxFormat(getFormat()), isRenderTarget(), usage(),
+                    getMipLevels(), Integer.toHexString(handle));
+        }
+        if (label.contains("Light Texture") || label.contains("lightmap")) {
+            lightmapHandle = handle;
+            lightmapWidth = getWidth(0);
+            lightmapHeight = getHeight(0);
+            System.out.printf("lightmap: '%s' %dx%d fmt=%s->%d rt=%s usage=%d mips=%d handle=0x%x%n",
+                    label, lightmapWidth, lightmapHeight, getFormat(),
+                    bgfxFormat(getFormat()), isRenderTarget(), usage(),
+                    getMipLevels(), handle);
+        }
     }
 
     /** Handle without allocating; 0 when the texture has never been bound. */
@@ -252,6 +445,85 @@ public final class BgfxTexture extends GpuTexture {
      */
     private final java.util.Map<Integer, Integer> frameBuffers = new java.util.HashMap<>();
 
+    /** Composite key for {@link #frameBuffers}: depth handle in the high word, mip in the low. */
+    private static int fbKey(int depthTexture, int mip) {
+        return (depthTexture << 8) | (mip & 0xff);
+    }
+
+    /**
+     * Sentinel meaning "no atlas frame buffer yet", chosen so it cannot collide
+     * with a real handle.
+     *
+     * <p>This was 0xffff, which is {@code BGFX_INVALID_HANDLE} and therefore also
+     * exactly what {@link BgfxNative#backbufferHandle()} returns — the value every
+     * pass targeting the backbuffer carries. Every main-target pass therefore
+     * compared equal to "the item atlas's frame buffer" and the shared-frame-buffer
+     * diagnostics fired on all of them, which is what made the wipe look like
+     * frame-buffer aliasing when the real cause was a per-slot clear being applied
+     * to the whole texture. -1 is not a bgfx handle, so the comparison can only
+     * match a frame buffer the atlas was actually given.
+     */
+    static final int NO_FRAMEBUFFER = -1;
+
+    /**
+     * The bgfx frame buffer currently wrapping the item atlas colour texture.
+     *
+     * <p>Exposed so {@link BgfxRenderPass} can detect a DIFFERENT pass binding this
+     * same frame buffer. bgfx frame-buffer indices are recycled on destroy, so a
+     * stale record of one could in principle let two live textures believe they
+     * own the same index, and a pass that clears a shared frame buffer would wipe
+     * the other owner's contents.
+     *
+     * <p>This guard did NOT catch the icon bug. It reported constantly, but only
+     * because the "no atlas yet" sentinel was 0xffff — the backbuffer's handle —
+     * so every main-target pass matched. The collision counter stayed at zero for
+     * the whole failing run, meaning no texture ever actually aliased another. The
+     * wipe was a per-slot clear applied to the whole atlas. See
+     * {@link #NO_FRAMEBUFFER}.
+     */
+    static int itemsAtlasFramebuffer = NO_FRAMEBUFFER;
+
+    /**
+     * Which texture label each live bgfx frame-buffer index was last created for.
+     *
+     * <p>A bgfx frame buffer is a small integer index into a fixed array, and bgfx
+     * reuses a freed index for the next creation. If a texture's own frame buffer
+     * is destroyed while another texture still believes it owns that index, the two
+     * silently alias: one of them renders into the other's attachment. That is
+     * exactly the failure mode where an offscreen target's contents vanish between
+     * two readbacks while every draw reports success — and it is invisible unless
+     * the reuse is recorded.
+     *
+     * <p>So every creation is checked against this table and a collision is
+     * reported at the moment it happens, naming both owners. Reuse after a real
+     * destroy is of course normal and silent; only reuse of an index whose previous
+     * owner is still alive with a cached handle is suspicious, and that case is
+     * reported.
+     */
+    private static final java.util.Map<Integer, String> FB_OWNER =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Frame-buffer indices whose collision has already been reported. */
+    private static final java.util.Set<Integer> FB_COLLISION_REPORTED =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /**
+     * This texture's identity for the frame-buffer ownership table.
+     *
+     * <p>Label plus handle, because the label alone repeats across generations: the
+     * item atlas is "UI items atlas" both before and after the 512->1024 resize, and
+     * those are different textures that may legitimately hold different indices.
+     */
+    private String describe() {
+        String label;
+        try {
+            label = getLabel();
+        } catch (RuntimeException e) {
+            label = "?";
+        }
+        return (label == null ? "null" : label) + "#0x" + Integer.toHexString(handle);
+    }
+
     /**
      * The frame buffer whose colour attachment is this texture, with no depth.
      *
@@ -271,18 +543,61 @@ public final class BgfxTexture extends GpuTexture {
      * @return the frame buffer, or 0xffff when it could not be created
      */
     int frameBuffer(int depthTexture) {
+        return frameBuffer(depthTexture, 0);
+    }
+
+    /**
+     * The frame buffer for this colour texture, a depth attachment and a mip level.
+     *
+     * <p>The mip is part of the identity, not ignored. Vanilla fills a sprite atlas
+     * by rendering one pass per mip level, each into a {@code GpuTextureView} with
+     * that {@code baseMipLevel}; the pass must therefore rasterise into the
+     * attachment's matching slice, or every level writes level 0 and the atlas ends
+     * up holding only the coarsest pass (each sprite's average colour).
+     *
+     * @param depthTexture depth attachment handle, or 0xffff for a colour-only
+     *                     target
+     * @param mip          colour attachment mip level to render into
+     * @return the frame buffer, or 0xffff when it could not be created
+     */
+    int frameBuffer(int depthTexture, int mip) {
         if (closed) return 0xffff;
-        Integer cached = frameBuffers.get(depthTexture);
+        int key = fbKey(depthTexture, mip);
+        Integer cached = frameBuffers.get(key);
         if (cached != null) return cached == -1 ? 0xffff : cached;
         if (handle() == 0) return 0xffff;
-        int fb = BgfxNative.createFrameBuffer(handle, depthTexture);
+        int fb = BgfxNative.createFrameBuffer(handle, depthTexture, mip);
         if (fb == 0xffff) {
-            LOG.error("could not build frame buffer for '{}' (depth 0x{})",
-                    getLabel(), Integer.toHexString(depthTexture));
-            frameBuffers.put(depthTexture, -1);
+            LOG.error("could not build frame buffer for '{}' (depth 0x{}, mip {})",
+                    getLabel(), Integer.toHexString(depthTexture), mip);
+            frameBuffers.put(key, -1);
             return 0xffff;
         }
-        frameBuffers.put(depthTexture, fb);
+        frameBuffers.put(key, fb);
+        // Two textures cannot legitimately own one frame buffer. bgfx recycles the
+        // index of a destroyed frame buffer, so a second creation handed an index
+        // that is still recorded as another texture's is an aliasing bug: the two
+        // then render into each other's attachment, which is exactly how a target
+        // can lose its contents while every draw into it reports success.
+        String previous = FB_OWNER.put(fb, describe());
+        if (previous != null && !previous.equals(describe())
+                && FB_COLLISION_REPORTED.add(fb)) {
+            LOG.error("FRAME-BUFFER COLLISION: fb=0x{} handed to '{}' while still "
+                            + "recorded as '{}'. Both targets now alias, so a draw or a "
+                            + "clear aimed at one lands in the other.",
+                    Integer.toHexString(fb), describe(), previous);
+        }
+        if (isItemAtlas()) {
+            itemsAtlasFramebuffer = fb;
+            // Logged because the atlas's frame buffer is the one whose aliasing is
+            // invisible: the fill passes keep reporting success while the contents
+            // go elsewhere. The index ties this line to the routing lines emitted by
+            // BgfxRenderPass for the same pass.
+            LOG.info("ITEM-ATLAS FB frame={} fb=0x{} gen={} {}x{} (depth 0x{} mip {})",
+                    BgfxContext.framesPresented(), Integer.toHexString(fb),
+                    itemsAtlasGeneration, getWidth(0), getHeight(0),
+                    Integer.toHexString(depthTexture), mip);
+        }
         if (Boolean.getBoolean("thermite.textureTrace") && getLabel().startsWith("Main / Color")) {
             mainTargetHandle = handle;
             mainTargetWidth = getWidth(0);
@@ -298,15 +613,6 @@ public final class BgfxTexture extends GpuTexture {
             System.out.printf("gui atlas: usage=%d rt=%s %dx%d mips=%d fb=0x%x handle=0x%x%n",
                     usage(), isRenderTarget(), getWidth(0), getHeight(0),
                     getMipLevels(), fb, handle);
-        }
-        if (getLabel() != null && getLabel().contains("atlas/blocks")) {
-            blocksAtlasHandle = handle;
-            blocksAtlasWidth = getWidth(0);
-            blocksAtlasHeight = getHeight(0);
-            blocksAtlasMips = getMipLevels();
-            System.out.printf("blocks atlas: %dx%d mips=%d fmt=%d handle=0x%x%n",
-                    blocksAtlasWidth, blocksAtlasHeight, blocksAtlasMips,
-                    bgfxFormat(getFormat()), handle);
         }
         // Also capture the font atlas so the dump path itself can be validated:
         // it is CPU-uploaded and known to contain data, so if it dumps blank the
@@ -358,6 +664,49 @@ public final class BgfxTexture extends GpuTexture {
     static int blocksAtlasMips;
 
     /**
+     * The 16x16 lightmap texture, captured for diagnostics.
+     *
+     * <p>Terrain, entities and held items all multiply their sampled block texture
+     * by {@code vertexColor = Color * lightmap(UV2)}. A black lightmap therefore
+     * blackens every lit surface while GUI text (which never samples the lightmap)
+     * stays correct — so this is the prime suspect when "everything in the world is
+     * black but the HUD is fine".
+     */
+    static int lightmapHandle = 0;
+    static int lightmapWidth;
+    static int lightmapHeight;
+
+    /**
+     * The item atlas vanilla rasterises GUI item icons into.
+     *
+     * <p>Item icons are not drawn directly to the screen: {@code ItemRenderer}
+     * renders each icon's model into this render target once, then the GUI draws a
+     * quad sampling that region. So "items are missing but their slot backgrounds
+     * are not" means either this target was never filled, or it was filled and then
+     * cleared/failed to be sampled. Reading it back separates those.
+     *
+     * <p>Captured always (not just when tracing) because the item-atlas passes run
+     * only while the inventory is being populated, which is not a frame a fixed
+     * capture point can rely on.
+     */
+    static int itemsAtlasHandle = 0;
+    static int itemsAtlasWidth;
+    static int itemsAtlasHeight;
+
+    /**
+     * Bumped every time the item atlas is created, and the frame it was created on.
+     *
+     * <p>The atlas is destroyed and recreated at a larger size when vanilla needs
+     * more icon tiles (observed 512x512 -> 1024x1024). A readback of the old
+     * generation says nothing about the new one, so a dump keyed on an absolute
+     * frame can only ever capture one side of that event. These two fields let the
+     * dump fire once per generation instead, which is what distinguishes "the
+     * resize loses the icons" from "the icons are fine but sampled wrong".
+     */
+    static int itemsAtlasGeneration;
+    static long itemsAtlasCreatedFrame = -1;
+
+    /**
      * Maps Minecraft's four-format enum onto bgfx's much larger one.
      *
      * <p>Only these four exist in 1.21.11, which keeps the mapping small. Note
@@ -403,11 +752,30 @@ public final class BgfxTexture extends GpuTexture {
         // Each frame buffer wraps the texture (destroyTexture=false), so they must
         // be destroyed first: destroying the texture out from under a live frame
         // buffer leaves bgfx holding a dangling attachment.
+        int fbCount = frameBuffers.size();
         for (int fb : frameBuffers.values()) {
-            if (fb != -1) BgfxNative.destroyFrameBuffer(fb);
+            if (fb == -1) continue;
+            BgfxNative.destroyFrameBuffer(fb);
+            // Release the index, so its reuse by a later target is normal rather
+            // than reported as aliasing.
+            FB_OWNER.remove(fb, describe());
         }
         frameBuffers.clear();
+        // bgfx recycles the index, so the recorded identity must not outlive the
+        // buffer it names. Left set, every later pass that happened to be handed the
+        // same index would be reported as overwriting the atlas.
+        if (isItemAtlas()) itemsAtlasFramebuffer = NO_FRAMEBUFFER;
         if (handle != 0) {
+            if (getLabel() != null && getLabel().contains("UI items atlas")) {
+                // Paired with ITEM-ATLAS CREATE so a resize shows up as a
+                // destroy-then-create pair with frame numbers. The frame-buffer
+                // count is read before the loop above clears it: a resize that
+                // dropped the texture while its frame buffers survived would leave
+                // bgfx holding attachments to a freed handle, which fails silently.
+                LOG.info("ITEM-ATLAS DESTROY frame={} {}x{} handle=0x{} frameBuffers={}",
+                        BgfxContext.framesPresented(), getWidth(0), getHeight(0),
+                        Integer.toHexString(handle), fbCount);
+            }
             BgfxNative.destroyTexture(handle);
             handle = 0;
             CLOSED.incrementAndGet();

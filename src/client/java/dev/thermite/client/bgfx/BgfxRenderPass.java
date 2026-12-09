@@ -102,6 +102,23 @@ public final class BgfxRenderPass implements RenderPass {
     private BgfxPipelineResolver.Program program;
 
     /**
+     * True when this pass renders into a sampled texture rather than the
+     * backbuffer.
+     *
+     * <p>Such a pass draws with the clip-space-Y-negated program variant, because
+     * Metal's texture row 0 is the <em>top</em> of clip space while every vanilla
+     * sampler expects row 0 to be the bottom (OpenGL's convention). See
+     * {@link BgfxPipelineResolver#resolve(RenderPipeline, boolean)} and
+     * {@code GlslPrep#flipClipY}.
+     *
+     * <p>The backbuffer is the exception and must stay unflipped: {@code y_ndc = +1}
+     * is the top of the window in Metal, which is what vanilla's projections
+     * already produce, so negating there would turn the presented image upside
+     * down.
+     */
+    private final boolean flippedTarget;
+
+    /**
      * Uniform blocks set since the last draw, keyed by block name.
      *
      * <p>Deferred rather than expanded on the spot: vanilla calls
@@ -132,6 +149,12 @@ public final class BgfxRenderPass implements RenderPass {
     private int drawsSubmitted;
     private int drawsDropped;
 
+    /** True when this pass sampled the item render target at least once. */
+    private boolean sampledItemAtlas;
+
+    /** Last frame this pass emitted its per-frame GUI summary; see {@link #close()}. */
+    private static long lastGuiSummaryFrame = -1;
+
     /** Per-draw lines for the one traced frame; empty unless tracing. */
     private final java.util.List<String> trace = new java.util.ArrayList<>();
 
@@ -160,9 +183,15 @@ public final class BgfxRenderPass implements RenderPass {
         // or every static sprite is erased and only animated ones survive — which
         // presents as buttons missing while text still renders. Record whether any
         // atlas-directed pass carries a clear so this can be confirmed from a log.
-        if (Boolean.getBoolean("thermite.textureTrace")) {
+        //
+        // The match is on "atlas" without the trailing slash. The item render target
+        // is labelled "UI items atlas", not ".../atlas/...", and it is the target
+        // whose contents are most fragile: ItemRenderer rasterises each icon into it
+        // once and never redraws it, so any clear afterwards wipes those icons for
+        // good. Matching only "atlas/" silently excluded it from the log entirely.
+        if (DEBUG_TEXTURE_TRACE) {
             String target = labelOf(colorAttachment);
-            if (target.contains("atlas/")) {
+            if (target.contains("atlas")) {
                 System.out.printf("atlas pass '%s' -> '%s' clearColor=%s clearDepth=%s%n",
                         safeLabel(label), target,
                         clearColor.isPresent()
@@ -190,16 +219,78 @@ public final class BgfxRenderPass implements RenderPass {
                 && colorAttachment != null
                 && colorAttachment.texture() instanceof BgfxTexture t
                 && t.isRenderTarget();
+        // A sampled target is drawn with the clip-space-Y-negated program variant;
+        // see flippedTarget. The backbuffer is not, because there Metal's
+        // y_ndc=+1-is-top already matches vanilla's projections.
+        //
+        // The item atlas can be excluded on its own with
+        // -Dthermite.noFlipItemAtlas=true. This flips TWO things at once, which is
+        // deliberate: the clip-space variant AND the scissor conversion, because
+        // the scissor conversion is keyed off flippedTarget a few lines below.
+        //
+        // The reason is that the item atlas is the only target whose fill is
+        // scissored per icon. Vanilla's item renderer allocates an icon rect in
+        // top-down coordinates and hands the scissor a bottom-origin y computed as
+        // `atlasHeight - allocY - size` (gpp.a / RenderSystem's
+        // enableScissorForRenderTypeDraws). For an icon at allocY=0 in the 512x512
+        // atlas that is y=448, and this class forwards it unchanged as a TOP-origin
+        // y because the target is flipped. The icon is then written to storage rows
+        // 448..511 — measured, exactly, in items-atlas-gen1.tga — while the GUI
+        // samples v=0 from storage row 0. That is "icons missing": the sampling
+        // reads empty atlas, and no filtering or wrap setting can change it.
+        //
+        // A readback cannot distinguish "the flip is wrong here" from "the scissor
+        // is wrong here", because either alone moves the band. Treating the target
+        // as unflipped makes the producer and the scissor agree on GL convention
+        // (storage rows 0..63 for that same icon, right way up), so one run decides
+        // it.
+        boolean itemAtlas = isItemAtlasTarget();
+        this.flippedTarget = offscreen && FLIP_CLIP_Y
+                && !(itemAtlas && DEBUG_NO_FLIP_ITEM_ATLAS);
         if (offscreen) {
             BgfxTexture t = (BgfxTexture) colorAttachment.texture();
-            this.view = BgfxContext.allocView();
+            // Vanilla addresses a render target through a GpuTextureView that may
+            // select a single mip level: SpriteLoader fills an atlas by rendering one
+            // pass per mip, each into a view whose baseMipLevel is that level and
+            // whose projection covers that level's (shrinking) dimensions. So the
+            // colour attachment must bind the view's mip, and the viewport must match
+            // the mip's size — not mip 0. Using mip 0 for both collapsed every level
+            // into level 0 and drew each level's tiny sprites into a full-size
+            // viewport, whose extreme minification reduced each texel to its
+            // average colour.
+            int baseMip = colorAttachment.baseMipLevel();
             // The depth attachment has to reach the frame buffer, not just the
             // clear: a pass that declares a depth target and does not get one is
             // rendered with no depth test at all, which for the world means every
             // triangle paints in submission order.
-            this.frameBufferHandle = t.frameBuffer(depthHandle());
-            this.targetWidth = t.getWidth(0);
-            this.targetHeight = t.getHeight(0);
+            this.frameBufferHandle = t.frameBuffer(depthHandle(), baseMip);
+            // One view per pass, monotonic. NOT one view per target.
+            //
+            // An earlier revision shared a view between every pass drawing into one
+            // render target, on the theory that bgfx evaluates a view's clear once and
+            // a per-pass view would therefore re-clear a target that several passes in
+            // a row fill (every "Immediate draw for X" while vanilla rasterises the
+            // item atlas). That is wrong on two counts, both now measured:
+            //
+            //  * those passes declare NO clear (logged per pass as clearColor=none),
+            //    so there is nothing for a second view to re-wipe; and
+            //  * any key used to group passes by target is an identity of a recycled
+            //    native handle. bgfx hands a freed frame-buffer or texture index to
+            //    the next allocation, so unrelated targets are observed sharing one
+            //    fb: measured in the items-trace run, the 1024x1024 item atlas was
+            //    assigned fb=0x13 while "Post pass minecraft:blur/*" had been
+            //    rendering into fb=0x13 at 1708x960 earlier in the same session.
+            //    Grouping on that collapses two unrelated targets into one view, and
+            //    their setViewRect calls then overwrite each other.
+            //
+            // Separate views avoid the whole problem: bgfx executes views in ascending
+            // id, and passes are recorded in vanilla's order, so a monotonic counter
+            // reproduces that order exactly with no keying at all. The budget is not a
+            // constraint — a measured frame peaks at 8 offscreen views against 254
+            // available (0..253), so the clamp never fires.
+            this.view = BgfxContext.allocView();
+            this.targetWidth = Math.max(1, colorAttachment.getWidth(0));
+            this.targetHeight = Math.max(1, colorAttachment.getHeight(0));
             if (clearDepth.isPresent() && depthAttachment == null) {
                 LOG.warn("pass '{}' asks for a depth clear but supplies no depth "
                         + "attachment; the clear will be ignored", label.get());
@@ -210,7 +301,41 @@ public final class BgfxRenderPass implements RenderPass {
             this.targetWidth = BgfxContext.backbufferWidth();
             this.targetHeight = BgfxContext.backbufferHeight();
         }
+
+        // Diagnostic: record the routing decision per distinct pass label. Terrain
+        // appearing in the sky and a hole where the ground should be is what a
+        // clip-space-Y flip applied to the wrong pass looks like — the world is
+        // mirrored about the screen centre. The decision is invisible from the API
+        // (it depends on a texture label starting with "Main"), and a misroute
+        // produces no error, only a wrong image, so log it once per label.
+        // Include the view in the key. Two passes with the same label and target but a
+        // different view are exactly the case that needs to be visible — it means the
+        // target key (colour, depth, mip) differed between them, which for one atlas
+        // is the bug. De-duplicating on (label, target) alone prints only the first
+        // and hides the split.
+        if (ROUTE_DUMPED.add(safeLabel(label) + "|" + labelOf(colorAttachment)
+                + "|tex=" + Integer.toHexString(textureHandleOf(colorAttachment))
+                + "|view=" + view)) {
+            // The handles are hex-formatted here rather than printed raw next to a
+            // literal "0x". The version of this line that read
+            // ... "tex=0x{}" , someInt ... rendered the handle in DECIMAL behind an
+            // "0x" prefix, so the item atlas announced itself as "tex=0x3034" while
+            // its create line said "handle=0xbda". Those are the same texture
+            // (3034 decimal == 0xBDA) and the mismatch sent this investigation
+            // chasing a handle-recycling bug that did not exist.
+            LOG.info("pass route '{}' -> target '{}' main={} offscreen={} flipped={} "
+                            + "fb=0x{} view={} {}x{} tex=0x{} depth=0x{}",
+                    safeLabel(label), labelOf(colorAttachment), isMain, offscreen,
+                    this.flippedTarget, Integer.toHexString(frameBufferHandle), view,
+                    targetWidth, targetHeight,
+                    Integer.toHexString(textureHandleOf(colorAttachment)),
+                    Integer.toHexString(textureHandleOf(depthAttachment)));
+        }
     }
+
+    /** Labels already reported by the routing diagnostic; see the constructor. */
+    private static final java.util.Set<String> ROUTE_DUMPED =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
 
     /**
      * The bgfx handle of the depth attachment, or 0xffff when this pass has none.
@@ -225,6 +350,112 @@ public final class BgfxRenderPass implements RenderPass {
         return h == 0 ? 0xffff : h;
     }
 
+    /** True when this pass renders into the "UI items atlas" render target. */
+    private boolean isItemAtlasTarget() {
+        if (colorAttachment == null || colorAttachment.texture() == null) return false;
+        try {
+            String l = colorAttachment.texture().getLabel();
+            return l != null && l.contains("items atlas");
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * True when this is one of the two GUI passes.
+     *
+     * <p>Vanilla records the HUD and every screen as "GUI before blur" and
+     * "GUI after blur"; the item icons in an inventory come from the "after"
+     * pass. Matched on the label prefix because that is all the API exposes.
+     */
+    private boolean isGuiPass() {
+        String l = safeLabel(label);
+        return l != null && l.startsWith("GUI ");
+    }
+
+    /** {@code label|hadDraws} keys already reported by the item-atlas pass trace. */
+    private static final java.util.Set<String> ITEMS_PASS_REPORTED =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    /** {@code pass|stage|texture} keys already warned about for missing CLAMP. */
+    private static final java.util.Set<String> SAMPLER_NO_CLAMP =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    /**
+     * Item-atlas fill passes and draws submitted, this frame.
+     *
+     * <p>Two very different causes produce an atlas that stops gaining icons while
+     * the GUI keeps sampling it: something CLEARS the target, or every icon is
+     * re-drawn onto the same shelf so the later ones overwrite the earlier ones.
+     * Counting the passes and draws that reach the target per frame separates them
+     * — thousands of draws into one shelf is the overwrite case, a handful of
+     * draws after a clear is the wipe case.
+     *
+     * <p>For the icon bug these counters ruled the write path out: passes and
+     * draws were unchanged before and after the collapse, and no clear was ever
+     * declared on the atlas. That is what redirected the hunt to the CPU-side
+     * clear in {@code BgfxCommandEncoder}, which uploaded transparent black over
+     * the whole texture once per icon slot.
+     */
+    static final java.util.concurrent.atomic.AtomicInteger ITEM_ATLAS_PASSES_THIS_FRAME =
+            new java.util.concurrent.atomic.AtomicInteger();
+    static final java.util.concurrent.atomic.AtomicInteger ITEM_ATLAS_DRAWS_THIS_FRAME =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    /**
+     * Item-atlas passes that declared a COLOUR clear this frame.
+     *
+     * <p>The third number that matters. Passes and draws say whether the target is
+     * being filled; this says whether anything is wiping it first. A frame that
+     * reports {@code clears=1} alongside a handful of passes is a frame that
+     * erased every previously-filled icon and drew only what came after.
+     *
+     * <p>It read zero throughout the icon bug, which is the negative result that
+     * mattered: no render pass ever cleared the atlas, so the wipe had to be
+     * coming from somewhere other than the render-pass path.
+     */
+    static final java.util.concurrent.atomic.AtomicInteger ITEM_ATLAS_CLEARS_THIS_FRAME =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    /**
+     * First and last storage row targeted by an item-atlas scissor this frame.
+     *
+     * <p>Separates the two remaining explanations for the collapse. Distinct slots
+     * written across the whole atlas with the content still ending up mostly
+     * empty means something outside the fills erased it. Every fill landing inside
+     * one 64-pixel band instead means the fills overwrite each other and the
+     * earlier ones were never in different slots to begin with.
+     */
+    static final java.util.concurrent.atomic.AtomicInteger ITEM_ATLAS_MIN_ROW =
+            new java.util.concurrent.atomic.AtomicInteger(Integer.MAX_VALUE);
+    static final java.util.concurrent.atomic.AtomicInteger ITEM_ATLAS_MAX_ROW =
+            new java.util.concurrent.atomic.AtomicInteger(-1);
+
+    /** Distinct scissor top rows seen this frame; cleared by {@link BgfxContext#frame()}. */
+    static final java.util.Set<Integer> ITEM_ATLAS_ROWS_THIS_FRAME =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    /** {@code label|target} keys already reported for a clear through a shared fb. */
+    private static final java.util.Set<String> ITEM_ATLAS_SHARED_FB_LOGGED =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    /** Records one item-atlas scissor's storage row for the per-frame summary. */
+    private static void recordItemAtlasRow(int top, int height) {
+        ITEM_ATLAS_MIN_ROW.accumulateAndGet(top, Math::min);
+        ITEM_ATLAS_MAX_ROW.accumulateAndGet(top + height, Math::max);
+        if (ITEM_ATLAS_ROWS_THIS_FRAME.size() < 64) ITEM_ATLAS_ROWS_THIS_FRAME.add(top);
+    }
+
+    /**
+     * How many item-atlas scissors have been logged; see the scissor trace.
+     *
+     * <p>An {@code AtomicInteger}, not a Set keyed on the rect: the interesting
+     * sequence is the first few DIFFERENT rects, and the number of them is what
+     * bounds the output. A set would have to be unbounded to cover every icon.
+     */
+    private static final java.util.concurrent.atomic.AtomicInteger ITEMS_SCISSOR_REPORTED =
+            new java.util.concurrent.atomic.AtomicInteger();
+
     /** True when {@code view} is vanilla's main framebuffer that gets presented. */
     private static boolean isMainTarget(GpuTextureView view) {
         if (view == null || view.texture() == null) return true;
@@ -236,35 +467,48 @@ public final class BgfxRenderPass implements RenderPass {
         }
     }
 
-    /** True when this pass renders into a sprite atlas page. */
-    private boolean isAtlasPass() {
-        return labelOf(colorAttachment).contains("atlas/");
-    }
+    /**
+     * Escape hatch for the clip-space Y flip: {@code -Dthermite.noFlipClipY=true}
+     * renders offscreen passes with the unflipped program, restoring the previous
+     * (Metal-orientation) target contents for A/B measurement.
+     *
+     * <p>This replaces the earlier {@code FLIP_ATLAS} switch, which negated the
+     * sprite-fill projection matrix. That approach could not reach a shader that
+     * builds {@code gl_Position} without a matrix ({@code screenquad.vsh}, which is
+     * how the lightmap is generated), which is why the lightmap stayed inverted
+     * while the atlases did not. See {@link #flippedTarget}.
+     */
+    private static final boolean FLIP_CLIP_Y = !Boolean.getBoolean("thermite.noFlipClipY");
 
     /**
-     * Whether to negate the Y row of each sprite-fill projection.
+     * Debug switches read once at class-init rather than on every draw.
      *
-     * <p>On by default; {@code -Dthermite.noFlipSpriteY=true} disables it for
-     * bisecting.
-     *
-     * <p>Vanilla fills sprite atlases (gui.png, blocks.png, particles.png — every
-     * page stitched by {@code SpriteLoader}) by drawing one quad per sprite into
-     * an offscreen render target, with a projection that maps the atlas's top-left
-     * origin to the top of the target. Read back, though, the target comes out
-     * vertically mirrored: the GUI atlas's content lands at rows 470..1023 of 1024
-     * — the reflection of 0..553 — while the CPU-uploaded font atlas reads back
-     * correctly top-anchored. So the fill pass genuinely writes the atlas upside
-     * down, and every consumer's UVs then land in the untouched half and are
-     * discarded by the shader's {@code if (alpha == 0) discard}. That is why
-     * buttons and icons were invisible while text still rendered.
-     *
-     * <p>Reflecting the projection reverses triangle winding, so the quads are
-     * culled and the atlas comes back empty — which is exactly what the first
-     * attempt at this did. The two have to move together: reflect the projection
-     * and disable culling on the same passes (see {@link #applyStateAndBindings}).
-     * Culling axis-aligned full-cover quads has no visual effect anyway.
+     * <p>{@code Boolean.getBoolean} is a {@code System.getProperty} lookup with a
+     * string parse behind it, and every one of these was previously evaluated
+     * inside {@link #applyStateAndBindings} or {@link #bindUniforms} — i.e. up to
+     * 686 times a frame each, several per draw for the uniform ones. The values
+     * are fixed for the process either way, so reading them once is equivalent.
+     * These are diagnostics that exist to answer a question with a single run, so
+     * none of them needs to be live-togglable.
      */
-    private static final boolean FLIP_ATLAS = !Boolean.getBoolean("thermite.noFlipSpriteY");
+    private static final boolean DEBUG_FORCE_STATE = Boolean.getBoolean("thermite.forceState");
+    private static final boolean DEBUG_NO_CULL = Boolean.getBoolean("thermite.noCull");
+    private static final boolean DEBUG_INVERT_CULL = Boolean.getBoolean("thermite.invertCull");
+    private static final boolean DEBUG_NO_SCISSOR = Boolean.getBoolean("thermite.noScissor");
+    private static final boolean DEBUG_ITEMS_TRACE = Boolean.getBoolean("thermite.itemsTrace");
+    private static final boolean DEBUG_ITEMS_DUMP =
+            System.getProperty("thermite.itemsDump") != null;
+    private static final boolean DEBUG_TEXTURE_TRACE = Boolean.getBoolean("thermite.textureTrace");
+    private static final boolean DEBUG_UNIFORM_DUMP = Boolean.getBoolean("thermite.uniformDump");
+    private static final boolean DEBUG_NO_PROJ_FIX = Boolean.getBoolean("thermite.noProjFix");
+    private static final boolean DEBUG_NO_RGSS = Boolean.getBoolean("thermite.noRgss");
+
+    /** {@code -Dthermite.noFlipItemAtlas=true} drops the flip for the item atlas only. */
+    private static final boolean DEBUG_NO_FLIP_ITEM_ATLAS =
+            Boolean.getBoolean("thermite.noFlipItemAtlas");
+
+    /** Paints the backbuffer opaque white; see {@code close()}. */
+    private static final boolean DEBUG_FORCE_CLEAR = Boolean.getBoolean("thermite.forceClear");
 
     private static boolean tracing() {
         return BgfxContext.framesPresented() == TRACE_FRAME;
@@ -291,6 +535,18 @@ public final class BgfxRenderPass implements RenderPass {
         }
     }
 
+    /**
+     * The bgfx texture handle behind a view, without allocating one; 0 when absent.
+     *
+     * <p>Uses {@link BgfxTexture#handleOrZero()} rather than {@code handle()}, which
+     * allocates. A diagnostic must not create a texture as a side effect of
+     * reporting on one.
+     */
+    private static int textureHandleOf(GpuTextureView view) {
+        if (view == null) return 0;
+        return view.texture() instanceof BgfxTexture t ? t.handleOrZero() : 0;
+    }
+
     // ---------------------------------------------------------------- debug
 
     @Override
@@ -307,7 +563,9 @@ public final class BgfxRenderPass implements RenderPass {
 
     @Override
     public void setPipeline(RenderPipeline pipeline) {
-        program = BgfxPipelineResolver.resolve(pipeline);
+        // Offscreen passes draw with the Y-negated vertex variant so the target's
+        // rows come out in OpenGL order; see flippedTarget.
+        program = BgfxPipelineResolver.resolve(pipeline, flippedTarget);
         if (program == null) {
             // Reported once per pipeline, not per draw: a pass resolves its
             // pipeline on every frame and a per-frame warning buries the log. The
@@ -364,7 +622,7 @@ public final class BgfxRenderPass implements RenderPass {
         if (!(slice.buffer() instanceof BgfxBuffer buffer) || buffer.staging == null) return;
         int base = (int) slice.offset();
         int length = (int) slice.length();
-        if (Boolean.getBoolean("thermite.textureTrace") && "SpriteAnimationInfo".equals(name)) {
+        if (DEBUG_TEXTURE_TRACE && "SpriteAnimationInfo".equals(name)) {
             System.out.printf("uniform %s slice len=%d offset=%d%n", name, length, base);
         }
         if (length <= 0) return;
@@ -372,11 +630,32 @@ public final class BgfxRenderPass implements RenderPass {
             length = Math.max(0, buffer.staging.capacity() - base);
         }
         if (length <= 0) return;
-        byte[] bytes = new byte[length];
-        java.nio.ByteBuffer src = buffer.staging.duplicate();
-        src.position(base);
-        src.get(bytes);
-        pendingUniformBlocks.put(name, bytes);
+
+        // Reuse the destination array when the block's size has not changed.
+        //
+        // This runs for every uniform block of every draw, so at ~686 draws a
+        // frame with several blocks each it was allocating thousands of byte[]
+        // per frame — the bulk of the sawtooth the heap shows. A block's length is
+        // fixed by its program (the same pipeline re-sets the same block at the
+        // same size every frame), so after the first frame the array is reused and
+        // this becomes a memcpy into an existing buffer.
+        //
+        // The copy itself is still required: the bytes live in the staging
+        // ByteBuffer, which vanilla may rewrite before the draw is submitted, so
+        // the array cannot alias it.
+        byte[] dst = pendingUniformBlocks.get(name);
+        if (dst == null || dst.length != length) {
+            dst = new byte[length];
+            pendingUniformBlocks.put(name, dst);
+        }
+
+        // Absolute bulk get rather than duplicate() + position() + relative get().
+        // duplicate() allocates a new ByteBuffer object on every call, which is a
+        // second (smaller, but per-block-per-draw) source of garbage. The absolute
+        // form writes straight into the array and leaves the source's position
+        // untouched, which matters because the staging buffer is not ours to
+        // rewind.
+        buffer.staging.get(base, dst, 0, length);
     }
 
     @Override
@@ -439,14 +718,35 @@ public final class BgfxRenderPass implements RenderPass {
                                         Collection<String> uniforms,
                                         T uniformOwner) {
         if (program == null) return;
-        if (indexBuffer instanceof BgfxBuffer b) {
-            this.indexBuffer = b;
-            this.indexType = indexType;
-        }
+
+        // The pass-level index buffer is only a DEFAULT. Each Draw may name its own,
+        // and vanilla's GL backend prefers the draw's: it writes
+        // `draw.c() != null ? draw.c() : passIndexBuffer` into setIndexBuffer before
+        // every element. GUI item models rely on that — the item grid draws every
+        // slot from its own small index buffer while the pass-level argument is null.
+        //
+        // Honouring only the pass-level buffer therefore dropped every item draw
+        // (indexBuffer stayed null, bindIndexBuffer returned false) while chunk
+        // sections kept working, because those DO pass one at pass level. That is
+        // exactly the observed split: terrain and the blurred world fine, every
+        // inventory/hand item gone at once, glint (a different pipeline) unaffected.
+        BgfxBuffer passIndexBuffer = indexBuffer instanceof BgfxBuffer pb ? pb : null;
+        VertexFormat.IndexType passIndexType = indexType;
+
         for (Draw<T> draw : draws) {
             if (draw.vertexBuffer() instanceof BgfxBuffer vb) {
                 vertexBuffer = vb;
             }
+
+            // Per-draw index buffer wins, matching the GL backend's fallback.
+            if (draw.indexBuffer() instanceof BgfxBuffer db) {
+                this.indexBuffer = db;
+                this.indexType = draw.indexType() != null ? draw.indexType() : passIndexType;
+            } else {
+                this.indexBuffer = passIndexBuffer;
+                this.indexType = passIndexType;
+            }
+
             if (draw.uniformUploaderConsumer() != null) {
                 // Vanilla's per-draw uniform uploader writes into the slice before
                 // the draw; our setUniform reads the buffer directly, so nothing
@@ -544,7 +844,7 @@ public final class BgfxRenderPass implements RenderPass {
      * reports an error, the draws simply have no visible effect.
      */
     private void traceAtlasFill(int firstVertex, int vertexCount) {
-        if (!Boolean.getBoolean("thermite.textureTrace")) return;
+        if (!DEBUG_TEXTURE_TRACE) return;
         String target = labelOf(colorAttachment);
         if (!target.contains("atlas/")) return;
         int n = ATLAS_FILL_COUNT.merge(target + "|" + firstVertex, 1, Integer::sum);
@@ -559,8 +859,28 @@ public final class BgfxRenderPass implements RenderPass {
             java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>());
 
     /** One-shot guard for {@code thermite.uniformDump}; keys are block/member. */
-    private static final java.util.Set<String> DEBUG_DUMPED =
+    private static final java.util.Map<String, Integer> DEBUG_DUMPED =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>());
+
+    /**
+     * Pass/sampler pairs already reported as sampling the item atlas.
+     *
+     * <p>Static because the diagnostic is global: the interesting fact is whether
+     * <em>any</em> draw samples that texture, and the GUI pass that does is
+     * reconstructed every frame.
+     */
+    private static final java.util.Set<String> ITEMS_SAMPLED =
             java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    /**
+     * How many occurrences of each uniform to print under {@code thermite.uniformDump}.
+     *
+     * <p>More than one because the interesting question for {@code ChunkPosition} is
+     * whether it <em>varies</em> between sections. A single dump proves only that the
+     * member is bound at all; a terrain drawn at the wrong place can have a perfectly
+     * plausible first value. Four is enough to spot a constant.
+     */
+    private static final int UNIFORM_DUMP_REPEATS = 4;
 
     private void flushDraw(int indexCount, int firstIndex, int baseVertex) {
         if (!bindVertexBuffer(baseVertex, VERTEX_COUNT_UNBOUNDED)) {
@@ -644,21 +964,31 @@ public final class BgfxRenderPass implements RenderPass {
      * fine, but calling it after {@code submit} would apply to the next draw.
      */
     private void applyStateAndBindings() {
-        long use = Boolean.getBoolean("thermite.forceState")
+        long use = DEBUG_FORCE_STATE
                 ? 0x000000000000000fL   // WRITE_RGB|WRITE_A, no depth test, no cull
                 : state;
-        if (FLIP_ATLAS && isAtlasPass()) {
-            // The Y reflection above reverses winding; without this the sprite
-            // quads are all culled and the atlas stays empty. See FLIP_ATLAS.
-            use &= ~(BgfxState.CULL_CW | BgfxState.CULL_CCW);
+        if (flippedTarget) {
+            // Negating clip-space Y mirrors the draw, which reverses the winding
+            // of every triangle. Swap the cull mode so the faces vanilla intended
+            // to be front-facing stay front-facing. Disabling culling instead
+            // would "work" for full-cover quads but would also draw the inside of
+            // every world surface into a post-effect target, so the mapping is
+            // swapped rather than dropped.
+            boolean cw = (use & BgfxState.CULL_CW) != 0;
+            boolean ccw = (use & BgfxState.CULL_CCW) != 0;
+            if (cw || ccw) {
+                use &= ~(BgfxState.CULL_CW | BgfxState.CULL_CCW);
+                if (cw) use |= BgfxState.CULL_CCW;
+                if (ccw) use |= BgfxState.CULL_CW;
+            }
         }
-        if (Boolean.getBoolean("thermite.noCull")) {
+        if (DEBUG_NO_CULL) {
             // Disable face culling only, leaving depth test and writes intact.
             // forceState also drops depth, which confounds any winding test, so
             // this is the clean A/B for "is the missing-face bug culling?".
             use &= ~(BgfxState.CULL_CW | BgfxState.CULL_CCW);
         }
-        if (Boolean.getBoolean("thermite.invertCull")) {
+        if (DEBUG_INVERT_CULL) {
             // Tests vanilla's actual triangle winding against bgfx's. bgfx's Metal
             // backend defaults front-face winding to CLOCKWISE and maps
             // CULL_CW -> setCullMode(Front), CULL_CCW -> setCullMode(Back). Vanilla
@@ -691,8 +1021,32 @@ public final class BgfxRenderPass implements RenderPass {
         // cuts the first entry's top off. Convert the bottom edge to the top edge:
         // the rect's top in bottom-origin coords is `y + height`, which becomes
         // `targetHeight - (y + height)` in top-origin coords.
-        if (scissorX >= 0 && !Boolean.getBoolean("thermite.noScissor")) {
-            int top = targetHeight - scissorY - scissorH;
+        //
+        // A flipped target needs no conversion. Vanilla measures its scissor from
+        // the bottom of the target, and flipping clip Y moved the content that
+        // vanilla calls row 0 to storage row 0 — which is the top in bgfx's
+        // coordinates. So vanilla's y is already a top-origin offset there, and
+        // applying the mirror would put the clip at the wrong end.
+        if (scissorX >= 0 && !DEBUG_NO_SCISSOR) {
+            int top = flippedTarget ? scissorY : targetHeight - scissorY - scissorH;
+            // Diagnostic for the item-atlas fill. Vanilla's scissor is always
+            // bottom-left origin (it is passed to glScissor), and the item renderer
+            // additionally pre-converts its top-down allocation rect by calling
+            // y' = atlasHeight - allocY - allocSize. So for that one target the value
+            // arriving here is already a bottom-origin coordinate, and this branch
+            // forwards it as a TOP-origin one. Logged with the target height so the
+            // resulting storage band can be compared against a readback of the atlas:
+            // a mismatch between where the scissor lands and where the atlas metadata
+            // says the icon is, is invisible in the image and is the whole bug.
+            if (DEBUG_ITEMS_TRACE && isItemAtlasTarget()) {
+                recordItemAtlasRow(top, scissorH);
+                if (ITEMS_SCISSOR_REPORTED.incrementAndGet() <= 4) {
+                    LOG.info("item-atlas scissor raw=({},{} {}x{}) flipped={} targetH={} "
+                                    + "-> topOriginY={} storageRows=[{},{})",
+                            scissorX, scissorY, scissorW, scissorH, flippedTarget,
+                            targetHeight, top, top, top + scissorH);
+                }
+            }
             BgfxNative.setScissor(scissorX, top, scissorW, scissorH);
         }
 
@@ -750,7 +1104,86 @@ public final class BgfxRenderPass implements RenderPass {
                 continue;
             }
             GpuSampler s = samplers.get(e.getKey());
-            int flags = samplerFlags(s);
+            BgfxTexture tex = e.getValue().texture() instanceof BgfxTexture bt ? bt : null;
+            int flags = samplerFlags(s, tex);
+            if (tex != null && BgfxTexture.itemsAtlasHandle != 0
+                    && tex.handleOrZero() == BgfxTexture.itemsAtlasHandle) {
+                sampledItemAtlas = true;
+            }
+            // A bind whose flags lack CLAMP is wrapping, so any UV exactly on a
+            // tile edge reads texels from the opposite side of the texture. For a
+            // sprite atlas whose padding is transparent that is a dark fringe at the
+            // tile corners, which is a reported symptom not explained by anything
+            // else. Reported once per (pass, stage, texture) so it cannot flood.
+            if ((flags & 0x0000000a) != 0x0000000a
+                    && SAMPLER_NO_CLAMP.add(safeLabel(label) + "|" + e.getKey()
+                            + "|" + labelOf(e.getValue()))) {
+                LOG.warn("sampler without CLAMP: pass '{}' stage={} tex='{}' "
+                                + "sampler={} flags=0x{}",
+                        safeLabel(label), stage, labelOf(e.getValue()),
+                        s == null ? "null" : s.getClass().getSimpleName(),
+                        Integer.toHexString(flags));
+            }
+            // Diagnostic: which texture does a pass actually sample when we expect
+            // it to be drawing item icons? Two distinct textures are involved and
+            // mixing them up sends the investigation to the wrong one: the sprite
+            // atlas the item *textures* are stitched into
+            // (minecraft:textures/atlas/items.png) and the render target the item
+            // *models* are rasterised into ("UI items atlas"). An icon that appears
+            // for a frame and is then covered is a sequencing question, so what
+            // matters is which of these the GUI pass binds and in what order.
+            // The key includes the bound HANDLE, not just the label. Keying on the
+            // label alone reports only the first atlas generation ever sampled: the
+            // 512->1024 resize keeps the label "UI items atlas" while changing the
+            // underlying handle, so the post-resize sampling — the one that would
+            // reveal icons vanishing — was silently suppressed as a duplicate.
+            if (DEBUG_ITEMS_DUMP
+                    && ITEMS_SAMPLED.add(safeLabel(label) + "|" + e.getKey()
+                            + "|" + labelOf(e.getValue())
+                            + "|" + Integer.toHexString(handle))) {
+                String texLabel = labelOf(e.getValue());
+                if (handle == BgfxTexture.itemsAtlasHandle
+                        || (texLabel != null && texLabel.toLowerCase().contains("item"))) {
+                    // The sampler state, not just its name: "icons missing / blurry
+                    // with a black halo at the corners" is a filtering or wrap bug,
+                    // and neither is visible from the texture handle. Linear + repeat
+                    // at a tile edge pulls in texels from the opposite side of the
+                    // atlas, which is exactly a dark fringe on the corners; linear
+                    // minification across the transparent padding is the blur.
+                    // The bound handle and the CURRENT atlas handle are both printed:
+                    // "the GUI samples something called UI items atlas" is not the
+                    // same fact as "the GUI samples the atlas that is live now".
+                    // After a resize those differ if a stale view is still in flight,
+                    // and that is invisible from the label alone.
+                    // The sampled texture's own dimensions are printed because the
+                    // item atlas is destroyed and recreated at a LARGER size when the
+                    // icon set grows (512 -> 1024 on first opening the creative
+                    // inventory). A GUI pass that keeps a size derived from the
+                    // previous generation — or samples the new 1024 texture using
+                    // UVs laid out for 512 — draws icons into the wrong place while
+                    // the texture itself looks perfectly populated in a readback.
+                    // "Flashes once then vanishes on first open" is the shape of that
+                    // resize, so the dimensions are the fact that separates it from a
+                    // drawing or sampling failure.
+                    LOG.info("SAMPLES '{}': pass '{}' view={} fb=0x{} sampler={} stage={} "
+                                    + "flags=0x{} min={} mag={} lod={} aniso={} "
+                                    + "handle=0x{} texWH={}x{} currentAtlas=0x{} "
+                                    + "currentWH={}x{} same={}",
+                            texLabel, safeLabel(label), view,
+                            Integer.toHexString(frameBufferHandle), e.getKey(), stage,
+                            Integer.toHexString(flags),
+                            s == null ? "null" : s.getMinFilter(),
+                            s == null ? "null" : s.getMagFilter(),
+                            s == null ? "null" : s.getMaxLod(),
+                            s == null ? -1 : s.getMaxAnisotropy(),
+                            Integer.toHexString(handle),
+                            tex == null ? -1 : tex.getWidth(0),
+                            tex == null ? -1 : tex.getHeight(0),
+                            Integer.toHexString(BgfxTexture.itemsAtlasHandle),
+                            BgfxTexture.itemsAtlasWidth, BgfxTexture.itemsAtlasHeight,
+                            handle == BgfxTexture.itemsAtlasHandle);
+                }
+            }
             // The sampler argument is the bgfx Sampler-typed uniform handle whose
             // name matches the shader's texture argument; bgfx asserts it is valid.
             BgfxNative.setTexture(stage, sampler, handle, flags);
@@ -777,95 +1210,127 @@ public final class BgfxRenderPass implements RenderPass {
      * {@link #adjustProjection} for the (depth-only) conversion.
      */
     private void bindUniforms() {
+        // One reusable native scratch segment for the whole draw path.
+        //
+        // bgfx's setUniform copies the bytes it is handed
+        // (UniformBuffer::writeUniform -> write -> bx::memCopy), so the source is
+        // only read during the call and a single buffer can be reused for every
+        // member of every block of every draw.
+        //
+        // This used to open an Arena.ofConfined per draw and bump-allocate a
+        // fresh segment per member. Even with that arena hoisted out of the member
+        // loop, opening and closing a confined arena is not free: it registers
+        // with the VM's arena bookkeeping and creates a resource scope. At 686
+        // draws a frame, each expanding several uniform blocks, that was on the
+        // order of thousands of arena lifecycles per frame for a 64-byte copy.
+        // The per-draw Arena was a real improvement over a per-member Arena, but
+        // it was still paying setup cost per draw for scratch space that never
+        // changes size.
+        //
+        // Arena.ofAuto is used rather than a shared arena on purpose: this buffer
+        // outlives individual calls and must not be tied to any one thread or
+        // try-with-resources block, and it is a single allocation for the life of
+        // the process.
+        MemorySegment seg = uniformScratch();
         for (var blockEntry : pendingUniformBlocks.entrySet()) {
             java.util.List<BgfxPipelineResolver.UniformSlot> members =
                     program.uniformBlocks().get(blockEntry.getKey());
             if (members == null) continue; // block not present in this program
             byte[] block = blockEntry.getValue();
 
-            // Write in declaration (offset) order, not map order.
+            // Already sorted by blockOffset, once, when the program was built.
             //
-            // Every bgfx_set_uniform call writes `vec4s * 16` bytes, and a scalar
-            // member's vec4 count is 1 — so setting UPadding at offset 128 also
-            // writes offsets 132..143, covering VPadding (132) and MipMapLevel
-            // (136). That is harmless only if the later members are written
-            // *afterwards*. `uniformBlocks` is built from a HashMap, so iteration
-            // order is arbitrary: when a scalar is emitted before its predecessor
-            // in the struct, the earlier write silently overwrites it with zeros.
-            // For SpriteAnimationInfo that corrupts the sprite blit's UV padding,
-            // which is exactly the "atlas renders black" symptom. Sorting by
-            // blockOffset makes the clobbering order deterministic and correct:
-            // each member's trailing overshoot is then rewritten by the members
-            // that follow it.
-            members = new java.util.ArrayList<>(members);
-            members.sort(java.util.Comparator.comparingInt(
-                    BgfxPipelineResolver.UniformSlot::blockOffset));
-
+            // Every bgfx_set_uniform call writes `vec4s * 16` bytes, and a
+            // scalar member's vec4 count is 1 — so setting UPadding at offset
+            // 128 also writes offsets 132..143, covering VPadding (132) and
+            // MipMapLevel (136). That is harmless only if the later members are
+            // written *afterwards*. Emitting in ascending offset order makes each
+            // member's trailing overshoot get rewritten by the members that
+            // follow it, which is exactly what SpriteAnimationInfo's padding needs.
+            // The sort lives in BgfxPipelineResolver.groupByBlock; doing it here
+            // meant a fresh ArrayList and a comparator sort per block per draw.
             for (BgfxPipelineResolver.UniformSlot m : members) {
-                // An integer member has no handle: bgfx's Metal backend cannot
-                // classify it and would assert. It is already zero in the constant
-                // buffer, which is the best available value.
-                if (m.unbindable()) continue;
-                int off = m.blockOffset();
-                int len = m.bytes();
-                int vec4s = m.setUniformNum();
-                // Clamp to what the source block actually contains rather than
-                // skipping outright. A scalar member claims a 16-byte vec4 slot in
-                // the destination, but its std140 source is only 4 bytes, so the
-                // *last* members of a block sit close to the end and `off + 16`
-                // overruns a block that does contain them. SpriteAnimationInfo is
-                // exactly this shape: 140 bytes of payload, where UPadding@128,
-                // VPadding@132 and MipMapLevel@136 are the tail. Skipping them left
-                // the sprite blit's UV padding at zero.
-                if (off >= block.length) continue;
-                len = Math.min(len, block.length - off);
-                if (len <= 0) continue;
-                byte[] src = block;
-                String memberName = slotName(m);
-                boolean intAsVec4 = m.kind() == 4;
-                if (Boolean.getBoolean("thermite.uniformDump")
-                        && m.kind() == 4 && DEBUG_DUMPED.add(blockEntry.getKey() + "/" + memberName)) {
-                    // One-shot: print the first few int32s of each integer member
-                    // so the actual chunk origin / atlas size can be eyeballed. A
-                    // chunk shader sampling the wrong TextureSize draws black, and a
-                    // wrong ChunkPosition draws at the origin; both are invisible
-                    // from the API, so read the bytes instead of guessing.
-                    int dumpN = Math.min(len, 16) / 4;
-                    StringBuilder sb = new StringBuilder();
-                    for (int i = 0; i < dumpN; i++) {
-                        int v = ((src[off + i * 4] & 0xff))
-                              | ((src[off + i * 4 + 1] & 0xff) << 8)
-                              | ((src[off + i * 4 + 2] & 0xff) << 16)
-                              | ((src[off + i * 4 + 3] & 0xff) << 24);
-                        if (i > 0) sb.append(", ");
-                        sb.append(v);
+                    // An integer member has no handle: bgfx's Metal backend cannot
+                    // classify it and would assert. It is already zero in the
+                    // constant buffer, which is the best available value.
+                    if (m.unbindable()) continue;
+                    int off = m.blockOffset();
+                    int len = m.bytes();
+                    int vec4s = m.setUniformNum();
+                    // Clamp to what the source block actually contains rather than
+                    // skipping outright. A scalar member claims a 16-byte vec4 slot
+                    // in the destination, but its std140 source is only 4 bytes, so
+                    // the *last* members of a block sit close to the end and
+                    // `off + 16` overruns a block that does contain them.
+                    // SpriteAnimationInfo is exactly this shape: 140 bytes of
+                    // payload, where UPadding@128, VPadding@132 and MipMapLevel@136
+                    // are the tail. Skipping them left the sprite blit's UV padding
+                    // at zero.
+                    if (off >= block.length) continue;
+                    len = Math.min(len, block.length - off);
+                    if (len <= 0) continue;
+                    byte[] src = block;
+                    String memberName = m.name();
+                    boolean intAsVec4 = m.kind() == 4;
+                    if (DEBUG_UNIFORM_DUMP) {
+                        int seen = DEBUG_DUMPED.merge(blockEntry.getKey() + "/" + memberName,
+                                1, Integer::sum);
+                        if (seen <= UNIFORM_DUMP_REPEATS) {
+                        // Several occurrences, not one: the interesting question for
+                        // ChunkPosition is whether it *varies* between sections. A
+                        // single dump proves only that the member is bound at all,
+                        // and terrain drawn at the wrong place can have a perfectly
+                        // plausible first value. Also prints the actual chunk origin,
+                        // atlas size, and — for LightmapInfo — the SkyFactor /
+                        // BlockFactor floats. A chunk shader sampling the wrong
+                        // TextureSize draws black and a wrong ChunkPosition draws at
+                        // the origin; both are invisible from the API, so read the
+                        // bytes instead of guessing.
+                        int dumpN = Math.min(len, 16) / 4;
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < dumpN; i++) {
+                            int bits = ((src[off + i * 4] & 0xff))
+                                  | ((src[off + i * 4 + 1] & 0xff) << 8)
+                                  | ((src[off + i * 4 + 2] & 0xff) << 16)
+                                  | ((src[off + i * 4 + 3] & 0xff) << 24);
+                            if (i > 0) sb.append(", ");
+                            if (intAsVec4) {
+                                sb.append(bits);
+                            } else {
+                                sb.append(String.format("%.4f", Float.intBitsToFloat(bits)));
+                            }
+                        }
+                        System.out.printf("uniformDump %s.%s off=%d len=%d vals=[%s]%n",
+                                blockEntry.getKey(), memberName, off, len, sb);
+                        }
                     }
-                    System.out.printf("uniformDump %s.%s off=%d len=%d ints=[%s]%n",
-                            blockEntry.getKey(), memberName, off, len, sb);
-                }
-                if (!Boolean.getBoolean("thermite.noProjFix")
-                        && m.kind() == 1 && "ProjMat".equals(memberName)) {
-                    // Only a mat4 (kind 1) is a candidate for the NDC conversion and
-                    // only the projection needs it; requiring the name guards against
-                    // touching ModelViewMat, which is also a mat4.
-                    src = adjustProjection(block, off);
-                    off = 0;
-                    len = 64;
-                } else if (FLIP_ATLAS && isAtlasPass()
-                        && m.kind() == 1 && "ProjectionMatrix".equals(memberName)) {
-                    // Flip the sprite-fill projection's Y. See FLIP_ATLAS.
-                    src = negateYRow(block, off);
-                    off = 0;
-                    len = 64;
-                }
-                try (Arena arena = Arena.ofConfined()) {
+                    if (!DEBUG_NO_PROJ_FIX
+                            && m.kind() == 1 && "ProjMat".equals(memberName)) {
+                        // Only a mat4 (kind 1) is a candidate for the NDC conversion
+                        // and only the projection needs it; requiring the name
+                        // guards against touching ModelViewMat, which is also a
+                        // mat4.
+                        len = adjustProjection(block, off, projectionBytes);
+                        src = projectionBytes;
+                        off = 0;
+                    }
+                    // The Y orientation is handled in the vertex shader (see
+                    // flippedTarget), not by rewriting a projection matrix here. A
+                    // matrix is only reached by shaders that multiply by one, and
+                    // the lightmap is generated by screenquad.vsh, which builds
+                    // gl_Position from gl_VertexID and multiplies by nothing.
+
                     // Zero-filled before the copy. bgfx uploads `vec4s * 16` bytes
                     // per set_uniform regardless of how many source bytes a member
                     // actually has, so the tail past `len` is read. Leaving it
                     // uninitialised writes heap garbage into the neighbouring
                     // members of _mtl_u — for SpriteAnimationInfo that is the
                     // padding/level tail immediately after UPadding.
-                    MemorySegment seg = arena.allocate(Math.max(len, 64), 16);
+                    //
+                    // The segment is reused for every member of every draw, so it
+                    // has to be re-zeroed each time: `len` shrinks and grows between
+                    // members, and a shorter member would otherwise inherit the
+                    // previous member's tail.
                     seg.fill((byte) 0);
                     if (intAsVec4) {
                         // Read the std140 source block bytes as int32s and convert
@@ -876,8 +1341,7 @@ public final class BgfxRenderPass implements RenderPass {
                         // int32s unconditionally; the pad bytes either land on a
                         // zero int32 (-> 0.0f) or, for tail members like
                         // MenuBlurRadius and UseRgss, on the next member's int32
-                        // which is rewritten a few entries later in this same
-                        // loop.
+                        // which is rewritten a few entries later in this same loop.
                         //
                         // The shader-side declaration is a matching float type
                         // (ShaderCompiler.rewriteIntegerUniformMembers turns
@@ -901,7 +1365,7 @@ public final class BgfxRenderPass implements RenderPass {
                             // here — chunk origin, camera origin, atlas dimensions,
                             // menu blur, RGSS flag — are all small enough).
                             float fv = (float) intBits;
-                            if (Boolean.getBoolean("thermite.noRgss")
+                            if (DEBUG_NO_RGSS
                                     && "UseRgss".equals(memberName)) {
                                 // Diagnostic: vanilla passes UseRgss=1, which routes
                                 // the chunk fragment shader through sampleRGSS. That
@@ -920,18 +1384,43 @@ public final class BgfxRenderPass implements RenderPass {
                                 java.lang.foreign.ValueLayout.JAVA_BYTE, 0, len);
                     }
                     BgfxNative.setUniform(m.handle(), seg.address(), vec4s);
-                }
             }
         }
     }
 
-    /** The member name behind a slot, for the projection special case. */
-    private String slotName(BgfxPipelineResolver.UniformSlot slot) {
-        for (var e : program.uniformSlots().entrySet()) {
-            if (e.getValue() == slot) return e.getKey();
+    /**
+     * The scratch segment {@link #bindUniforms} copies each uniform datum into.
+     *
+     * <p>One allocation for the life of the process, because bgfx copies whatever
+     * it is handed before returning ({@code UniformBuffer::writeUniform ->
+     * bx::memCopy}). Reuse is therefore safe, and it removes an arena lifecycle and
+     * an allocation from a path that runs per uniform member of every draw.
+     *
+     * <p>Sized for the largest possible read, not the largest possible datum. A
+     * mat4 is 64 bytes, but a mat3 is passed with {@code _num == 3} and bgfx sizes
+     * it at 36 bytes per unit — so the actual read is 108 bytes. The old
+     * per-member {@code max(len, 64)} allocation was 64 bytes in that case too,
+     * which would have over-read; no mat3 exists in the current shader corpus, so
+     * it never fired. 112 covers it with room for the 16-byte alignment.
+     *
+     * <p>{@code Arena.ofAuto} rather than {@code ofConfined}: the segment is not
+     * owned by any one call or thread scope, and auto arenas allow access from any
+     * thread while still being reclaimed when the segment becomes unreachable.
+     */
+    private static MemorySegment uniformScratch() {
+        MemorySegment segment = UNIFORM_SCRATCH;
+        if (segment == null) {
+            UNIFORM_SCRATCH = segment =
+                    Arena.ofAuto().allocate(UNIFORM_SCRATCH_BYTES, 16);
         }
-        return "";
+        return segment;
     }
+
+    /** Bytes reserved for one uniform datum; sized for a mat3's 108-byte read. */
+    private static final int UNIFORM_SCRATCH_BYTES = 112;
+
+    /** Lazily created by {@link #uniformScratch()}. */
+    private static MemorySegment UNIFORM_SCRATCH;
 
     /**
      * Converts a GL-convention 4x4 projection to bgfx/Metal NDC depth.
@@ -954,56 +1443,103 @@ public final class BgfxRenderPass implements RenderPass {
      * <p>Vanilla stores column-major; the depth row is row 2, and in column-major
      * element {@code m[row][col]} lives at index {@code col*4+row}.
      *
-     * @return 64 fresh bytes, the adjusted matrix
+     * <h2>Why this writes into a shared buffer</h2>
+     *
+     * <p>This runs once per draw for any pipeline with a {@code ProjMat} member, so
+     * it is on the hot path. The previous version allocated a {@code float[16]}, a
+     * wrapping {@code ByteBuffer}, a {@code FloatBuffer}, and a fresh {@code byte[64]}
+     * per call, and called {@code BgfxNative.homogeneousDepth()} — which is a
+     * native {@code bgfx_get_caps} downcall plus a {@code MemorySegment.ofAddress}
+     * — to decide which branch to take.
+     *
+     * <p>Now the depth convention is resolved once, and the result is written into
+     * a caller-supplied scratch buffer, so a steady-state draw allocates nothing.
+     *
+     * @param out receives the 64 adjusted bytes; must be at least 64 long
+     * @return the number of bytes to upload (64, or {@code block.length - off}
+     *         when the source is itself short)
      */
-    private static byte[] adjustProjection(byte[] block, int off) {
-        float[] m = new float[16];
-        java.nio.ByteBuffer.wrap(block, off, 64)
-                .order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(m);
+    private static int adjustProjection(byte[] block, int off, byte[] out) {
+        // Only rescale when the backend actually wants [0,1].
+        //
+        // The conversion used to be unconditional, which was a guess: the whole
+        // point of exposing BgfxNative.homogeneousDepth() is to make it a fact.
+        // Applying the remap on a backend that already reports [-1,1] would shove
+        // the near half of the depth range out of the clip volume and clip distant
+        // terrain — sky-blue holes in far hills.
+        if (HOMOGENEOUS_DEPTH) {
+            // Backend wants GL's [-1,1] convention, so pass the matrix through
+            // unchanged. Copy only into `out` when the source is a different array,
+            // and report the real length so the caller uploads the right byte count.
+            int n = Math.min(64, block.length - off);
+            if (block != out) System.arraycopy(block, off, out, 0, n);
+            return n;
+        }
         // z remap: new_row2 = 0.5*row2 + 0.5*row3. Row 2 is the depth output and
         // row 3 is w. In column-major, row r of column col is at col*4+r.
+        //
+        // Read and write the depth row column-by-column rather than materialising
+        // all 16 floats. Only four elements change, and the untouched columns can
+        // be copied straight through.
+        //
+        // The bytes are read and written through little-endian bit ops rather than
+        // a wrapping ByteBuffer: ByteBuffer.wrap allocates a new object (plus its
+        // view state) on every call, and this is a per-draw path.
+        if (block != out) System.arraycopy(block, off, out, 0, 64);
         for (int col = 0; col < 4; col++) {
-            m[col * 4 + 2] = 0.5f * m[col * 4 + 2] + 0.5f * m[col * 4 + 3];
+            int depthAt = col * 16 + 8;   // col*4 floats * 4 bytes, row 2
+            int wAt = col * 16 + 12;      // col*4 floats * 4 bytes, row 3
+            float depth = Float.intBitsToFloat(readIntLE(out, depthAt));
+            float w = Float.intBitsToFloat(readIntLE(out, wAt));
+            writeIntLE(out, depthAt, Float.floatToRawIntBits(0.5f * depth + 0.5f * w));
         }
-        byte[] out = new byte[64];
-        java.nio.ByteBuffer.wrap(out).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                .asFloatBuffer().put(m);
-        return out;
+        return 64;
+    }
+
+    /** Little-endian int32 read; matches vanilla's std140 byte order on all hosts. */
+    private static int readIntLE(byte[] a, int i) {
+        return (a[i] & 0xff)
+                | ((a[i + 1] & 0xff) << 8)
+                | ((a[i + 2] & 0xff) << 16)
+                | ((a[i + 3] & 0xff) << 24);
+    }
+
+    /** Little-endian int32 write; the inverse of {@link #readIntLE}. */
+    private static void writeIntLE(byte[] a, int i, int v) {
+        a[i] = (byte) v;
+        a[i + 1] = (byte) (v >>> 8);
+        a[i + 2] = (byte) (v >>> 16);
+        a[i + 3] = (byte) (v >>> 24);
     }
 
     /**
-     * Negates the Y row of a 4x4 matrix. See {@link #FLIP_ATLAS}.
+     * True when the backend reports GL-style {@code [-1,1]} clip depth.
      *
-     * <p>Deliberately a bare negation rather than a mirror about the viewport
-     * centre: vanilla's sprite-fill projection is already centred, so negating its
-     * Y row reflects in place. (A {@code row3 - row1} form looks more principled but
-     * assumes a translation the ortho does not carry, and pushes the quads off the
-     * target — that variant produced an empty atlas too.)
-     *
-     * <p>Column-major, as in {@link #adjustProjection}: row r of column col is at
-     * index {@code col*4+r}.
+     * <p>Cached because {@link BgfxNative#homogeneousDepth()} is a native
+     * {@code bgfx_get_caps} call plus a segment reinterpret, and the answer cannot
+     * change once the backend is initialised. Reading it per draw, for every
+     * {@code ProjMat}, was a downcall on the hot path for a constant.
      */
-    private static byte[] negateYRow(byte[] block, int off) {
-        float[] m = new float[16];
-        java.nio.ByteBuffer.wrap(block, off, 64)
-                .order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(m);
-        for (int col = 0; col < 4; col++) {
-            m[col * 4 + 1] = -m[col * 4 + 1];
-        }
-        byte[] out = new byte[64];
-        java.nio.ByteBuffer.wrap(out).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                .asFloatBuffer().put(m);
-        return out;
-    }
+    private static final boolean HOMOGENEOUS_DEPTH = BgfxNative.homogeneousDepth();
+
+    /** Scratch for {@link #adjustProjection}; one per pass, reused every draw. */
+    private final byte[] projectionBytes = new byte[64];
 
     private void submit() {
-        // Bind this pass's target (offscreen texture frame buffer, or the
-        // backbuffer) and size the view to the target's pixels. bgfx only binds a
-        // view's framebuffer and rect when they are set; a view with no framebuffer
-        // set submits into nothing (draws still count, nothing rasterises).
-        // 0xffff selects the backbuffer.
-        BgfxNative.setViewFrameBuffer(view, frameBufferHandle);
-        BgfxNative.setViewRect(view, 0, 0, targetWidth, targetHeight);
+        // Only the submit itself is per-draw.
+        //
+        // This used to re-send setViewFrameBuffer, setViewRect and setViewMode
+        // before every single draw. All three are persistent per-view state that
+        // bgfx evaluates when it executes the view at bgfx_frame, not when they are
+        // called — and all three are fixed for the life of this pass (view,
+        // frameBufferHandle, targetWidth/Height are final). close() sets them once,
+        // before the frame ends, which is the only place they need to be set.
+        //
+        // At 686 draws a frame that was 2058 redundant foreign calls per frame for
+        // state that never changed between them. bgfx snapshots the state into the
+        // draw record at submit, and the view's framebuffer/rect/mode are read when
+        // the view runs, so nothing is lost by hoisting them.
+        //
         // BGFX_DISCARD_ALL is load-bearing: bgfx only clears its per-draw uniform
         // set (and bindings, streams) when the submit flags include
         // BGFX_DISCARD_STATE. Passing 0 leaves the sampler uniform that
@@ -1014,10 +1550,35 @@ public final class BgfxRenderPass implements RenderPass {
         BgfxNative.submit(view, program.handle(), 0, DISCARD_ALL);
     }
 
-    /** Packs a vanilla sampler into bgfx's {@code BGFX_SAMPLER_*} flag bits. */
-    private static int samplerFlags(GpuSampler sampler) {
-        if (!(sampler instanceof BgfxSampler s)) return 0;
-        return s.bgfxFlags();
+    /**
+     * Packs a vanilla sampler into bgfx's {@code BGFX_SAMPLER_*} flag bits.
+     *
+     * <p>A null sampler is NOT "use the defaults", and returning 0 for it is a
+     * rendering bug. bgfx's all-zero sampler means {@code U/V = repeat} and
+     * {@code min/mag/mip = linear}, and {@code bgfx_set_texture}'s flags REPLACE the
+     * flags the texture was created with rather than merging with them
+     * ({@code Binding::setTexture} in bgfx_p.h copies {@code _flags} straight into
+     * the bind). So passing 0 silently overrides the clamp/point flags the texture
+     * was created with.
+     *
+     * <p>Vanilla relies on the opposite, and it is not a mistake on its part: in GL
+     * the filtering and wrap mode are properties of the TEXTURE OBJECT, set once at
+     * creation ({@code glTexParameteri}), so a draw that binds a texture without
+     * naming a sampler still samples it with the texture's own state. Vanilla's GL
+     * backend even drops the binding entirely for a null sampler. bgfx has no
+     * texture-object sampler state, so the equivalent of "the texture's own state"
+     * is the texture's creation flags — which for our atlases are CLAMP + POINT.
+     *
+     * <p>Falling back to zero instead is visible as exactly what a linear+repeat
+     * sample of a sprite atlas produces: a blurrier icon (linear minification pulls
+     * in the transparent padding around each tile) and a dark fringe on the tile
+     * corners (repeat wrap reaches across to the opposite edge of the atlas, which
+     * is transparent black there).
+     */
+    private static int samplerFlags(GpuSampler sampler, BgfxTexture texture) {
+        if (sampler instanceof BgfxSampler s) return s.bgfxFlags();
+        // No sampler named: reproduce the texture's own creation state.
+        return texture == null ? 0 : texture.samplerFlags();
     }
 
     // ---------------------------------------------------------------- lifecycle
@@ -1027,12 +1588,26 @@ public final class BgfxRenderPass implements RenderPass {
         if (closed) return;
         closed = true;
 
-        // A clear with no draw still has to be executed: bgfx evaluates a view's
-        // clear when the view runs at bgfx_frame, and skips a view that was never
-        // touched. Touching it here is what guarantees the target is cleared even
-        // on frames that issue no draw, so the two swapchain buffers cannot
-        // alternate between stale images — and, for an offscreen target, so the
-        // texture is cleared before the main pass samples it.
+        // Tally what reached the item atlas this frame; reported by BgfxContext once
+        // per frame. See ITEM_ATLAS_PASSES_THIS_FRAME for why this is the number
+        // that matters.
+        if (isItemAtlasTarget()) {
+            ITEM_ATLAS_PASSES_THIS_FRAME.incrementAndGet();
+            ITEM_ATLAS_DRAWS_THIS_FRAME.addAndGet(drawsSubmitted);
+        }
+
+        // bgfx's per-view clear, rect and framebuffer are persistent state, not
+        // per-frame: View::reset() — the only thing that writes BGFX_CLEAR_NONE —
+        // is called once from bgfx_init and never again, and bgfx_set_view_clear
+        // mutates m_view[id] in place without marking the view used. Our offscreen
+        // view ids come from a counter that restarts every frame, so an id is
+        // routinely reused by a different pass next frame still carrying the
+        // previous occupant's clear and framebuffer.
+        //
+        // So every pass states all three explicitly rather than trusting a
+        // default, and a pass with no draws is touched so its clear still runs:
+        // bgfx skips a view that was never marked used, and a clear that never
+        // runs is a target left holding the previous frame's contents.
         int clearFlags = 0;
         int colour = 0;
         float depth = 1.0f;
@@ -1049,19 +1624,34 @@ public final class BgfxRenderPass implements RenderPass {
             clearFlags |= BgfxNative.CLEAR_DEPTH;
             depth = (float) clearDepth.getAsDouble();
         }
-        if (Boolean.getBoolean("thermite.forceClear") && view == BgfxContext.VIEW_MAIN) {
+        // Configure this view's rect and framebuffer unconditionally, before the
+        // clear: bgfx stores all three per view and evaluates them at frame time.
+        // These are also the ONLY places they are set now — submit() used to re-send
+        // them before every draw, which was 2058 redundant foreign calls a frame for
+        // state that is fixed for the life of the pass.
+        BgfxNative.setViewFrameBuffer(view, frameBufferHandle);
+        BgfxNative.setViewRect(view, 0, 0, targetWidth, targetHeight);
+        // Preserve submission order within the view. Every vanilla render pass
+        // (sky, celestial, stars, opaque terrain, translucent water, entities) is
+        // multiplexed into the same bgfx view, and bgfx's default view mode sorts
+        // the whole view's draws by program id rather than submission order. That
+        // reorders the frame relative to vanilla's own sequencing: the sky's
+        // celestial quads draw after the terrain that should occlude them (so the
+        // sun shows through blocks and below the horizon), and water (a lower
+        // program id than cutout terrain) draws before the terrain it should blend
+        // over. Sequential mode makes bgfx honour the submit order, which is exactly
+        // the order vanilla recorded the passes in. Set here, once per view, before
+        // the frame is ended — bgfx reads it when it executes the view.
+        BgfxNative.setViewMode(view, BgfxNative.VIEW_MODE_SEQUENTIAL);
+
+        boolean main = view == BgfxContext.VIEW_MAIN;
+        if (DEBUG_FORCE_CLEAR && main) {
             // Diagnostic: paint the backbuffer opaque white to prove the
             // present/composite path works and to check the output range.
-            BgfxNative.setViewFrameBuffer(view, frameBufferHandle);
-            BgfxNative.setViewRect(view, 0, 0, targetWidth, targetHeight);
             BgfxNative.setViewClear(view,
                     BgfxNative.CLEAR_COLOR | BgfxNative.CLEAR_DEPTH,
                     rgbaOf(0xFFFFFFFF), 1.0f, 0);
-        } else if (clearFlags != 0) {
-            // Configure this view's own rect/framebuffer before setting its clear:
-            // bgfx stores the clear per view, evaluated at frame time.
-            BgfxNative.setViewFrameBuffer(view, frameBufferHandle);
-            BgfxNative.setViewRect(view, 0, 0, targetWidth, targetHeight);
+        } else if (clearFlags != 0 || !main) {
             // The backbuffer must be cleared to an OPAQUE colour. Vanilla clears
             // its Main/Color target to transparent (0x00000000) and fills it with
             // GUI draws that do not write alpha (isWriteAlpha is false for every
@@ -1072,12 +1662,143 @@ public final class BgfxRenderPass implements RenderPass {
             // the colour channels hold the image. Forcing alpha to 1 on the
             // backbuffer clear makes the presented surface opaque, matching GL.
             int bgfxColour = rgbaOf(colour);
-            if (view == BgfxContext.VIEW_MAIN) {
+            if (main) {
                 bgfxColour |= 0xff;
             }
+            // Written even when this pass declares no clear. clearFlags is 0 then,
+            // i.e. BGFX_CLEAR_NONE, which is exactly what a clear-less pass wants —
+            // but it has to be stated, because the view id may still be armed with
+            // another pass's clear from an earlier frame (see the note above). Left
+            // armed, that clear fires at view start and wipes this target; for the
+            // item atlas's clear-less fill passes that erases the icons they had
+            // just rasterised, one frame later.
+            //
+            // Only for offscreen views, which get a fresh id from the per-frame
+            // counter and therefore inherit a foreign clear. VIEW_MAIN is a fixed
+            // id shared by every main-target pass in the frame (the world pass
+            // sets the sky/depth clear, the GUI pass that follows declares none),
+            // so its clear is a frame-level decision and must not be overwritten
+            // by a later clear-less pass — that would cancel the world's clear.
             BgfxNative.setViewClear(view, clearFlags, bgfxColour, depth, 0);
-        } else {
+            // Count the clears that land on the item atlas. This is the only
+            // place one can be requested, so the count is authoritative. A single
+            // clearing pass makes the whole target's contents depend on whether it
+            // executes before or after the fills, and views run in ascending id
+            // order — a clear at a higher id runs LAST and erases every icon drawn
+            // by the lower-id fill passes of the same frame.
+            if ((clearFlags & BgfxNative.CLEAR_COLOR) != 0 && isItemAtlasTarget()) {
+                ITEM_ATLAS_CLEARS_THIS_FRAME.incrementAndGet();
+            }
+            // A pass that is NOT aimed at the item atlas but binds the same bgfx
+            // frame buffer still clears the atlas: the frame buffer decides where
+            // pixels land, not the label on the colour view. bgfx recycles
+            // frame-buffer indices on destroy, so two live textures can in
+            // principle hold the same index. Without this check a wipe through
+            // that window would be completely invisible: the clear is attributed
+            // to the other target and the item atlas simply loses its contents
+            // between two readbacks.
+            //
+            // This check was briefly believed to have fired for real, but it never
+            // did. The "no atlas frame buffer" sentinel was 0xffff, which is the
+            // handle every backbuffer-targeting pass carries, so every main-target
+            // pass compared equal and this branch reported a shared-frame-buffer
+            // wipe on all of them. See BgfxTexture.NO_FRAMEBUFFER. The actual
+            // wipe was a per-slot clear applied to the whole texture, and it came
+            // from ItemRenderer through CommandEncoder, not from a stray pass.
+            if ((clearFlags & BgfxNative.CLEAR_COLOR) != 0
+                    && !isItemAtlasTarget()
+                    && frameBufferHandle == BgfxTexture.itemsAtlasFramebuffer) {
+                ITEM_ATLAS_CLEARS_THIS_FRAME.incrementAndGet();
+                // Once per (label, target) so a per-frame clear cannot flood.
+                if (ITEM_ATLAS_SHARED_FB_LOGGED.add(
+                        safeLabel(label) + "|" + labelOf(colorAttachment))) {
+                    LOG.info("ITEM-ATLAS WIPED VIA SHARED FB (clear): pass '{}' frame={} "
+                                    + "view={} fb=0x{} target='{}' clear=0x{} -- this frame "
+                                    + "buffer is the item atlas's, so this clear erases "
+                                    + "every icon",
+                            safeLabel(label), BgfxContext.framesPresented(), view,
+                            Integer.toHexString(frameBufferHandle), labelOf(colorAttachment),
+                            clearFlags);
+                }
+            }
+        }
+
+        // Same collision, reached by DRAWS rather than by a clear.
+        //
+        // Kept as a guard, not as an explanation: this branch never fired for the
+        // icon bug. The atlas losing its contents without any clear being declared
+        // is a real failure mode — a foreign pass renders over the target and every
+        // draw still reports success — so it is worth detecting. It is not what
+        // happened here. See the note above: the sentinel was the backbuffer's
+        // handle, so these lines were false positives, and the wipe was a
+        // per-slot clear applied to the whole atlas.
+        if (!isItemAtlasTarget()
+                && drawsSubmitted > 0
+                && frameBufferHandle == BgfxTexture.itemsAtlasFramebuffer
+                && ITEM_ATLAS_SHARED_FB_LOGGED.add(
+                        "draw|" + safeLabel(label) + "|" + labelOf(colorAttachment))) {
+            LOG.info("ITEM-ATLAS OVERDRAWN VIA SHARED FB: pass '{}' frame={} view={} "
+                            + "fb=0x{} target='{}' draws={} {}x{} -- this frame buffer is the "
+                            + "item atlas's, so these draws paint over every icon",
+                    safeLabel(label), BgfxContext.framesPresented(), view,
+                    Integer.toHexString(frameBufferHandle), labelOf(colorAttachment),
+                    drawsSubmitted, targetWidth, targetHeight);
+        }
+
+        // A view with no draws is skipped at bgfx_frame, so its clear would never
+        // run. Touch it to guarantee the clear lands — for the backbuffer this
+        // stops the two swapchain images alternating between stale frames, and for
+        // an offscreen target it clears the texture before the main pass samples
+        // it. Skipped when draws exist: the submits already marked the view used,
+        // and touching would discard the pending encoder state for nothing.
+        if (drawsSubmitted == 0) {
             BgfxNative.touch(view);
+        }
+
+        // Always-on, once per pass label: how many draws actually reached the item
+        // render target. This is the one number that separates "the atlas is never
+        // filled" from "it is filled and then lost", which look identical on screen
+        // (no icons) but need opposite fixes. Cheap: one line per distinct label.
+        if (DEBUG_ITEMS_TRACE && isItemAtlasTarget()) {
+            // Keyed on the texture handle as well as the label. The atlas is
+            // destroyed and recreated at a larger size, keeping the label, so a
+            // label-only key reported the 512x512 generation and then silently
+            // suppressed the 1024x1024 one — the generation where icons vanish.
+            int targetTex = textureHandleOf(colorAttachment);
+            String key = safeLabel(label) + "|tex=" + Integer.toHexString(targetTex)
+                    + "|submitted=" + (drawsSubmitted > 0);
+            if (ITEMS_PASS_REPORTED.add(key)) {
+                // tex= is the texture the icons are written INTO; the sampler trace
+                // in bindTextures prints handle=, the texture they are read FROM.
+                // Those must be equal, and fb= cannot show it: a frame buffer handle
+                // and a texture handle are different namespaces, and bgfx recycles
+                // both indexes independently.
+                LOG.info("item-atlas pass '{}' frame={} view={} fb=0x{} tex=0x{} {}x{} "
+                                + "submitted={} dropped={} clear=0x{}",
+                        safeLabel(label), BgfxContext.framesPresented(), view,
+                        Integer.toHexString(frameBufferHandle),
+                        Integer.toHexString(targetTex), targetWidth, targetHeight,
+                        drawsSubmitted, drawsDropped, clearFlags);
+            }
+        }
+
+        // Periodic per-frame summary of the GUI pass, when tracing.
+        //
+        // "The icons appear on the first frame and are gone afterwards" has two
+        // indistinguishable causes from a screenshot: the GUI stops EMITTING the
+        // item quads, or it emits them and they sample empty atlas. The draw count
+        // and the sampled texture set separate those, and they are only visible
+        // per frame — a once-per-label log shows the first frame, which is exactly
+        // the frame that still works.
+        if (DEBUG_ITEMS_TRACE && view == BgfxContext.VIEW_MAIN
+                && isGuiPass()) {
+            long f = BgfxContext.framesPresented();
+            if (f != lastGuiSummaryFrame) {
+                lastGuiSummaryFrame = f;
+                LOG.info("gui pass '{}' frame={} draws={} dropped={} itemsAtlasSampled={}",
+                        safeLabel(label), f, drawsSubmitted, drawsDropped,
+                        sampledItemAtlas);
+            }
         }
 
         if (tracing()) {

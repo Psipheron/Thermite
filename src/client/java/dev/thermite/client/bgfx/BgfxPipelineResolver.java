@@ -123,8 +123,16 @@ public final class BgfxPipelineResolver {
      * {@code bgfx_set_uniform} count. {@code blockOffset} is where the datum sits
      * inside the per-block std140 slice vanilla passes, <em>not</em> inside the
      * merged struct.
+     *
+     * <p>{@code name} is carried here rather than recovered by a reverse lookup at
+     * bind time. The bind loop needs the member's name to special-case
+     * {@code ProjMat} and {@code UseRgss}, and looking it up by scanning
+     * {@code uniformSlots()} for the matching slot made each bound member O(n) in
+     * the block's member count — quadratic, on a path that runs per member of
+     * every block of every draw.
      */
-    public record UniformSlot(int handle, int kind, int blockOffset, String block) {
+    public record UniformSlot(int handle, int kind, int blockOffset, String block,
+                              String name) {
         /**
          * Bytes to read from the vanilla block for this member.
          *
@@ -173,6 +181,54 @@ public final class BgfxPipelineResolver {
     /** Shader cache key to resolved program; one program serves every pipeline sharing it. */
     private static final Map<String, Program> PROGRAMS = new ConcurrentHashMap<>();
 
+    /**
+     * {@code RenderPipeline} instance to the cache key computed from it.
+     *
+     * <p>Computing that key is not free: {@link #cacheKey(RenderPipeline)} reads
+     * {@code ShaderDefines} reflectively, which clones the declaring class's whole
+     * {@code Field[]} on every call, then sorts and joins. {@code resolve} is
+     * called from {@code setPipeline}, which vanilla invokes per <em>draw</em> — so
+     * the key was being rebuilt hundreds of times per frame even on a cache hit.
+     * Measured with JFR over 49 s: 75% of all sampled allocation, 62.6 GB of a
+     * 83.4 GB sample total, attributed to {@code BgfxPipelineResolver.cacheKey},
+     * with the stack rooted at
+     * {@code Class.getDeclaredFields -> Class.copyFields -> Field.copy}. That
+     * allocation rate is what filled the heap and drove the run to
+     * {@code OutOfMemoryError} in under three minutes.
+     *
+     * <p>Keyed by instance, not by value, and that is deliberate:
+     * {@link RenderPipeline} does not override {@code equals}/{@code hashCode}, so
+     * {@code WeakHashMap} is identity-keyed here while still letting a pipeline
+     * that is ever dropped be collected. Vanilla's pipelines are static finals, so
+     * in practice this map settles at the number of declared pipelines and stops
+     * growing.
+     */
+    private static final Map<RenderPipeline, String[]> KEY_CACHE =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /**
+     * Cache key for a pipeline, memoised per instance.
+     *
+     * <p>See {@link #KEY_CACHE} for why this exists. The two array slots hold the
+     * unflipped and flipped keys, because {@code resolve} is called with both for
+     * the same pipeline (a pipeline drawn to the backbuffer and the same one drawn
+     * into a sampled target) and each would otherwise rebuild the string.
+     */
+    private static String cachedKey(RenderPipeline pipeline, boolean flipY) {
+        int slot = flipY ? 1 : 0;
+        String[] keys = KEY_CACHE.get(pipeline);
+        if (keys != null) {
+            String hit = keys[slot];
+            if (hit != null) return hit;
+        } else {
+            keys = new String[2];
+            KEY_CACHE.put(pipeline, keys);
+        }
+        String key = cacheKey(pipeline) + (flipY ? "|flipy" : "");
+        keys[slot] = key;
+        return key;
+    }
+
     private static Boolean available;
     private static int failures;
 
@@ -204,21 +260,46 @@ public final class BgfxPipelineResolver {
      * @return null when the artifacts are missing or the shader was rejected
      */
     public static Program resolve(RenderPipeline pipeline) {
+        return resolve(pipeline, false);
+    }
+
+    /**
+     * Resolves a program, optionally the clip-space-Y-negated vertex variant.
+     *
+     * <p>The flipped variant is what a pass renders with when its target is a
+     * sampled texture: Metal puts {@code y_ndc = +1} at storage row 0 while
+     * vanilla's shaders assume OpenGL's bottom-up layout, so a target's rows come
+     * out inverted relative to what every vanilla sampler expects. Negating clip
+     * Y at the vertex stage restores the orientation for the producer, which is
+     * the only side we control — the consumers are vanilla's own shaders and
+     * cannot be changed without forking the whole shader corpus. See
+     * {@code GlslPrep#flipClipY}.
+     *
+     * <p>Both variants are separate artifacts and separate bgfx programs, so a
+     * pipeline drawn to the backbuffer and to a render target does not thrash a
+     * single cache slot. The unflipped program is unaffected, which keeps the
+     * presented image identical.
+     */
+    public static Program resolve(RenderPipeline pipeline, boolean flipY) {
         if (!isAvailable()) return null;
 
-        String key = cacheKey(pipeline);
+        String key = cachedKey(pipeline, flipY);
         Program cached = PROGRAMS.get(key);
         if (cached != null) return cached.handle == 0 ? null : cached;
 
-        Program program = build(pipeline, key);
+        Program program = build(pipeline, key, flipY);
         PROGRAMS.put(key, program);
         return program.handle == 0 ? null : program;
     }
 
     private static Program build(RenderPipeline pipeline, String key) {
+        return build(pipeline, key, false);
+    }
+
+    private static Program build(RenderPipeline pipeline, String key, boolean flipY) {
         try {
             String vshKey = cacheKey(pipeline.getVertexShader().toString(),
-                    pipeline.getShaderDefines(), true);
+                    pipeline.getShaderDefines(), true, flipY);
             String fshKey = cacheKey(pipeline.getFragmentShader().toString(),
                     pipeline.getShaderDefines(), false);
 
@@ -331,12 +412,27 @@ public final class BgfxPipelineResolver {
         return m.find() ? Integer.parseInt(m.group(1)) : 0;
     }
 
-    /** Groups merged-block members by the block they were declared in. */
+    /**
+     * Groups merged-block members by the block they were declared in.
+     *
+     * <p>Sorted by {@code blockOffset} here, once per program, rather than per
+     * draw. The bind loop must emit members in ascending offset order (a scalar's
+     * {@code set_uniform} overshoots into the members that follow it, so the later
+     * writes have to happen last), and doing that sort at bind time meant a fresh
+     * {@code ArrayList} copy and a comparator sort for every block of every draw —
+     * 686 draws a frame, each expanding several blocks.
+     *
+     * <p>The returned lists are shared, so they must be treated as immutable. Bind
+     * only iterates them.
+     */
     private static Map<String, List<UniformSlot>> groupByBlock(
             Map<String, UniformSlot> slots) {
         Map<String, List<UniformSlot>> out = new LinkedHashMap<>();
         for (Map.Entry<String, UniformSlot> e : slots.entrySet()) {
             out.computeIfAbsent(e.getValue().block(), k -> new ArrayList<>()).add(e.getValue());
+        }
+        for (List<UniformSlot> members : out.values()) {
+            members.sort(java.util.Comparator.comparingInt(UniformSlot::blockOffset));
         }
         return out;
     }
@@ -357,12 +453,14 @@ public final class BgfxPipelineResolver {
      * Reads the {@code .layoutbin} sidecar for a program's two stages and turns
      * each {@code _mtl_u} member into a live bgfx uniform handle.
      *
-     * <p>The uniform block members are read from the vertex shader's sidecar
-     * (uniform blocks are declared on both stages with the same layout, so either
-     * works). The sampler map is the <em>union</em> of both stages: a sampler is
-     * frequently declared only in the fragment shader (every {@code core/*.fsh}
-     * that samples a texture), so reading just the vertex sidecar would leave the
-     * runtime with no {@code [[texture(N)]]} for the names vanilla binds.
+     * <p>Both stages' member tables are merged. A uniform block is not required to
+     * be declared in both shaders — the lightmap declares an empty vertex block and
+     * the whole {@code LightmapInfo} block on the fragment stage — so reading only
+     * one stage silently yields fewer slots than the program needs. The sampler map
+     * is likewise the <em>union</em> of both stages: a sampler is frequently
+     * declared only in the fragment shader (every {@code core/*.fsh} that samples a
+     * texture), so reading just the vertex sidecar would leave the runtime with no
+     * {@code [[texture(N)]]} for the names vanilla binds.
      *
      * <p>Format is defined in {@code Prewarm#renderLayoutBin}: u32 block bytes,
      * u16 member count, then (nameLen, name, kind, blockOffset, blockLen, block)
@@ -386,61 +484,42 @@ public final class BgfxPipelineResolver {
         // "<hash>.layoutbin" silently finds nothing and every uniform stays zero,
         // which renders as invisible geometry rather than as an error.
         byte[] raw = loadFile(vshKey + ".bin.layoutbin");
-        if (raw == null) {
+        byte[] fragRaw = fshKey.equals(vshKey) ? raw : loadFile(fshKey + ".bin.layoutbin");
+        if (raw == null && fragRaw == null) {
             LOG.warn("no uniform layout for {}; uniforms will not bind", vshKey);
             return new UniformLayout(Map.of(), 0, Map.of(), Map.of());
         }
-        java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(raw).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-        int blockBytes = b.getInt();
-        int count = b.getShort() & 0xffff;
-        Map<String, UniformSlot> slots = new HashMap<>(count * 2);
-        for (int i = 0; i < count; i++) {
-            int nameLen = b.getShort() & 0xffff;
-            byte[] nameBytes = new byte[nameLen];
-            b.get(nameBytes);
-            String name = new String(nameBytes, StandardCharsets.UTF_8);
-            int kind = b.get() & 0xff;
-            int blockOffset = b.getShort() & 0xffff;
-            int blockLen = b.getShort() & 0xffff;
-            byte[] blockBytes2 = new byte[blockLen];
-            b.get(blockBytes2);
-            String block = new String(blockBytes2, StandardCharsets.UTF_8);
-
-            // Kind 4 (integer-as-Vec4) does get a Vec4 handle. The std140 source
-            // bytes are int32s, but the MSL declares the slot as float (rewritten
-            // by ShaderCompiler.rewriteIntegerUniformMembers), so bgfx reflects
-            // it as Float/Float2/Float3/Float4 — depending on the post-rewrite
-            // width — and the patched Metal backend's uniform loop registers it
-            // as one vec4. bindUniforms reinterprets the int32 source bytes as
-            // float32s before bgfx_set_uniform so the bits are read back as the
-            // numeric value the shader expects (e.g. chunkX, chunkY, chunkZ).
-            int handle = BgfxNative.createUniform(name, bgfxType(kind), 1);
-            if (handle == 0xffff) {
-                LOG.error("bgfx_create_uniform rejected '{}' for {}", name, vshKey);
-                continue;
-            }
-            slots.put(name, new UniformSlot(handle, kind, blockOffset, block));
-        }
+        Map<String, UniformSlot> slots = new HashMap<>();
         Map<String, Integer> samplerStages = new LinkedHashMap<>();
-        readSamplerStages(b, samplerStages);
-        // Merge the fragment stage's samplers, which is where most of them live.
-        if (!fshKey.equals(vshKey)) {
-            byte[] frag = loadFile(fshKey + ".bin.layoutbin");
-            if (frag != null) {
-                java.nio.ByteBuffer fb =
-                        java.nio.ByteBuffer.wrap(frag).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-                fb.getInt();
-                int mcount = fb.getShort() & 0xffff;
-                for (int i = 0; i < mcount; i++) {
-                    int nl = fb.getShort() & 0xffff;
-                    fb.position(fb.position() + nl);
-                    fb.get();                       // kind
-                    fb.getShort();                   // blockOffset
-                    int bl = fb.getShort() & 0xffff;
-                    fb.position(fb.position() + bl);
-                }
-                readSamplerStages(fb, samplerStages);
-            }
+        int blockBytes = 0;
+
+        // Both stages must be scanned for `_mtl_u` members, not just the vertex
+        // stage. A uniform block is not required to be declared in both shaders:
+        // `minecraft:pipeline/lightmap` has an empty vertex `_mtl_u` and puts the
+        // whole `LightmapInfo` block in the fragment stage. Reading only the
+        // vertex sidecar gave that program `slots=0`, so AmbientLightFactor,
+        // SkyFactor, BlockFactor and the light colours all arrived as zero and
+        // the fragment collapsed to a flat ~0.03 grey. Terrain multiplies its
+        // block texture by that lightmap sample, so every lit surface drew black
+        // while the HUD (which samples no lightmap) stayed correct. The native
+        // side already handles this: processArguments walks `_mtl_u` in each
+        // stage independently and keeps a separate constant buffer per stage, so
+        // a fragment-only member binds exactly like a vertex one — it just needed
+        // a handle created here.
+        if (raw != null) {
+            java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(raw)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            blockBytes = Math.max(blockBytes, readMembers(b, slots, vshKey));
+            readSamplerStages(b, samplerStages);
+        }
+        // The fragment stage contributes both the members and most of the
+        // samplers: a sampler is frequently declared only in the fragment shader
+        // (every core/*.fsh that samples a texture).
+        if (fragRaw != null) {
+            java.nio.ByteBuffer fb = java.nio.ByteBuffer.wrap(fragRaw)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            blockBytes = Math.max(blockBytes, readMembers(fb, slots, fshKey));
+            readSamplerStages(fb, samplerStages);
         }
 
         Map<String, Integer> samplerHandles = new LinkedHashMap<>();
@@ -453,6 +532,54 @@ public final class BgfxPipelineResolver {
             }
         }
         return new UniformLayout(slots, blockBytes, samplerStages, samplerHandles);
+    }
+
+    /**
+     * Reads one stage's {@code _mtl_u} member table into {@code slots}.
+     *
+     * <p>Parses the block-size/count header the caller has not consumed yet, then
+     * one {@code (nameLen, name, kind, blockOffset, blockLen, block)} record per
+     * member, leaving the buffer positioned at the sampler table. Members already
+     * present (a block declared identically in both stages) are merged
+     * {@code putIfAbsent}: the vertex copy wins, which is harmless because the two
+     * copies describe the same std140 layout and produce the same handle.
+     *
+     * @return the stage's declared uniform block size in bytes, 0 when it has none
+     */
+    private static int readMembers(java.nio.ByteBuffer b, Map<String, UniformSlot> slots,
+                                   String shaderKey) {
+        int blockBytes = b.getInt();
+        int count = b.getShort() & 0xffff;
+        for (int i = 0; i < count; i++) {
+            int nameLen = b.getShort() & 0xffff;
+            byte[] nameBytes = new byte[nameLen];
+            b.get(nameBytes);
+            String name = new String(nameBytes, StandardCharsets.UTF_8);
+            int kind = b.get() & 0xff;
+            int blockOffset = b.getShort() & 0xffff;
+            int blockLen = b.getShort() & 0xffff;
+            byte[] blockNameBytes = new byte[blockLen];
+            b.get(blockNameBytes);
+            String block = new String(blockNameBytes, StandardCharsets.UTF_8);
+
+            if (slots.containsKey(name)) continue;
+
+            // Kind 4 (integer-as-Vec4) does get a Vec4 handle. The std140 source
+            // bytes are int32s, but the MSL declares the slot as float (rewritten
+            // by ShaderCompiler.rewriteIntegerUniformMembers), so bgfx reflects
+            // it as Float/Float2/Float3/Float4 — depending on the post-rewrite
+            // width — and the patched Metal backend's uniform loop registers it
+            // as one vec4. bindUniforms reinterprets the int32 source bytes as
+            // float32s before bgfx_set_uniform so the bits are read back as the
+            // numeric value the shader expects (e.g. chunkX, chunkY, chunkZ).
+            int handle = BgfxNative.createUniform(name, bgfxType(kind), 1);
+            if (handle == 0xffff) {
+                LOG.error("bgfx_create_uniform rejected '{}' for {}", name, shaderKey);
+                continue;
+            }
+            slots.put(name, new UniformSlot(handle, kind, blockOffset, block, name));
+        }
+        return blockBytes;
     }
 
     /** Reads the sampler table (the tail of a sidecar) into {@code out}. */
@@ -501,11 +628,25 @@ public final class BgfxPipelineResolver {
     }
 
     private static String cacheKey(String shaderId, Object shaderDefines, boolean vertex) {
+        return cacheKey(shaderId, shaderDefines, vertex, false);
+    }
+
+    /**
+     * Artifact file stem for one stage, mirroring {@code Prewarm#cacheFile}.
+     *
+     * <p>The flip suffix is appended to the <em>label</em> before hashing, because
+     * the prewarm hashes {@code label|defines|version} and the flipped artifact's
+     * label is {@code <name>.v.flipy}. Appending to the hash instead would compute
+     * a key that exists in neither.
+     */
+    private static String cacheKey(String shaderId, Object shaderDefines, boolean vertex,
+                                   boolean flipY) {
         String name = shaderId.substring(shaderId.lastIndexOf('/') + 1);
         List<String> d = definesOf(shaderDefines);
         String label = name
                 + (d.isEmpty() ? "" : "_" + String.join("_", d))
-                + (vertex ? ".v" : ".f");
+                + (vertex ? ".v" : ".f")
+                + (flipY ? ".flipy" : "");
         return sha(label + "|" + d + "|v" + CACHE_FORMAT);
     }
 

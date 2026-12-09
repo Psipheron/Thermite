@@ -42,6 +42,19 @@ import java.nio.ByteBuffer;
  * the final contents. {@link #lastUsedFrame} detects that case and allocates a
  * fresh buffer instead of updating, which restores ordering.
  *
+ * <p>The window for arena-backed vertices is {@code FRAMES_IN_FLIGHT} (3), matching
+ * {@link ChunkVertexArena}: a range whose buffer is rebuilt while a recorded draw
+ * can still reference it is released and re-taken rather than overwritten in place.
+ * Getting this wrong is invisible from the API — the draw is submitted and simply
+ * rasterises another mesh's vertices, which is why geometry appeared displaced,
+ * skewed or rotated, and why anything rebuilt every frame (entities, F3+B hitbox
+ * lines) never drew correctly.
+ *
+ * <p>Owned buffers (index buffers, uniform rings) still use a one-frame window.
+ * They are rewritten repeatedly — translucent sections re-sort their index buffer as
+ * the camera moves — so deferring by three frames would allocate a fresh Metal
+ * buffer per section per frame, a cost that has not been measured.
+ *
  * <h2>Handle sentinel</h2>
  *
  * <p>Invalid is {@link BgfxNative#INVALID_HANDLE} ({@code 0xFFFF}), never 0.
@@ -50,6 +63,22 @@ import java.nio.ByteBuffer;
 public final class BgfxBuffer extends GpuBuffer {
 
     private static final Logger LOG = LoggerFactory.getLogger("thermite/buffer");
+
+    /**
+     * Live/created/closed counts, so a leak is visible without a profiler.
+     *
+     * <p>The question these answer is whether vanilla ever closes the buffers it
+     * creates. A buffer that is created and never closed holds its arena range
+     * forever, because {@code close()} is the only path that calls
+     * {@code freeArenaRange}. If {@code created} climbs while {@code closed} stays
+     * flat, the arena is being filled with abandoned geometry and will eventually
+     * refuse every allocation — which presents as a whole class of draws vanishing
+     * at once rather than one mesh misrendering.
+     */
+    static final java.util.concurrent.atomic.AtomicLong CREATED =
+            new java.util.concurrent.atomic.AtomicLong();
+    static final java.util.concurrent.atomic.AtomicLong CLOSED =
+            new java.util.concurrent.atomic.AtomicLong();
 
     /** True for buffers whose geometry is chunk vertex data. */
     private final boolean arenaBacked;
@@ -61,6 +90,21 @@ public final class BgfxBuffer extends GpuBuffer {
 
     /** Arena range, null for handle-backed buffers. */
     private ChunkVertexArena.Range range;
+
+    /**
+     * The {@code range} this buffer used {@code 1..n} frames ago.
+     *
+     * <p>Only used by buffers that are rebuilt every frame — inventory and hand
+     * item models, entity meshes. See {@link #uploadVertex} for why a rotating
+     * ring of {@link ChunkVertexArena#framesInFlight()} ranges is what keeps those
+     * from consuming fresh arena space on every frame.
+     *
+     * <p>Each slot is (range, frame it was superseded). A slot may only be reused
+     * once that frame has aged past the in-flight window.
+     */
+    private ChunkVertexArena.Range[] retired;
+    private long[] retiredFrame;
+    private int retiredNext;
 
     /** True when {@link #handle} is an index buffer; false for vertex / arena. */
     boolean isIndex;
@@ -92,6 +136,7 @@ public final class BgfxBuffer extends GpuBuffer {
         // once. These must come from the arena or the bgfx pool overflows.
         this.arenaBacked = (usage & USAGE_VERTEX) != 0;
         this.staging = allocateStaging(initial, size);
+        CREATED.incrementAndGet();
     }
 
     /**
@@ -109,12 +154,42 @@ public final class BgfxBuffer extends GpuBuffer {
      * <p>{@code duplicate()}/{@code slice()} reset the order to BIG_ENDIAN
      * regardless of the parent, so it is re-applied after every duplicate — here
      * and again in {@code BgfxCommandEncoder.mapBuffer}.
+     *
+     * <h2>The initial data is copied, never aliased</h2>
+     *
+     * <p>{@code duplicate()} is not enough when {@code initial} is vanilla's own
+     * buffer. Vanilla keeps ownership of the {@link ByteBuffer} it hands to
+     * {@code createBuffer} and frees it once the buffer is closed; a duplicate is
+     * only a second view of the same native memory, so it becomes a dangling
+     * pointer the moment vanilla releases it. Reading it afterwards faults inside
+     * {@code Unsafe.copyMemory}:
+     *
+     * <pre>
+     *   java.lang.InternalError: a fault occurred in an unsafe memory access operation
+     *     at java.nio.ByteBuffer.getArray
+     *     at BgfxBuffer.stagedBytes
+     *     at BgfxBuffer.uploadVertex
+     * </pre>
+     *
+     * <p>That is an intermittent crash rather than a deterministic one, because it
+     * needs vanilla to close the source buffer before this one is uploaded — which
+     * is why it survived several long runs. Copying severs the lifetime tie.
      */
     private static ByteBuffer allocateStaging(ByteBuffer initial, long size) {
-        return (initial != null
-                ? initial.duplicate()
-                : ByteBuffer.allocateDirect((int) Math.min(size, Integer.MAX_VALUE - 8)))
+        int capacity = (int) Math.min(size, Integer.MAX_VALUE - 8);
+        ByteBuffer staging = ByteBuffer.allocateDirect(Math.max(1, capacity))
                 .order(java.nio.ByteOrder.nativeOrder());
+        if (initial != null) {
+            // Copy from the start of the caller's buffer, matching the previous
+            // behaviour: stagedBytes() always reads from index 0 regardless of
+            // where the source's position happened to be.
+            ByteBuffer src = initial.duplicate();
+            src.clear();
+            src.limit(Math.min(capacity, src.capacity()));
+            staging.put(src);
+            staging.clear();
+        }
+        return staging;
     }
 
     /** True when geometry for this buffer lives in the shared chunk arena. */
@@ -185,26 +260,75 @@ public final class BgfxBuffer extends GpuBuffer {
                         + "(stride {})", bytes.length, layout != null ? layout.stride() : 0);
                 return;
             }
-            if (range == null) {
-                range = BgfxContext.chunkArena(layout).alloc(verts, layout);
-                if (range == null) {
-                    LOG.error("chunk arena refused {} vertices ({} live across {} slabs)",
-                            verts, BgfxContext.chunkArena(layout).liveVertices(),
-                            BgfxContext.chunkArena(layout).slabCount());
-                    return;
-                }
-                uploaded = true;
-            } else if (range.vertexCount() != verts) {
-                // The mesh was rebuilt at a different size. Release and take a new
-                // range; the old one is reused exactly only if the size recurs.
-                BgfxContext.chunkArena(layout).free(range);
-                range = BgfxContext.chunkArena(layout).alloc(verts, layout);
-                if (range == null) {
+            ChunkVertexArena arena = BgfxContext.chunkArena(layout);
+            // A range still referenced by an in-flight frame cannot be uploaded
+            // into: bgfx applies every resource update before it renders any view,
+            // so a draw that already names this (slab, startVertex) would read the
+            // new bytes.
+            //
+            // The naive handling — free the range and take a new one — is correct
+            // but unbounded, and that is what broke inventory item rendering. A
+            // buffer rebuilt every frame (every item model in the creative menu, and
+            // whatever the search field redraws) is *always* in flight, so it freed
+            // and reallocated on every single frame. Its old range then sat gated
+            // for FRAMES_IN_FLIGHT frames before it could be reused, so the arena
+            // took fresh space instead. Measured on the entity layout:
+            // 36 slabs / ~1.2 GB to hold 3,432 live vertices, `bump` 9,922 against
+            // `free` 600. Once `slabs` reached MAX_SLABS every item allocation
+            // returned null and the item draws were dropped — inventory and hand
+            // items vanished, while terrain (written once, never rebuilt) was
+            // untouched. That asymmetry is the signature of this bug.
+            //
+            // The fix is a small ring per buffer rather than a fresh range per
+            // write: a buffer that is rewritten every frame rotates through
+            // FRAMES_IN_FLIGHT ranges, which is exactly the depth the GPU needs, and
+            // then reuses them forever. Steady-state arena usage becomes
+            // FRAMES_IN_FLIGHT * sizeof(mesh) instead of growing without bound.
+            long frame = BgfxContext.framesPresented();
+            boolean inFlight = range != null
+                    && lastUsedFrame > frame - ChunkVertexArena.framesInFlight();
+            boolean wrongShape = range != null
+                    && (range.vertexCount() != verts || range.arena() != arena);
+            if (range == null || inFlight || wrongShape) {
+                ChunkVertexArena.Range reuse = null;
+                if (wrongShape) {
+                    // The mesh changed size, so neither the current range nor any
+                    // ring slot can serve it: they all carry the old vertex count.
+                    // Return the whole set and start over. This is the rare path —
+                    // a section or item whose geometry actually changed shape — so
+                    // paying a fresh allocation here is correct rather than costly.
+                    releaseRetired();
+                    BgfxContext.freeArenaRange(range);
+                    range = null;
                     uploaded = false;
-                    return;
+                } else if (inFlight) {
+                    reuse = takeRetired(verts, arena);
                 }
+                // Whatever range is still held here is superseded, so it has to be
+                // parked *before* a replacement is adopted — including when a ring
+                // slot already supplied one. Skipping that when `reuse != null` left
+                // the old range referenced by nothing at all: not retired (so no
+                // ring slot could hand it back) and not freed (so it never reached
+                // a free list). It simply leaked, one range per rewritten mesh per
+                // frame, which is the same linear `live` growth the retire() fix
+                // above addressed — just reached by the other branch.
+                if (range != null) {
+                    retire(range, frame);
+                    range = null;
+                    uploaded = false;
+                }
+                if (reuse == null) {
+                    reuse = arena.alloc(verts, layout);
+                    if (reuse == null) {
+                        LOG.error("chunk arena refused {} vertices ({} live across {} slabs)",
+                                verts, arena.liveVertices(), arena.slabCount());
+                        return;
+                    }
+                }
+                range = reuse;
+                uploaded = true;
             }
-            BgfxContext.chunkArena(layout).upload(range, bytes);
+            arena.upload(range, bytes);
             dirty = false;
             releaseStagingIfSafe();
             return;
@@ -232,6 +356,18 @@ public final class BgfxBuffer extends GpuBuffer {
     /** Creates or updates an owned (non-arena) bgfx buffer. */
     private void ensureHandle(boolean isIndex, VertexLayoutBuilder.VbLayout layout,
                               boolean index32, byte[] bytes) {
+        // A buffer already drawn this frame cannot be updated in place: bgfx applies
+        // all uploads before it renders any view, so both draws would read the final
+        // contents. Allocating a replacement restores the ordering.
+        //
+        // Note this is a one-frame window, not the FRAMES_IN_FLIGHT window the arena
+        // uses, and that is deliberate rather than an oversight. These buffers are
+        // rewritten repeatedly (translucent sections re-sort their index buffer as
+        // the camera moves), so deferring by three frames would allocate a fresh
+        // Metal buffer per section per frame — a real cost that has not been
+        // measured. Terrain geometry, which is where the tearing was observed, lives
+        // in ChunkVertexArena and is fixed there. Widening this window is a
+        // follow-up that needs a benchmark first.
         boolean alreadyDrawnThisFrame = lastUsedFrame == BgfxContext.framesPresented();
         boolean needFresh = !hasHandle() || alreadyDrawnThisFrame;
 
@@ -304,6 +440,86 @@ public final class BgfxBuffer extends GpuBuffer {
         return true;
     }
 
+    /**
+     * Parks a range until the frame it was superseded has drained.
+     *
+     * <p>A retired slot is not freed back to the arena: the whole point is that
+     * this buffer will want the same size again next frame, and returning it would
+     * put it behind the arena's own gating anyway. Holding it here keeps reuse
+     * local and bounds the ring at {@link ChunkVertexArena#framesInFlight()}.
+     */
+    private void retire(ChunkVertexArena.Range r, long frame) {
+        int slots = ChunkVertexArena.framesInFlight();
+        if (retired == null) {
+            retired = new ChunkVertexArena.Range[slots];
+            retiredFrame = new long[slots];
+            java.util.Arrays.fill(retiredFrame, Long.MIN_VALUE);
+        }
+        // Only park the range if a slot is free or has drained. Overwriting a
+        // still-gated slot would hand its memory to a later allocation while the
+        // GPU may still be reading it — the exact corruption this ring exists to
+        // prevent. If nothing is available the range goes back to the arena, which
+        // applies its own gating and keeps the ring's invariant intact.
+        long safeBefore = frame - ChunkVertexArena.framesInFlight();
+        int target = -1;
+        for (int i = 0; i < slots; i++) {
+            int idx = (retiredNext + i) % slots;
+            if (retired[idx] == null || retiredFrame[idx] <= safeBefore) {
+                target = idx;
+                break;
+            }
+        }
+        if (target < 0) {
+            BgfxContext.freeArenaRange(r);
+            return;
+        }
+        // Hand back whatever this slot was holding before taking it over.
+        //
+        // The slot is only reused once its range has drained, so that range is
+        // free to go back to the arena — but it has to actually be released.
+        // Dropping it on the floor (the previous behaviour) is an outright leak:
+        // the vertices stay counted in the arena's `live` and never appear on any
+        // free list, so no allocation can ever reach them again. A buffer whose
+        // mesh size jitters by even one vertex never matches its own ring slot in
+        // takeRetired, so it retires and reallocates every frame and leaks one
+        // range per frame. Measured on the entity arena: `live` grew perfectly
+        // linearly by one chunk section (~3166 vertices) per frame while `parked`
+        // stayed flat — the signature of ranges leaving the free lists entirely
+        // rather than fragmenting them.
+        ChunkVertexArena.Range evicted = retired[target];
+        retired[target] = r;
+        retiredFrame[target] = frame;
+        retiredNext = (target + 1) % slots;
+        if (evicted != null) BgfxContext.freeArenaRange(evicted);
+    }
+
+    /** Takes a drained retired range of exactly {@code verts}, or null. */
+    private ChunkVertexArena.Range takeRetired(int verts, ChunkVertexArena arena) {
+        if (retired == null) return null;
+        long safeBefore = BgfxContext.framesPresented() - ChunkVertexArena.framesInFlight();
+        for (int i = 0; i < retired.length; i++) {
+            ChunkVertexArena.Range r = retired[i];
+            if (r == null) continue;
+            if (retiredFrame[i] > safeBefore) continue;
+            if (r.vertexCount() != verts || r.arena() != arena) continue;
+            retired[i] = null;
+            return r;
+        }
+        return null;
+    }
+
+    /** Returns every retired range to its arena. */
+    private void releaseRetired() {
+        if (retired == null) return;
+        for (int i = 0; i < retired.length; i++) {
+            if (retired[i] != null) {
+                BgfxContext.freeArenaRange(retired[i]);
+                retired[i] = null;
+            }
+        }
+        retiredNext = 0;
+    }
+
     /** Destroys the owned handle or returns the arena range. */
     private void releaseHandle() {
         if (arenaBacked) {
@@ -344,7 +560,10 @@ public final class BgfxBuffer extends GpuBuffer {
      */
     boolean bindArenaVertex(int baseVertex, int vertexCount, VertexLayoutBuilder.VbLayout layout) {
         if (range == null) return false;
-        boolean ok = BgfxContext.chunkArena(layout).bind(0, range,
+        // Bind through the range's own arena rather than looking one up by layout:
+        // the range names the exact slab (and therefore the exact bgfx buffer) the
+        // bytes were uploaded into.
+        boolean ok = range.arena().bind(0, range,
                 range.startVertex() + Math.max(0, baseVertex), vertexCount);
         if (ok) markUsed();
         return ok;
@@ -367,6 +586,16 @@ public final class BgfxBuffer extends GpuBuffer {
     public void close() {
         if (closed) return;
         closed = true;
+        CLOSED.incrementAndGet();
+        // Retired slots are live arena memory that no other path will return:
+        // releaseHandle only covers the current range.
+        if (retired != null) {
+            for (ChunkVertexArena.Range r : retired) {
+                if (r != null) BgfxContext.freeArenaRange(r);
+            }
+            retired = null;
+            retiredFrame = null;
+        }
         releaseHandle();
         staging = null;
     }
