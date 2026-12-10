@@ -44,3 +44,7 @@ replay_*.log
 
 # chat transcript dumps (agent tooling output, not source)
 nanocoder-chat-*.md
+
+
+# Testing materials
+test-shaderpacks

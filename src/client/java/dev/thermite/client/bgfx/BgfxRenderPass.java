@@ -8,12 +8,18 @@ import com.mojang.blaze3d.textures.GpuSampler;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import dev.thermite.client.bgfx.ffm.BgfxNative;
+import dev.thermite.client.bgfx.pack.PackPipelineMap;
+import dev.thermite.client.bgfx.pack.PackProgramLoader;
+import dev.thermite.client.bgfx.pack.PackUniformMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.OptionalInt;
 import java.util.function.Supplier;
@@ -100,6 +106,30 @@ public final class BgfxRenderPass implements RenderPass {
 
     /** The resolved program for the pipeline last passed to {@link #setPipeline}. */
     private BgfxPipelineResolver.Program program;
+
+    /**
+     * True when {@link #program} is a shader-pack program rather than a vanilla one.
+     *
+     * <p>Changes how uniforms are bound: vanilla's blocks are expanded into
+     * same-named members, while a pack program needs them translated into its own
+     * member names ({@link PackUniformMap}).
+     */
+    private boolean packOverridden;
+
+    /**
+     * The vanilla program for the same pipeline, kept only for its block offsets.
+     *
+     * <p>{@link PackUniformMap} has to read {@code ModelViewMat} out of the
+     * {@code ChunkSection} block and {@code ProjMat} out of {@code Projection},
+     * which means knowing each member's std140 offset <em>inside its own block</em>
+     * — a number only the vanilla sidecar has. Reading it from the resolved vanilla
+     * program is exact; assuming "first member, so offset 0" would be a guess that
+     * breaks the moment the blocks are reordered.
+     *
+     * <p>Null when the vanilla program is unavailable, in which case the pack still
+     * draws with identity matrices and the log says the matrices are missing.
+     */
+    private BgfxPipelineResolver.Program vanillaForPack;
 
     /**
      * True when this pass renders into a sampled texture rather than the
@@ -563,6 +593,19 @@ public final class BgfxRenderPass implements RenderPass {
 
     @Override
     public void setPipeline(RenderPipeline pipeline) {
+        // A shader pack substitutes a program for some vanilla pipelines. Resolved
+        // first so a mapped pipeline never pays for the vanilla lookup, and so a
+        // pack artifact that failed to load falls through to vanilla rather than
+        // dropping the draw: a broken pack should degrade, not blank the screen.
+        BgfxPipelineResolver.Program pack = packProgram(pipeline);
+        if (pack != null) {
+            program = pack;
+            packOverridden = true;
+            state = BgfxState.of(pipeline);
+            return;
+        }
+        packOverridden = false;
+
         // Offscreen passes draw with the Y-negated vertex variant so the target's
         // rows come out in OpenGL order; see flippedTarget.
         program = BgfxPipelineResolver.resolve(pipeline, flippedTarget);
@@ -1085,13 +1128,20 @@ public final class BgfxRenderPass implements RenderPass {
 
     private void bindTextures() {
         for (var e : textures.entrySet()) {
-            int stage = program.samplerStage(e.getKey());
+            // A pack program declares its own sampler names (tex, noisetex, ...)
+            // while bindTexture always arrives with vanilla's (Sampler0, Sampler2).
+            // Without the translation the name is not in the pack's sampler table,
+            // stage stays -1, and every pack texture bind is dropped.
+            String lookup = packOverridden
+                    ? PackPipelineMap.packSamplerName(e.getKey())
+                    : e.getKey();
+            int stage = program.samplerStage(lookup);
             if (stage < 0) {
                 if (tracing()) trace.add("SAMPLER-DROP name=" + e.getKey()
                         + " tex=" + labelOf(e.getValue()) + " (stage<0, not in program)");
                 continue;
             }
-            int sampler = program.samplerHandle(e.getKey());
+            int sampler = program.samplerHandle(lookup);
             if (sampler == 0xffff) {
                 if (tracing()) trace.add("SAMPLER-DROP name=" + e.getKey()
                         + " tex=" + labelOf(e.getValue()) + " (no sampler handle)");
@@ -1210,6 +1260,10 @@ public final class BgfxRenderPass implements RenderPass {
      * {@link #adjustProjection} for the (depth-only) conversion.
      */
     private void bindUniforms() {
+        if (packOverridden) {
+            bindPackUniforms();
+            return;
+        }
         // One reusable native scratch segment for the whole draw path.
         //
         // bgfx's setUniform copies the bytes it is handed
@@ -1524,6 +1578,174 @@ public final class BgfxRenderPass implements RenderPass {
 
     /** Scratch for {@link #adjustProjection}; one per pass, reused every draw. */
     private final byte[] projectionBytes = new byte[64];
+
+    /**
+     * Binds a pack program's uniforms, translated from the blocks vanilla supplied.
+     *
+     * <p>Vanilla's blocks are keyed by <em>its</em> names ({@code Projection},
+     * {@code ChunkSection}), and the pack's members by entirely different ones
+     * ({@code gbufferModelView}, {@code u_projection}), so nothing matches by name.
+     * {@link PackUniformMap} states the correspondence explicitly; this method
+     * feeds the result to bgfx.
+     *
+     * <p>A member with no value is left alone. It is already zero in the constant
+     * buffer, which for lighting is the "unlit" answer — wrong, but a picture
+     * rather than a black screen.
+     */
+    private void bindPackUniforms() {
+        if (program.handle() == 0) return;
+
+        // Vanilla's per-block member offsets. Only available when the vanilla
+        // program resolved; without it the matrices cannot be located and the pack
+        // draws with the identity fallbacks, which is logged once.
+        Map<String, Map<String, Integer>> offsets = new LinkedHashMap<>();
+        if (vanillaForPack != null) {
+            for (var e : vanillaForPack.uniformBlocks().entrySet()) {
+                Map<String, Integer> at = new LinkedHashMap<>();
+                for (BgfxPipelineResolver.UniformSlot s : e.getValue()) {
+                    at.put(s.name(), s.blockOffset());
+                }
+                offsets.put(e.getKey(), at);
+            }
+        } else if (PACK_NO_VANILLA_LOGGED.add(program.handle())) {
+            LOG.warn("pack program 0x{} has no vanilla counterpart for this pipeline, so "
+                            + "ModelViewMat/ProjMat cannot be located; drawing with identity "
+                            + "matrices and expecting geometry at the origin",
+                    Integer.toHexString(program.handle()));
+        }
+
+        Map<String, byte[]> values = PackUniformMap.expand(pendingUniformBlocks, offsets);
+        if (tracing()) {
+            trace.add("PACKBLOCKS " + pendingUniformBlocks.keySet()
+                    + " expanded=" + values.keySet()
+                    + " slots=" + program.uniformSlots().keySet());
+        }
+        MemorySegment seg = uniformScratch();
+        for (var e : values.entrySet()) {
+            BgfxPipelineResolver.UniformSlot slot = program.uniformSlots().get(e.getKey());
+            if (slot == null || slot.unbindable()) {
+                if (tracing()) trace.add("PACKSKIP " + e.getKey()
+                        + (slot == null ? " (no slot)" : " (unbindable)"));
+                continue;
+            }
+            byte[] bytes = e.getValue();
+
+            // The projection needs the same GL->Metal depth conversion the vanilla
+            // path applies (see adjustProjection). Skipping it does not fail
+            // loudly: the pack vertex stage computes
+            // `gl_Position = u_projection * gbufferModelView * position`, so a
+            // [-1,1] matrix on a backend expecting [0,1] maps the near half of the
+            // depth range outside the clip volume. Vertices are still submitted
+            // (530 draws, 0 dropped in a measured frame) and particles/entities,
+            // which are not pack-mapped, render normally — but terrain comes out
+            // clipped and interleaved, which is the "straggly" look.
+            //
+            // Keyed on the member name, not on "is it the first mat4": the block
+            // also carries u_thermiteModelView, u_textureMatrix0/1 and the gbuffer
+            // matrices, and rescaling any of those would be a silent geometry bug.
+            if (!DEBUG_NO_PROJ_FIX && "u_projection".equals(e.getKey())) {
+                // Into a per-pass scratch array, not a fresh allocation: this runs
+                // once per draw. `len` below is already clamped to the source
+                // length, so a short projection (no such case today; the pack
+                // uniform is always a full mat4) uploads correctly.
+                int n = adjustProjection(bytes, 0, projectionBytes);
+                bytes = projectionBytes;
+                if (n == 0) continue;
+            }
+
+            int len = Math.min(bytes.length, UNIFORM_SCRATCH_BYTES);
+            seg.fill((byte) 0);
+            MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0, len);
+            BgfxNative.setUniform(slot.handle(), seg.address(), slot.setUniformNum());
+
+            if (tracing()) {
+                trace.add("PACKBIND " + e.getKey() + " handle=0x"
+                        + Integer.toHexString(slot.handle()) + " num=" + slot.setUniformNum()
+                        + " len=" + len + " vals=" + floatsOf(bytes, len));
+            }
+        }
+
+        // Every member the pack declares, minus what was bound, is a name that
+        // either has no program slot or has no value. Both are silent today: the
+        // draw proceeds with zeros in _mtl_u and nothing in the log says so.
+        if (tracing()) {
+            StringBuilder missing = new StringBuilder();
+            for (String slotName : program.uniformSlots().keySet()) {
+                if (values.containsKey(slotName)) continue;
+                if (missing.length() > 0) missing.append(' ');
+                missing.append(slotName);
+            }
+            if (missing.length() > 0) {
+                trace.add("PACKUNBOUND " + missing);
+            }
+        }
+    }
+
+    /** The first few floats of a uniform payload, for tracing. */
+    private static String floatsOf(byte[] b, int len) {
+        StringBuilder sb = new StringBuilder();
+        int n = Math.min(16, len / 4);
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append(' ');
+            sb.append(Float.intBitsToFloat(readIntLE(b, i * 4)));
+        }
+        return sb.toString();
+    }
+
+    /** Pack programs already warned about having no vanilla counterpart. */
+    private static final java.util.Set<Integer> PACK_NO_VANILLA_LOGGED =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    /**
+     * The pack program for {@code pipeline}, or null to use vanilla.
+     *
+     * <p>Also captures {@link #vanillaForPack}: the pack's uniform members can only
+     * be filled from vanilla's blocks by knowing their std140 offsets, and the
+     * cheap way to get those is to resolve the vanilla program anyway. That costs
+     * one cached lookup per pass, not per draw, so the trade is worth it — the
+     * alternative is duplicating the offset table for every vanilla pipeline.
+     *
+     * @return null when the pipeline is unmapped, the pack is absent, or the
+     *         artifact failed to load. All three mean "draw it the vanilla way",
+     *         which is a working frame rather than a dropped draw.
+     */
+    private BgfxPipelineResolver.Program packProgram(RenderPipeline pipeline) {
+        String entry = PackPipelineMap.entryFor(String.valueOf(pipeline.getLocation()));
+        if (entry == null) return null;
+
+        BgfxPipelineResolver.Program pack = PACK_PROGRAMS.get(entry);
+        if (pack == null) {
+            int handle = PackProgramLoader.create(entry, false);
+            if (handle == 0) {
+                // Load failed; it has already logged why. Cache the miss so the
+                // failure is reported once rather than every pass of every frame.
+                PACK_PROGRAMS.put(entry, PackMISS);
+                return null;
+            }
+            pack = PackProgramLoader.build(handle, entry, pipeline);
+            PACK_PROGRAMS.put(entry, pack);
+            LOG.info("substituting pack program '{}' for pipeline {}", entry,
+                    pipeline.getLocation());
+        }
+        if (pack == PackMISS) return null;
+
+        vanillaForPack = BgfxPipelineResolver.resolve(pipeline, flippedTarget);
+        return pack;
+    }
+
+    /**
+     * Successfully built pack programs, keyed by entry name.
+     *
+     * <p>Static and shared across passes: a pack program is a device object, not a
+     * per-pass one, and terrain is requested by every chunk section. The sentinel
+     * {@link #PackMISS} records a load that failed.
+     */
+    private static final java.util.Map<String, BgfxPipelineResolver.Program> PACK_PROGRAMS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Marks an entry whose artifact could not be loaded. */
+    private static final BgfxPipelineResolver.Program PackMISS =
+            BgfxPipelineResolver.emptyProgram();
 
     private void submit() {
         // Only the submit itself is per-draw.

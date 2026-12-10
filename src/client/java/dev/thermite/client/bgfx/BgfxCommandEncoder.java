@@ -169,6 +169,11 @@ public final class BgfxCommandEncoder implements CommandEncoder {
      */
     private void clearOffscreen(GpuTexture color, int argb,
                                 int x, int y, int width, int height) {
+        clearOffscreen(color, null, argb, 0.0, x, y, width, height);
+    }
+
+    private void clearOffscreen(GpuTexture color, GpuTexture depth, int argb,
+                                double depthValue, int x, int y, int width, int height) {
         if (!(color instanceof BgfxTexture t) || !t.isRenderTarget()) return;
         int bpp = BgfxTexture.bytesPerPixel(t.getFormat());
         int texWidth = t.getWidth(0);
@@ -208,6 +213,33 @@ public final class BgfxCommandEncoder implements CommandEncoder {
                         clrLabel, BgfxContext.framesPresented(), Integer.toHexString(argb),
                         x0, y0, w, h, texWidth, texHeight);
             }
+        }
+
+        // Full-surface clears become GPU view clears; only a sub-rect still needs
+        // the CPU path.
+        //
+        // This is the single largest CPU cost in the frame. A whole-target clear
+        // used to allocate/fill a byte[] and push it through
+        // bgfx_update_texture_2d; bgfx's Metal backend services that with
+        // -[AGXTexture replaceRegion:...withBytes:], which converts linear rows
+        // into the GPU's swizzled layout on the CPU (agxsTwiddleAddressCommon).
+        // Measured with /usr/bin/sample on a 1708x960 target at ~100 fps: 66% of
+        // the bgfx render-thread samples sat in that twiddle, and the target is
+        // 6.5 MB, i.e. ~650 MB/s of CPU swizzling. Vanilla clears offscreen
+        // targets every frame through RenderTargetDescriptor.prepare, so this is
+        // steady-state cost, not a one-off.
+        //
+        // bgfx already has a GPU clear: a view with BGFX_CLEAR_COLOR and nothing
+        // submitted into it. The Metal backend then clears through the render
+        // pass descriptor's LoadAction (and skips clearQuad entirely when the view
+        // rect covers the whole attachment), so the work moves to the GPU where it
+        // belongs. The view id is allocated from the same monotonic per-frame
+        // counter the render passes use, so a clear recorded during prepare runs
+        // before any pass recorded after it — exactly the ordering the CPU upload
+        // gave us by being synchronous.
+        if (x0 == 0 && y0 == 0 && w == texWidth && h == texHeight
+                && clearViaView(t, depth, argb, depthValue, texWidth, texHeight)) {
+            return;
         }
 
         int rowBytes = w * bpp;
@@ -259,6 +291,55 @@ public final class BgfxCommandEncoder implements CommandEncoder {
         t.upload(0, 0, x0, y0, w, h, pixels, rowBytes);
     }
 
+    /**
+     * Clears a whole offscreen target on the GPU through a throwaway bgfx view.
+     *
+     * <p>Returns false when the clear cannot be expressed as a view clear, in
+     * which case the caller falls back to the CPU upload path. That happens when
+     * the texture has no frame buffer (not a render target), or when a depth
+     * attachment was named but could not be turned into a frame buffer.
+     *
+     * <p>Why a view and not {@code bgfx_clear}: bgfx has no texture-level clear.
+     * A view's clear is evaluated when the view executes at {@code bgfx_frame},
+     * which is exactly what we want — the Metal backend turns a full-attachment
+     * view rect into the render pass descriptor's {@code LoadActionClear}, so the
+     * clear is a GPU operation with no CPU traffic at all. Only a partial rect
+     * falls back to {@code clearQuad}, so this path is chosen only for a full
+     * surface.
+     */
+    private static boolean clearViaView(BgfxTexture color, GpuTexture depth,
+                                        int argb, double depthValue,
+                                        int width, int height) {
+        if (color.handleOrZero() == 0 && color.handle() == 0) return false;
+
+        int depthHandle = BgfxNative.INVALID_HANDLE;
+        if (depth instanceof BgfxTexture d) {
+            depthHandle = d.handle();
+            if (depthHandle == 0) return false;
+        }
+        int fb = color.frameBuffer(depthHandle);
+        if (fb == BgfxNative.INVALID_HANDLE || fb == BgfxTexture.NO_FRAMEBUFFER) return false;
+
+        int view = BgfxContext.allocView();
+        BgfxNative.setViewFrameBuffer(view, fb);
+        BgfxNative.setViewRect(view, 0, 0, width, height);
+        int flags = BgfxNative.CLEAR_COLOR
+                | (depthHandle == BgfxNative.INVALID_HANDLE ? 0 : BgfxNative.CLEAR_DEPTH);
+        // bgfx packs the clear colour as 0xRRGGBBAA while vanilla passes ARGB, so
+        // the channels have to be rotated either way — but NOT with
+        // toBgfxRgba, which also forces alpha to 255 for the swapchain's benefit.
+        // An offscreen target is never presented, and vanilla clears plenty of
+        // intermediates to transparent black and blends into them; the CPU fill
+        // this replaces wrote the alpha verbatim, so preserving it keeps the
+        // semantics identical.
+        BgfxNative.setViewClear(view, flags, BgfxContext.toBgfxRgbaKeepAlpha(argb),
+                (float) depthValue, 0);
+        // A view with nothing submitted is skipped at bgfx_frame, so its clear
+        // would never run. touch() marks it used for this frame.
+        BgfxNative.touch(view);
+        return true;
+    }
+
     @Override
     public void clearColorAndDepthTextures(GpuTexture color, int clearColor,
                                            GpuTexture depth, double clearDepth) {
@@ -283,13 +364,11 @@ public final class BgfxCommandEncoder implements CommandEncoder {
             // already drawn into the other slots, which is the "icons flash and
             // then vanish" symptom.
             //
-            // The depth argument is dropped for offscreen targets: there is no
-            // upload path that writes a depth texture from the CPU, so the atlas's
-            // depth attachment accumulates across the fill passes instead of being
-            // reset per slot. That is not known to break anything — each icon is
-            // rasterised into its own slot with nothing overlapping — but it is a
-            // real difference from GL, where the call clears both.
-            clearOffscreen(color, clearColor, x, y, width, height);
+            // A sub-rect clear (an item-atlas slot) goes through the CPU path, which
+            // cannot write depth, so the depth value is meaningful only on the
+            // whole-surface path. Passing it through anyway keeps both paths
+            // consistent with the GL contract, where this call clears both.
+            clearOffscreen(color, depth, clearColor, clearDepth, x, y, width, height);
             return;
         }
         BgfxContext.clearColorAndDepth(clearColor, (float) clearDepth);

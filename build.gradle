@@ -215,6 +215,22 @@ tasks.register('prewarmPack', JavaExec) {
 	// does not depend on clientClasses and can run on a clean checkout.
 	classpath = sourceSets.prewarm.runtimeClasspath
 	mainClass = 'dev.thermite.prewarm.Prewarm'
+	// Start from an empty output tree. The cache key is (entry label, defines,
+	// CACHE_FORMAT) and carries no pack identity — it cannot, because the runtime
+	// must recompute it from the artifact files alone and a shipped jar holds one
+	// pack. Two packs therefore produce identical filenames for the same entry, so
+	// prewarming Bliss into a tree that already holds Complementary's artifacts
+	// silently reuses them: measured, Bliss reported "81 cached" of 123 stages and
+	// inherited Complementary's shaders. The frame then renders the wrong pack with
+	// no error anywhere, which is indistinguishable from a transpiler bug.
+	//
+	// A captured java.io.File and `deleteDir()`, not `delete(...)` or
+	// `project.delete(...)`: both of those reach back into the script or the
+	// project at execution time, which the configuration cache rejects.
+	def packOutputDir = layout.buildDirectory.dir('prewarm-pack').get().asFile
+	doFirst {
+		packOutputDir.deleteDir()
+	}
 	jvmArgs '-Xmx2G'
 	// LWJGL allocates shaderc's source string on its own thread-local memory
 	// stack, which defaults to 64 KB. A pack shader is not a vanilla one:
@@ -270,6 +286,20 @@ tasks.named('processClientResources') {
 	from(layout.buildDirectory.dir('prewarm/msl')) {
 		into 'prewarm/msl'
 	}
+	// Pack artifacts live under a second root, /prewarm/pack/, so the vanilla
+	// corpus and an optional pack never shadow one another. `PackPipelineMap`
+	// probes that root and falls back to vanilla shaders when it is absent, which
+	// is the normal case: a build without a pack must still be a working build.
+	//
+	// `from()` on a directory that does not exist contributes nothing, so this is
+	// registered unconditionally rather than guarded on `isDirectory()`. Guarding
+	// would evaluate at configuration time, and then `./gradlew prewarmPack jar`
+	// in one invocation would omit the pack that same invocation had just built.
+	// Being lazy also avoids a task dependency: nothing here declares `prewarmPack`
+	// as an input, so a stale or absent pack dir never forces a rebuild.
+	from(layout.buildDirectory.dir('prewarm-pack/msl')) {
+		into 'prewarm/pack'
+	}
 	// The .layout text files are for humans; the runtime reads .layoutbin.
 	exclude '**/*.layout'
 }
@@ -281,6 +311,15 @@ processResources {
 	filesMatching("fabric.mod.json") {
 		expand "version": version
 	}
+
+	// The jar bundles libbgfx, which statically links bgfx, bx, bimg (all
+	// BSD-2-Clause) and ASTCENC (Apache-2.0). Both licenses require their notice
+	// to accompany a binary distribution, so the notices must travel inside the
+	// jar rather than only sitting in the repository.
+	//
+	// LICENSE is not added here: the `jar` task below already copies it as
+	// LICENSE_<project>, and doing both would put two copies in the archive.
+	from("THIRD_PARTY_NOTICES.md") { into "" }
 }
 
 java {
@@ -368,6 +407,7 @@ tasks.matching { it.name == 'runClient' }.configureEach {
 	if (project.hasProperty("noCull")) jvmArgs "-Dthermite.noCull=true"
 	if (project.hasProperty("uniformDump")) jvmArgs "-Dthermite.uniformDump=true"
 	if (project.hasProperty("noRgss")) jvmArgs "-Dthermite.noRgss=true"
+	if (project.hasProperty("noPack")) jvmArgs "-Dthermite.noPack=true"
 	if (project.hasProperty('blocksDump')) jvmArgs "-Dthermite.blocksDump=${project.property('blocksDump')}"
 	if (project.hasProperty('lightmapDump')) jvmArgs "-Dthermite.lightmapDump=${project.property('lightmapDump')}"
 	if (project.hasProperty('traceFrame')) jvmArgs "-Dthermite.traceFrame=${project.property('traceFrame')}"

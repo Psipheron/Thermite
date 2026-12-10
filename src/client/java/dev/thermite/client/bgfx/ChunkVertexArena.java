@@ -536,8 +536,30 @@ final class ChunkVertexArena {
 
     /** Uploads {@code bytes} into a range. */
     void upload(Range range, byte[] bytes) {
-        if (range == null) return;
+        if (range == null || bytes == null) return;
         BgfxNative.updateDynamicVertexBuffer(range.slab().handle, range.startVertex(), bytes);
+    }
+
+    /**
+     * Uploads a range straight from a direct buffer.
+     *
+     * <p>{@code packed} is only non-null when the vertex format needed repacking;
+     * otherwise the bytes come from the caller's staging buffer with no Java-side
+     * copy at all. See {@code BgfxBuffer.uploadVertex} for why that matters.
+     */
+    void upload(Range range, byte[] packed, int length) {
+        if (range == null || length <= 0) return;
+        if (packed != null) {
+            BgfxNative.updateDynamicVertexBuffer(range.slab().handle, range.startVertex(),
+                    packed, 0, length);
+        }
+    }
+
+    /** Uploads a range straight from a direct buffer, with no Java-side copy. */
+    void uploadDirect(Range range, java.nio.ByteBuffer data, int length) {
+        if (range == null || length <= 0) return;
+        BgfxNative.updateDynamicVertexBuffer(range.slab().handle, range.startVertex(),
+                data, length);
     }
 
     /**

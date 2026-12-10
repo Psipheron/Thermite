@@ -169,8 +169,10 @@ public final class BgfxPipelineResolver {
          * {@code 64 * 1}; for a vec4 {@code 16 * 1}. A mat3 is sized as 36 bytes
          * per unit and its commit loop iterates {@code _num / 3} times, so a single
          * mat3 must be passed as {@code _num == 3} (three columns) to be copied at
-         * all. No mat3 appears in the current shader corpus, but the two must stay
-         * in step with {@link #bytes()} or the upload reads past what we copied.
+         * all. A mat3 DOES occur now ({@code u_normalMatrix} in every pack program),
+         * so this is no longer hypothetical: the count passed to
+         * {@code bgfx_create_uniform} must equal this value, or bgfx memcpys more
+         * than it allocated. See {@code PackProgramLoader.build}.
          * Integer-as-Vec4 ({@code KIND_INT_AS_VEC4}) is also written as one vec4.
          */
         int setUniformNum() {
@@ -443,6 +445,18 @@ public final class BgfxPipelineResolver {
                 List.of(), new int[0], new int[0], new int[0], 0, 0),
                 Map.of(), Map.of(), Map.of());
     }
+
+    /**
+     * A zero program, for callers that need a sentinel.
+     *
+     * <p>{@link #empty()} is private because resolving a missing artifact should
+     * return null, not an empty Program, so a caller cannot silently draw with
+     * nothing. The pack loader needs the value form only as a cache key for "this
+     * entry failed to load", where identity is what matters.
+     */
+    public static Program emptyProgram() {
+        return empty();
+    }
     // ------------------------------------------------------------------ uniforms
 
     private record UniformLayout(Map<String, UniformSlot> slots, int blockSize,
@@ -572,7 +586,21 @@ public final class BgfxPipelineResolver {
             // as one vec4. bindUniforms reinterprets the int32 source bytes as
             // float32s before bgfx_set_uniform so the bits are read back as the
             // numeric value the shader expects (e.g. chunkX, chunkY, chunkZ).
-            int handle = BgfxNative.createUniform(name, bgfxType(kind), 1);
+            //
+            // `count` must be 3 for a mat3, matching UniformSlot.setUniformNum().
+            // bgfx sizes the uniform's storage as
+            // `alignUp(g_uniformTypeSize[type] * count, 16)` at create time but
+            // memcpys `g_uniformTypeSize[type] * <num passed to set_uniform>` on
+            // update — and for a mat3 the commit loop requires num == 3 (it iterates
+            // num/3 times, once per column). Creating with 1 and setting with 3
+            // therefore writes 108 bytes into a 48-byte allocation: a native heap
+            // overflow that corrupts the uniform pool and later surfaces as a SIGBUS
+            // in IOGPUMetalSuballocatorFree, with nothing pointing at this line.
+            // No vanilla shader has a mat3, so this never fired here; it is fixed
+            // for symmetry with PackProgramLoader, where a pack's u_normalMatrix
+            // does trip it.
+            int uniformCount = kind == 2 ? 3 : 1;
+            int handle = BgfxNative.createUniform(name, bgfxType(kind), uniformCount);
             if (handle == 0xffff) {
                 LOG.error("bgfx_create_uniform rejected '{}' for {}", name, shaderKey);
                 continue;

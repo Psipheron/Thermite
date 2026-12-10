@@ -63,8 +63,24 @@ public final class Prewarm {
      * actually populated. v11 sidecars mark them kind 3 and the runtime
      * silently skips them — exactly the bug that left the world rendering at
      * the origin.
+     * v13: {@code gl_ModelViewMatrix} no longer maps to {@code u_modelView}.
+     * That name is one of bgfx's predefined uniforms, so
+     * {@code bgfx_create_uniform} returned an invalid handle for it, the member
+     * kept its zero value, and every terrain vertex collapsed to the origin —
+     * terrain drew nothing while unmapped water looked fine. It is now
+     * {@code u_thermiteModelView}. The key carries no source text, so a bump is
+     * the only thing that invalidates the v12 artifacts that still embed the old
+     * name.
+     * v15: {@code gl_TextureMatrix[N]} is emitted as one scalar
+     * {@code u_textureMatrixN} uniform per index instead of a
+     * {@code uniform mat4 u_textureMatrix[N]} array. SPIRV-Cross hoists the array
+     * out of {@code _mtl_u} into its own Metal constant-buffer argument, and bgfx
+     * fills only {@code _mtl_u} at {@code [[buffer(0)]]}, so the array form was
+     * unreachable: every texture coordinate came out (0,0), terrain sampled a
+     * single texel (flat black) and cutout foliage never discarded. The scalar
+     * form stays inside the block and is bound by name like any other member.
      */
-    public static final int CACHE_FORMAT = 13;
+    public static final int CACHE_FORMAT = 15;
 
     /**
      * Per-stage tracing, off by default.
@@ -562,6 +578,15 @@ public final class Prewarm {
     private String cacheFile(Job job, ShaderCompiler.Backend backend) {
         // CACHE_FORMAT participates in the key: bumping it must invalidate old
         // artifacts, which is the whole reason it exists.
+        //
+        // Deliberately NOT keyed on the pack. The runtime recomputes this hash to
+        // find the artifact ({@code PackProgramLoader.artifactStem}) and it has no
+        // idea which pack produced the files — a shipped jar carries exactly one.
+        // Adding the pack name here would make every lookup miss. Cross-pack reuse
+        // is prevented at the task level instead: {@code prewarmPack} clears its
+        // output directory first, because two packs using one output tree otherwise
+        // share artifacts under identical entry names (measured: Bliss reported "81
+        // cached" of 123 and silently inherited Complementary's shaders).
         return backend.name().toLowerCase() + "/"
                 + sha(job.label() + "|" + job.defines() + "|v" + CACHE_FORMAT) + ".bin";
     }

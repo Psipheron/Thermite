@@ -64,9 +64,11 @@ public interface PackTranspiler {
      * runtime binds:
      *
      * <ul>
-     *   <li><b>{@code gl_TextureMatrix[N]}</b> → {@code u_textureMatrix[N]}, a
-     *       {@code uniform mat4[]}. Sized from the highest index actually used, so
-     *       a shader that only reads {@code [0]} does not declare a second slot.</li>
+     *   <li><b>{@code gl_TextureMatrix[N]}</b> → {@code u_textureMatrixN}, one
+     *       {@code uniform mat4} per index actually used. Deliberately not a
+     *       {@code uniform mat4[]}: an array is hoisted out of {@code _mtl_u} by
+     *       SPIRV-Cross into a Metal buffer slot bgfx never fills, so it would be
+     *       unreachable. See the note at the emission site.</li>
      *   <li><b>{@code gl_MultiTexCoordN}</b> → {@code a_texcoordN}, a vertex
      *       attribute. Named with the {@code a_} prefix bgfx's {@code s_attribName}
      *       table expects, so its vertex descriptor picks it up.</li>
@@ -77,10 +79,32 @@ public interface PackTranspiler {
      *   <li><b>{@code gl_Normal}</b> → {@code a_normal}, an attribute.</li>
      *   <li><b>{@code gl_ModelViewMatrix} / {@code gl_ProjectionMatrix} /
      *       {@code gl_ModelViewProjectionMatrix} / {@code gl_NormalMatrix}</b> →
-     *       {@code u_modelView} etc., plain {@code mat4} uniforms. bgfx owns the
-     *       first four of these names in its own predefined-uniform set, so if the
-     *       runtime binds them through {@code bgfx_set_view_transform} they are
-     *       populated without any per-draw work.</li>
+     *       {@code u_thermiteModelView}, {@code u_projection},
+     *       {@code u_modelViewProjection}, {@code u_normalMatrix}. Plain
+     *       {@code mat4}/{@code mat3} uniforms the runtime binds.</li>
+     * </ul>
+     *
+     * <h2>Why the names are not the obvious ones</h2>
+     *
+     * <p>bgfx owns a fixed set of <em>predefined</em> uniform names — {@code u_view},
+     * {@code u_proj}, {@code u_model}, {@code u_modelView}, {@code u_viewProj} and
+     * ten more ({@code s_predefinedName} in {@code bgfx.cpp}). Passing any of them
+     * to {@code bgfx_create_uniform} returns {@code BGFX_INVALID_HANDLE}, because
+     * bgfx fills those itself via {@code bgfx_set_view_transform}. A shader built
+     * around {@code bgfx::setViewTransform} would therefore get a free model-view
+     * matrix.
+     *
+     * <p>This renderer does not call {@code setViewTransform} — it binds vanilla's
+     * matrices as user uniforms — so it cannot use the predefined slots, and
+     * {@code u_modelView} is exactly the name that silently fails. It is
+     * {@code u_thermiteModelView} for that reason: the {@code u_thermite} prefix
+     * keeps every name we emit outside bgfx's reserved set. A name collision here
+     * is invisible until the draw, where it presents as the member keeping its
+     * zero value and the geometry collapsing to the origin.
+     *
+     * <h2>What it emits, continued</h2>
+     *
+     * <ul>
      *   <li><b>{@code gl_Fog.X}</b> → {@code u_fogX} and
      *       {@code gl_FogFragCoord} → {@code u_fogFragCoord}, all scalars or a
      *       {@code vec4}. The whole struct is declared because a shader may read
@@ -113,20 +137,45 @@ public interface PackTranspiler {
             // a bare syntax error far from the cause.
             String out = flattened.replaceAll("(?m)^\\s*#version[^\\n]*\\n?", "");
 
-            // Texture matrices: rename, and size the array from the highest index.
-            int maxTexMatrix = highestIndex(out, "gl_TextureMatrix");
-            if (maxTexMatrix >= 0) {
-                decls.append("uniform mat4 u_textureMatrix[").append(maxTexMatrix + 1)
-                        .append("];\n");
+            // Texture matrices: rename, and declare one plain `mat4` per index used.
+            //
+            // Per index rather than a `uniform mat4 u_textureMatrix[N]` array, and
+            // that is load-bearing. bgfx's Metal backend fills exactly one constant
+            // buffer — the struct argument named `_mtl_u` at [[buffer(0)]], asserted
+            // in renderer_mtl.cpp's processArguments — while SPIRV-Cross hoists a
+            // uniform *array* into its own argument. The array form landed at
+            // [[buffer(1)]], which is where bgfx binds the vertex stream, so the
+            // value could never be written no matter what handle we created: every
+            // UV came out (0,0), terrain sampled one texel and looked flat-black,
+            // and cutout foliage never discarded. Scalar mat4s stay inside
+            // McUniforms, inside _mtl_u, and are reachable by bgfx_set_uniform.
+            //
+            // Each index gets its own declaration and its own replacement, keyed on
+            // the concrete index, so `[1]` cannot be handled by a rule for `[0]`.
+            if (out.contains("gl_TextureMatrix")) {
+                java.util.TreeSet<Integer> indices = new java.util.TreeSet<>();
+                java.util.regex.Matcher tm = java.util.regex.Pattern
+                        .compile("\\bgl_TextureMatrix\\s*\\[\\s*(\\d+)\\s*\\]").matcher(out);
+                while (tm.find()) indices.add(Integer.parseInt(tm.group(1)));
+                for (int i : indices) {
+                    decls.append("uniform mat4 u_textureMatrix").append(i).append(";\n");
+                    out = out.replaceAll("\\bgl_TextureMatrix\\s*\\[\\s*" + i + "\\s*\\]",
+                            "u_textureMatrix" + i);
+                }
+                // Any surviving bracket form is an index this pass could not
+                // evaluate (a loop variable, say). Neither pack uses one, and
+                // leaving it would break the no-`gl_`-identifier contract, so make
+                // it a plain rename and let the compiler reject an undeclared name
+                // rather than silently emit something wrong.
                 out = out.replaceAll("\\bgl_TextureMatrix\\b", "u_textureMatrix");
             }
 
             // Vertex attributes. `a_` names so bgfx's descriptor lookup finds them.
             //
             // Note the index is part of the *name* here — `gl_MultiTexCoord0`, not
-            // `gl_MultiTexCoord[0]` — so `highestIndex` (which looks for brackets)
-            // does not apply. Using it left the construct untouched and made this
-            // the single largest source of compile errors.
+            // `gl_MultiTexCoord[0]` — so a bracket-index scan does not apply. Using
+            // one left the construct untouched and made this the single largest
+            // source of compile errors.
             // The declared width must equal the width of the stream bgfx binds to
             // that name, or the program fails to create: bgfx takes the Metal
             // vertex format from the *pipeline's* VertexFormat, not from the
@@ -135,8 +184,8 @@ public interface PackTranspiler {
             //
             // Every use site therefore gets an explicit widening rather than a
             // bare reference. GLSL does *not* promote `mat4 * vec2` — that is a
-            // type error, not an implicit w=1 — so `gl_TextureMatrix[0] *
-            // gl_MultiTexCoord0` has to become `u_textureMatrix[0] *
+            // type error, not an implicit w=1 — so `gl_TextureMatrix0 *
+            // gl_MultiTexCoord0` has to become `u_textureMatrix0 *
             // vec4(a_texcoord0, 0.0, 1.0)`. `.t` is an alias for `.y` in GLSL
             // (not `.w`), so the comparison uses are already correct against a
             // vec2 and widening them costs nothing.
@@ -151,7 +200,7 @@ public interface PackTranspiler {
                         // passes it as int2 at a_texcoord2 (its own terrain shader
                         // declares `int2 a_texcoord2 [[attribute(3)]]` and feeds it
                         // to `UV2`), and the pack reads it only through
-                        // `gl_TextureMatrix[1] * gl_MultiTexCoord1`, so an integer
+                        // `gl_TextureMatrix1 * gl_MultiTexCoord1`, so an integer
                         // stream is what actually holds the value. Converting to
                         // float here is what the compatibility profile did anyway.
                         // `flat` is required, not stylistic: GLSL forbids
@@ -200,7 +249,7 @@ public interface PackTranspiler {
             out = replaceWithDecl(out, decls, "gl_NormalMatrix",
                     "u_normalMatrix", "uniform mat3 u_normalMatrix;");
             out = replaceWithDecl(out, decls, "gl_ModelViewMatrix",
-                    "u_modelView", "uniform mat4 u_modelView;");
+                    "u_thermiteModelView", "uniform mat4 u_thermiteModelView;");
             out = replaceWithDecl(out, decls, "gl_ProjectionMatrix",
                     "u_projection", "uniform mat4 u_projection;");
 
@@ -239,7 +288,7 @@ public interface PackTranspiler {
             out = replaceWithDecl(out, decls, "projectionMatrix",
                     "u_projection", "uniform mat4 u_projection;");
             out = replaceWithDecl(out, decls, "modelViewMatrix",
-                    "u_modelView", "uniform mat4 u_modelView;");
+                    "u_thermiteModelView", "uniform mat4 u_thermiteModelView;");
 
             // ftransform() is the definition of the fixed-function vertex path.
             //
@@ -258,8 +307,21 @@ public interface PackTranspiler {
             }
 
             // Legacy declaration keywords.
-            out = out.replaceAll("(?m)^(\\s*)attribute\\s+", "$1in ");
-            out = out.replaceAll("(?m)^(\\s*)varying\\s+", vertex ? "$1out " : "$1in ");
+            //
+            // The optional interpolation qualifier is part of the match, not a
+            // separate rule: the compatibility profile allows `flat varying vec3 x`
+            // and Bliss uses that form 185 times. An anchored `^\s*varying` missed
+            // every one of them, so they reached glslang unchanged and failed with
+            // "no longer supported in core profile" — 74 stages' worth of failures
+            // that looked like a shader-pack problem rather than a regex gap.
+            //
+            // The qualifier is carried through unchanged, which is correct on both
+            // sides: `flat varying` becomes `flat out` in the vertex stage (an
+            // integer output must be flat) and `flat in` in the fragment stage.
+            String interp = "((?:flat|smooth|noperspective)\\s+)?";
+            out = out.replaceAll("(?m)^(\\s*)" + interp + "attribute\\s+", "$1$2in ");
+            out = out.replaceAll("(?m)^(\\s*)" + interp + "varying\\s+",
+                    vertex ? "$1$2out " : "$1$2in ");
 
             // OptiFine's shadow sampling.
             //
@@ -296,7 +358,23 @@ public interface PackTranspiler {
             }
 
             // Texture function renames, longest first.
-            out = out.replaceAll("\\btexture2DLod\\s*\\(", "textureLod(")
+            //
+            // texelFetch2D and the *ARB suffix forms are OptiFine-isms, not GLSL:
+            // Bliss uses texelFetch2D 151 times and texture2DGradARB 7 times, and
+            // neither name exists in core GLSL, so every call fails with "no
+            // matching overloaded function found". They are straight renames onto
+            // the core spellings, which take the same arguments.
+            //
+            // `texture2DGradARB(s, uv, dPdx, dPdy)` -> `textureGrad(s, uv, dPdx,
+            // dPdy)`, and `texelFetch2D(s, ivec2, int)` -> `texelFetch(...)`.
+            // The ARB forms must come before the plain ones, or `texture2DGradARB(`
+            // is partly matched by a `texture2D` rule and becomes the nonsense
+            // `textureGradARB(`.
+            out = out.replaceAll("\\btexture2DGradARB\\s*\\(", "textureGrad(")
+                    .replaceAll("\\btexture2DLodARB\\s*\\(", "textureLod(")
+                    .replaceAll("\\btextureCubeGradARB\\s*\\(", "textureGrad(")
+                    .replaceAll("\\btexelFetch2D\\s*\\(", "texelFetch(")
+                    .replaceAll("\\btexture2DLod\\s*\\(", "textureLod(")
                     .replaceAll("\\btexture2DGrad\\s*\\(", "textureGrad(")
                     .replaceAll("\\btexture2DProj\\s*\\(", "textureProj(")
                     .replaceAll("\\btexture2D\\s*\\(", "texture(")
@@ -329,16 +407,6 @@ public interface PackTranspiler {
             if (!src.contains(from)) return src;
             if (!decls.toString().contains(declaration)) decls.append(declaration).append('\n');
             return src.replaceAll("\\b" + java.util.regex.Pattern.quote(from) + "\\b", to);
-        }
-
-        /** Highest {@code [N]} index applied to {@code name}, or -1 when absent. */
-        private static int highestIndex(String src, String name) {
-            java.util.regex.Matcher m = java.util.regex.Pattern
-                    .compile(java.util.regex.Pattern.quote(name) + "\\s*\\[\\s*(\\d+)\\s*\\]")
-                    .matcher(src);
-            int max = -1;
-            while (m.find()) max = Math.max(max, Integer.parseInt(m.group(1)));
-            return max;
         }
 
         private static String declareFragData(String src, StringBuilder decls) {

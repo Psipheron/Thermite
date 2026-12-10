@@ -292,11 +292,34 @@ public final class BgfxContext {
      * the channels and drops alpha into blue, so an opaque dark-red UI colour
      * arrives as bright yellow.
      */
-    private static int toBgfxRgba(int argb) {
+    static int toBgfxRgba(int argb) {
         int r = (argb >>> 16) & 0xff;
         int g = (argb >>> 8) & 0xff;
         int b = argb & 0xff;
         return (r << 24) | (g << 16) | (b << 8) | 0xff;
+    }
+
+    /**
+     * Repacks vanilla ARGB into bgfx's RGBA order, <b>keeping the alpha</b>.
+     *
+     * <p>For offscreen targets only. {@link #toBgfxRgba} forces alpha opaque
+     * because the backbuffer is presented through a compositing
+     * {@code CAMetalLayer}; an offscreen target is never presented, and its alpha
+     * is real data. Vanilla clears many intermediates to transparent black
+     * ({@code 0x00000000}) and blends into them, so forcing alpha to 255 there
+     * makes every later blend that reads the destination alpha composite against
+     * an opaque backdrop.
+     *
+     * <p>This matters because a whole-surface offscreen clear used to be a CPU
+     * pixel fill that wrote the requested alpha verbatim; routing it through
+     * {@link #toBgfxRgba} silently changed that.
+     */
+    static int toBgfxRgbaKeepAlpha(int argb) {
+        int a = (argb >>> 24) & 0xff;
+        int r = (argb >>> 16) & 0xff;
+        int g = (argb >>> 8) & 0xff;
+        int b = argb & 0xff;
+        return (r << 24) | (g << 16) | (b << 8) | a;
     }
 
     /**

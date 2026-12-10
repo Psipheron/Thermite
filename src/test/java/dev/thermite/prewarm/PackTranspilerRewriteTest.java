@@ -3,6 +3,8 @@ package dev.thermite.prewarm;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -17,6 +19,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class PackTranspilerRewriteTest {
 
+    /**
+     * bgfx's reserved predefined uniform names, from {@code s_predefinedName} in
+     * {@code bgfx.cpp}.
+     *
+     * <p>{@code bgfx_create_uniform} returns {@code BGFX_INVALID_HANDLE} for any of
+     * these, because bgfx owns and fills them itself via
+     * {@code bgfx_set_view_transform}. A shader that declares one gets no handle,
+     * the member keeps its zero value, and the geometry collapses to the origin —
+     * with no error at create time and no warning at draw time.
+     */
+    private static final List<String> BGFX_PREDEFINED = List.of(
+            "u_viewRect", "u_viewTexel", "u_view", "u_invView", "u_proj",
+            "u_invProj", "u_viewProj", "u_invViewProj", "u_model",
+            "u_modelView", "u_invModelView", "u_modelViewProj",
+            "u_alphaRef4", "bgfx_indirectArgBase", "bgfx_numWorkGroups");
+
     private static String rewrite(String src, boolean vertex) {
         return new PackTranspiler.Standard().transpile(src, vertex);
     }
@@ -29,9 +47,16 @@ class PackTranspilerRewriteTest {
      * <p>It cannot simply be declared — glslang rejects any identifier beginning
      * {@code gl_} with "identifiers starting with gl_ are reserved" — so it has to
      * be renamed to a real uniform, and that uniform has to be bound.
+     *
+     * <p>Emitted as one scalar {@code mat4} per index, not a {@code mat4[]}. An
+     * array is hoisted by SPIRV-Cross out of {@code _mtl_u} into its own Metal
+     * buffer argument, and bgfx only ever fills {@code _mtl_u} at
+     * {@code [[buffer(0)]]} — so the array form is unreachable and every UV comes
+     * out {@code (0,0)}. Measured symptom: terrain draws but samples one texel
+     * everywhere.
      */
     @Test
-    @DisplayName("gl_TextureMatrix[i] becomes a declared u_textureMatrix uniform")
+    @DisplayName("gl_TextureMatrix[N] becomes a declared scalar u_textureMatrixN uniform")
     void textureMatrixBecomesUniform() {
         String out = rewrite("""
                 #version 130
@@ -42,14 +67,16 @@ class PackTranspilerRewriteTest {
 
         assertFalse(out.contains("gl_TextureMatrix"),
                 "no gl_-prefixed identifier may survive; glslang reserves the prefix");
-        assertTrue(out.contains("u_textureMatrix[0]"),
+        assertTrue(out.contains("u_textureMatrix0"),
                 "the array must be replaced by a uniform the runtime can bind, got:\n" + out);
-        assertTrue(out.contains("uniform mat4 u_textureMatrix["),
-                "the uniform needs a declaration, once, at file scope");
+        assertTrue(out.contains("uniform mat4 u_textureMatrix0;"),
+                "the uniform needs a declaration, once, at file scope, got:\n" + out);
+        assertFalse(out.contains("u_textureMatrix["),
+                "an array declaration is hoisted out of _mtl_u and cannot be bound, got:\n" + out);
     }
 
     @Test
-    @DisplayName("only the indices actually used are sized, and the declaration is emitted once")
+    @DisplayName("one declaration per index used, no array, and no duplicates")
     void textureMatrixDeclarationIsSingleAndSized() {
         String out = rewrite("""
                 #version 130
@@ -60,10 +87,14 @@ class PackTranspilerRewriteTest {
                 }
                 """, true);
 
-        assertEquals(1, countOf(out, "uniform mat4 u_textureMatrix["),
-                "declaring it twice is a redefinition error, got:\n" + out);
-        assertTrue(out.contains("uniform mat4 u_textureMatrix[2]"),
-                "an index-1 use needs at least two slots, got:\n" + out);
+        assertEquals(1, countOf(out, "uniform mat4 u_textureMatrix0;"),
+                "a repeated index must not redeclare, got:\n" + out);
+        assertEquals(1, countOf(out, "uniform mat4 u_textureMatrix1;"),
+                "an index-1 use needs its own declaration, got:\n" + out);
+        assertTrue(out.contains("u_textureMatrix1 *"),
+                "the use site must reference the index it came from, got:\n" + out);
+        assertFalse(out.contains("u_textureMatrix["),
+                "no array form may survive, got:\n" + out);
     }
 
     /**
@@ -265,6 +296,60 @@ class PackTranspilerRewriteTest {
     }
 
     /**
+     * A <em>qualified</em> {@code varying} must be rewritten too.
+     *
+     * <p>The compatibility profile allows {@code flat varying vec3 x}, and Bliss
+     * uses that form 185 times. An anchored {@code ^\s*varying} rule matches none
+     * of them: every one reaches glslang unchanged and fails with "no longer
+     * supported in core profile; removed in version 420". In one prewarm run that
+     * was 74 of 123 stages — reported as "rewrite gap", which points at the pack
+     * rather than at this regex.
+     *
+     * <p>The qualifier is preserved rather than dropped: an integer varying is
+     * required to be {@code flat}, so stripping it would trade one compile error
+     * for another.
+     */
+    @Test
+    @DisplayName("qualified `flat varying` keeps its qualifier when rewritten")
+    void qualifiedVaryingIsRewritten() {
+        String vs = rewrite("""
+                #version 130
+                flat varying int blockId;
+                void main() { blockId = 1; }
+                """, true);
+        assertFalse(vs.contains("varying"), "got:\n" + vs);
+        assertTrue(vs.contains("flat out int blockId"),
+                "the qualifier must survive and the direction follow the stage, got:\n" + vs);
+
+        String fs = rewrite("""
+                #version 130
+                flat varying int blockId;
+                void main() { int b = blockId; }
+                """, false);
+        assertFalse(fs.contains("varying"), "got:\n" + fs);
+        assertTrue(fs.contains("flat in int blockId"), "got:\n" + fs);
+
+        // smooth/noperspective are equally legal and equally missed by an
+        // anchored rule.
+        String smooth = rewrite("#version 130\nsmooth varying vec3 n;\nvoid main(){ n = vec3(0.0); }", true);
+        assertFalse(smooth.contains("varying"), "got:\n" + smooth);
+        assertTrue(smooth.contains("smooth out vec3 n"), "got:\n" + smooth);
+    }
+
+    /** A qualified {@code attribute} is legal in the compatibility profile too. */
+    @Test
+    @DisplayName("qualified `flat attribute` is rewritten as well")
+    void qualifiedAttributeIsRewritten() {
+        String out = rewrite("""
+                #version 130
+                flat attribute int mc_Entity;
+                void main() { int e = mc_Entity; }
+                """, true);
+        assertFalse(out.contains("attribute "), "got:\n" + out);
+        assertTrue(out.contains("flat in int mc_Entity"), "got:\n" + out);
+    }
+
+    /**
      * A shader that uses none of these must come through unchanged apart from the
      * texture renames. This is the guard against a rewrite that is too eager —
      * 23 of Complementary's stages already compile, and they must keep compiling.
@@ -291,5 +376,90 @@ class PackTranspilerRewriteTest {
         int n = 0;
         for (int i = haystack.indexOf(needle); i >= 0; i = haystack.indexOf(needle, i + 1)) n++;
         return n;
+    }
+
+    /**
+     * Every matrix uniform the rewrite emits must avoid bgfx's reserved names.
+     *
+     * <p>This is the regression test for a bug that cost a whole render: the
+     * transpiler emitted {@code u_modelView} for {@code gl_ModelViewMatrix}, which
+     * is one of bgfx's fifteen predefined uniform names. {@code bgfx_create_uniform}
+     * returns {@code BGFX_INVALID_HANDLE} for it, so the member had no handle, its
+     * constant-buffer slot stayed zero, every vertex collapsed to the origin, and
+     * terrain drew nothing at all — while water, which is not mapped to a pack
+     * program, looked perfect. Nothing logged an error at draw time.
+     *
+     * <p>Asserts on the emitted declarations rather than on one call site, so a
+     * future rename is covered without touching this test.
+     */
+    @Test
+    @DisplayName("no emitted uniform name collides with a bgfx predefined uniform")
+    void emittedUniformNamesAvoidBgfxReserved() {
+        String out = rewrite("""
+                #version 130
+                void main() {
+                    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;
+                    vec4 p = gl_ModelViewMatrix * gl_Vertex;
+                    vec3 n = gl_NormalMatrix * gl_Normal;
+                    vec4 q = gl_ProjectionMatrix * gl_Vertex;
+                }
+                """, true);
+
+        // Collect every `uniform <type> <name>` at file scope.
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("uniform\\s+\\w+\\s+(\\w+)").matcher(out);
+        List<String> emitted = new java.util.ArrayList<>();
+        while (m.find()) emitted.add(m.group(1));
+
+        assertFalse(emitted.isEmpty(), "expected matrix uniforms to be emitted, got:\n" + out);
+        for (String name : emitted) {
+            assertFalse(BGFX_PREDEFINED.contains(name),
+                    "uniform '" + name + "' is a bgfx predefined name, so bgfx_create_uniform"
+                            + " will reject it and the member will stay zero. Emitted: "
+                            + emitted + "\n---\n" + out);
+        }
+    }
+
+    /**
+     * The model-view matrix specifically must not be {@code u_modelView}.
+     *
+     * <p>Kept separate from the sweep above so the failure names the member that
+     * actually broke, rather than only reporting "some name collided".
+     */
+    @Test
+    @DisplayName("gl_ModelViewMatrix maps to a non-reserved name, not u_modelView")
+    void modelViewMatrixUsesNonReservedName() {
+        String out = rewrite("""
+                #version 130
+                void main() { vec4 p = gl_ModelViewMatrix * gl_Vertex; }
+                """, true);
+
+        assertFalse(out.contains("u_modelView;"),
+                "u_modelView is bgfx-predefined and cannot be created as a user uniform, got:\n"
+                        + out);
+        assertTrue(out.contains("uniform mat4 u_thermiteModelView;"),
+                "expected the model-view uniform under a non-reserved name, got:\n" + out);
+    }
+
+    /**
+     * The MC 1.17 {@code modelViewMatrix} spelling must resolve to the same uniform
+     * as {@code gl_ModelViewMatrix}, not to a second declaration.
+     *
+     * <p>Two declarations of the same matrix under different names would leave one
+     * of them unbound: {@code PackUniformMap} only knows about one name.
+     */
+    @Test
+    @DisplayName("both model-view spellings share one uniform declaration")
+    void bothModelViewSpellingsShareOneUniform() {
+        String out = rewrite("""
+                #version 130
+                void main() {
+                    vec4 a = gl_ModelViewMatrix * gl_Vertex;
+                    vec4 b = modelViewMatrix * vaPosition;
+                }
+                """, true);
+
+        assertEquals(1, countOf(out, "uniform mat4 u_thermiteModelView;"),
+                "both spellings must produce one declaration, got:\n" + out);
     }
 }

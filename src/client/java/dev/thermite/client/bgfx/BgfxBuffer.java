@@ -205,16 +205,40 @@ public final class BgfxBuffer extends GpuBuffer {
         lastUsedFrame = BgfxContext.framesPresented();
     }
 
-    /** The bytes in the staging copy, clamped to the declared size. */
+    /**
+     * Bytes copied out of the staging buffer, as an exact-sized array.
+     *
+     * <p>Exact-sized rather than a reused scratch buffer: this is the only
+     * remaining way a caller gets the bytes as an array (the repack path, see
+     * {@code uploadVertex}), and {@code VertexLayoutBuilder.repack} derives its
+     * vertex count from {@code bytes.length}. A longer array would therefore
+     * produce phantom vertices and an over-large arena allocation.
+     *
+     * <p>It used to be the path every upload took, and JFR measured it at 16.8% of
+     * all sampled allocation while the client stood still in a world. Uploads now
+     * go straight from the staging {@link ByteBuffer} into a bgfx-owned blob (see
+     * {@code BgfxNative.updateDynamicVertexBuffer(int, int, ByteBuffer, int)}), so
+     * this only runs when vanilla's vertex packing differs from bgfx's.
+     */
     private byte[] stagedBytes() {
-        if (staging == null) return new byte[0];
-        byte[] bytes = new byte[(int) Math.min(size(), staging.capacity())];
+        if (staging == null) return EMPTY_BYTES;
+        int length = stagedLength();
+        if (length <= 0) return EMPTY_BYTES;
+        byte[] bytes = new byte[length];
         ByteBuffer src = staging.duplicate();
         src.clear();
-        src.limit(bytes.length);
+        src.limit(length);
         src.get(bytes);
         return bytes;
     }
+
+    /** How many bytes of {@link #staging} hold live data. */
+    private int stagedLength() {
+        if (staging == null) return 0;
+        return Math.min((int) Math.min(size(), Integer.MAX_VALUE), staging.capacity());
+    }
+
+    private static final byte[] EMPTY_BYTES = new byte[0];
 
     /** Vertex count, derived from the byte size and the layout stride. */
     private static int vertexCount(int byteLength, VertexLayoutBuilder.VbLayout layout) {
@@ -250,14 +274,22 @@ public final class BgfxBuffer extends GpuBuffer {
     void uploadVertex(VertexLayoutBuilder.VbLayout layout) {
         if (closed) return;
         if (!dirty && hasHandle()) return;
-        byte[] bytes = stagedBytes();
+
+        // Repacking is only needed when vanilla's vertex packing differs from
+        // bgfx's (padded Int8x3, skipped GENERIC). Terrain, GUI and most pipelines
+        // agree, and those take the no-copy path below.
+        boolean repack = layout != null && layout.srcStride() > 0
+                && layout.srcStride() != layout.stride();
+        int length = stagedLength();
+        byte[] packed = repack ? layout.repack(stagedBytes()) : null;
+        if (repack) length = packed.length;
+        if (length <= 0) return;
 
         if (arenaBacked) {
-            bytes = toBgfxPacking(bytes, layout);
-            int verts = vertexCount(bytes.length, layout);
+            int verts = vertexCount(length, layout);
             if (verts <= 0) {
                 LOG.error("arena vertex buffer of {} bytes has no whole vertices "
-                        + "(stride {})", bytes.length, layout != null ? layout.stride() : 0);
+                        + "(stride {})", length, layout != null ? layout.stride() : 0);
                 return;
             }
             ChunkVertexArena arena = BgfxContext.chunkArena(layout);
@@ -328,13 +360,17 @@ public final class BgfxBuffer extends GpuBuffer {
                 range = reuse;
                 uploaded = true;
             }
-            arena.upload(range, bytes);
+            if (packed != null) {
+                arena.upload(range, packed, length);
+            } else {
+                arena.uploadDirect(range, staging, length);
+            }
             dirty = false;
             releaseStagingIfSafe();
             return;
         }
 
-        ensureHandle(false, layout, false, toBgfxPacking(bytes, layout));
+        ensureHandle(false, layout, false, packed, length);
         if (uploaded) releaseStagingIfSafe();
     }
 
@@ -349,13 +385,20 @@ public final class BgfxBuffer extends GpuBuffer {
     void uploadIndex(boolean index32) {
         if (closed) return;
         if (!dirty && hasHandle()) return;
-        ensureHandle(true, null, index32, stagedBytes());
+        ensureHandle(true, null, index32, null, stagedLength());
         if (uploaded) releaseStagingIfSafe();
     }
 
-    /** Creates or updates an owned (non-arena) bgfx buffer. */
+    /**
+     * Creates or updates an owned (non-arena) bgfx buffer.
+     *
+     * @param packed repacked bytes, or null to upload straight from {@code staging}
+     *               (the no-copy path — the bytes are already in bgfx's packing)
+     * @param length how many bytes of {@code packed}, or of {@code staging},
+     *               actually belong to this buffer
+     */
     private void ensureHandle(boolean isIndex, VertexLayoutBuilder.VbLayout layout,
-                              boolean index32, byte[] bytes) {
+                              boolean index32, byte[] packed, int length) {
         // A buffer already drawn this frame cannot be updated in place: bgfx applies
         // all uploads before it renders any view, so both draws would read the final
         // contents. Allocating a replacement restores the ordering.
@@ -373,9 +416,15 @@ public final class BgfxBuffer extends GpuBuffer {
 
         if (!needFresh) {
             if (isIndex) {
-                BgfxNative.updateDynamicIndexBuffer(handle, 0, bytes);
+                if (packed != null) {
+                    BgfxNative.updateDynamicIndexBuffer(handle, 0, packed, 0, length);
+                } else {
+                    BgfxNative.updateDynamicIndexBuffer(handle, 0, staging, length);
+                }
+            } else if (packed != null) {
+                BgfxNative.updateDynamicVertexBuffer(handle, 0, packed, 0, length);
             } else {
-                BgfxNative.updateDynamicVertexBuffer(handle, 0, bytes);
+                BgfxNative.updateDynamicVertexBuffer(handle, 0, staging, length);
             }
             dirty = false;
             return;
@@ -387,20 +436,29 @@ public final class BgfxBuffer extends GpuBuffer {
 
         int created;
         if (isIndex) {
-            created = BgfxNative.createDynamicIndexBuffer(bytes, index32, true);
+            if (packed != null) {
+                created = BgfxNative.createDynamicIndexBuffer(packed, length, index32, true);
+            } else {
+                created = BgfxNative.createDynamicIndexBuffer(staging, length, index32, true);
+            }
         } else if (layout != null) {
-            created = BgfxNative.createDynamicVertexBuffer(bytes,
-                    layout.attribs(), layout.counts(), layout.types(),
-                    layout.normalized(), layout.asInt(), true);
+            if (packed != null) {
+                created = BgfxNative.createDynamicVertexBuffer(packed, length,
+                        layout.attribs(), layout.counts(), layout.types(),
+                        layout.normalized(), layout.asInt(), true);
+            } else {
+                created = BgfxNative.createDynamicVertexBuffer(staging, length,
+                        layout.attribs(), layout.counts(), layout.types(),
+                        layout.normalized(), layout.asInt(), true);
+            }
         } else {
-            LOG.error("cannot create vertex buffer of {} bytes: no pipeline layout",
-                    bytes.length);
+            LOG.error("cannot create vertex buffer of {} bytes: no pipeline layout", length);
             return;
         }
 
         if (created == BgfxNative.INVALID_HANDLE) {
             LOG.error("bgfx rejected {} buffer of {} bytes (pools: idx {} vtx {})",
-                    isIndex ? "index" : "vertex", bytes.length,
+                    isIndex ? "index" : "vertex", length,
                     BgfxNative.poolStats()[0], BgfxNative.poolStats()[1]);
             handle = BgfxNative.INVALID_HANDLE;
             uploaded = false;
