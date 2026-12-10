@@ -113,6 +113,15 @@ public final class PackUniformMap {
     private static final String CAMERA_OFFSET = "CameraOffset";
 
     /**
+     * The block holding the fog colour, and the member inside it.
+     *
+     * <p>Used as the source for {@code skyColor}, because it is the only sky-ish
+     * colour a terrain draw actually receives. See {@link #derived}.
+     */
+    private static final String FOG_BLOCK = "Fog";
+    private static final String FOG_COLOUR = "FogColor";
+
+    /**
      * The viewport size, which the pack divides screen coordinates by.
      *
      * <p>This is the cause of terrain that goes black only in certain places and
@@ -230,14 +239,58 @@ public final class PackUniformMap {
      * and therefore reachable by {@code bgfx_set_uniform}. See
      * {@code PackTranspiler}, which emits these names.
      *
-     * <p>Identity is the correct value, not a fallback. OptiFine's texture matrices
-     * default to identity and a pack only sets a translation for animated
-     * textures, so identity reproduces "no animation" exactly.
+     * <p>Identity is the correct value for <b>unit 0</b>, not a fallback. OptiFine's
+     * texture matrices default to identity and a pack only sets a translation for
+     * animated textures, so identity reproduces "no animation" exactly.
+     *
+     * <p><b>Unit 1 is not identity</b>: see {@link #LIGHTMAP_SCALE}.
      */
-    private static final String[] TEXTURE_MATRIX = {
-            "u_textureMatrix0",
-            "u_textureMatrix1",
-    };
+    private static final String TEXTURE_MATRIX_0 = "u_textureMatrix0";
+
+    /**
+     * The scale {@code u_textureMatrix1} applies, and why it is not identity.
+     *
+     * <p>{@code gl_TextureMatrix[1]} is the <em>lightmap</em> unit, applied to
+     * {@code gl_MultiTexCoord1} — the vertex's {@code UV2} attribute. UV2 is
+     * <b>not</b> normalised: vanilla packs the light levels as {@code light * 16},
+     * so the range is {@code 0..240}, and vanilla's own terrain vertex stage
+     * recovers a texture coordinate by dividing:
+     *
+     * <pre>
+     *   minecraft_sample_lightmap: clamp((uv / 256.0) + 0.5 / 16.0, ...)
+     * </pre>
+     *
+     * <p>Complementary does the same division through the matrix, because that is
+     * where OptiFine/Iris put it. Its terrain vertex stage is:
+     *
+     * <pre>
+     *   vec2 lmCoord = (gl_TextureMatrix[1] * gl_MultiTexCoord1).xy;
+     *   return clamp((lmCoord - 0.03125) * 1.06667, 0.0, 1.0);
+     * </pre>
+     *
+     * <p>The {@code -0.03125} is {@code -0.5/16} and the {@code 1.06667} is
+     * {@code 16/15}, i.e. exactly the pair that turns {@code (light + 0.5) / 16}
+     * into {@code light / 15}. That only holds if {@code lmCoord} already arrived
+     * divided by 256.
+     *
+     * <p>With identity bound instead, the pack receives the raw {@code 0..240}: the
+     * darkest possible light (0) arrives as 8, and
+     * {@code (8 - 0.03125) * 1.06667 = 8.5} — clamped to <b>1.0</b>. So every
+     * fragment reads full block light <em>and</em> full sky light no matter what
+     * the level actually is. The visible result is that torches and daylight both
+     * sit at maximum and the sun and sky barely change the picture — light levels
+     * stop being information at all.
+     *
+     * <p>Bliss corroborates the convention from the other side: it ignores the
+     * matrix and divides by hand ({@code gl_MultiTexCoord1.xy / 240.0}), which is
+     * only necessary if nothing upstream has normalised the attribute.
+     *
+     * <p>Only the scale is set. A translation would place the sample at the texel
+     * centre, but the pack's own {@code -0.5/16} already accounts for that, so
+     * adding one here would cancel it and shift every light level by half a step.
+     */
+    private static final String TEXTURE_MATRIX_1 = "u_textureMatrix1";
+    private static final float LIGHTMAP_SCALE = 1.0f / 256.0f;
 
     private PackUniformMap() {}
 
@@ -293,15 +346,29 @@ public final class PackUniformMap {
         // NOT be left equal, and must not be identity: see GBUFFER_MODEL_VIEW.
         gbufferModelView(supplied, blockOffsets, out);
 
-        byte[] identity = identity4x4();
-
-        // One identity per texture matrix. They are plain `mat4` block members
-        // (see TEXTURE_MATRIX), so they are bound by name exactly like any other
-        // pack member — no bracket-element form is involved.
-        for (String name : TEXTURE_MATRIX) {
-            out.put(name, identity);
-        }
+        // Unit 0 is identity; unit 1 is the lightmap scale. They are plain `mat4`
+        // block members (see the TEXTURE_MATRIX_* notes), so they are bound by name
+        // exactly like any other pack member — no bracket-element form is involved.
+        out.put(TEXTURE_MATRIX_0, identity4x4());
+        out.put(TEXTURE_MATRIX_1, lightmapScale4x4());
         return out;
+    }
+
+    /**
+     * A std140 {@code mat4} that scales UV2 into the lightmap's texture coordinate
+     * space. See {@link #LIGHTMAP_SCALE}.
+     *
+     * <p>Only the x and y diagonal is scaled. The z and w diagonals stay 1 so that
+     * {@code mat4 * vec4(uv, 0.0, 1.0)} leaves the homogeneous component alone — the
+     * transpiler widens {@code gl_MultiTexCoord1} with {@code w = 1}, and a zero
+     * there would turn the product's w into 0 and make any later division by it
+     * undefined.
+     */
+    private static byte[] lightmapScale4x4() {
+        byte[] b = identity4x4();
+        writeFloat(b, 0, LIGHTMAP_SCALE);   // column 0, row 0 -> x scale
+        writeFloat(b, 20, LIGHTMAP_SCALE);  // column 1, row 1 -> y scale
+        return b;
     }
 
     /**
@@ -454,15 +521,30 @@ public final class PackUniformMap {
         // would only rescale, and the caller normalises the result, so the scale is
         // dropped rather than computed: that also avoids producing Inf/NaN when the
         // matrix is singular, which a zero-filled matrix would be.
-        float c00 = m[4] * m[8] - m[5] * m[7];
-        float c01 = m[5] * m[6] - m[3] * m[8];
-        float c02 = m[3] * m[7] - m[4] * m[6];
-        float c10 = m[2] * m[7] - m[1] * m[8];
-        float c11 = m[0] * m[8] - m[2] * m[6];
-        float c12 = m[1] * m[6] - m[0] * m[7];
-        float c20 = m[1] * m[5] - m[2] * m[4];
-        float c21 = m[2] * m[3] - m[0] * m[5];
-        float c22 = m[0] * m[4] - m[1] * m[3];
+        //
+        // Column-major indexing, matching how m[] was filled: element (row, col)
+        // lives at m[col * 3 + row]. Writing these entries out in ROW-major order
+        // (the obvious reading of the textbook formulas) silently produces the
+        // transpose of the cofactor matrix instead — and since C^T is the adjugate,
+        // that is `det * inverse`, not `inverse^T`.
+        //
+        // That mistake is invisible on the diagonal, which is why it survived: for
+        // an orthonormal camera rotation the result still looked like a rotation.
+        // But it is the wrong one. Measured, the pack received
+        // `u_normalMatrix == R^T` where the shader needs `R`, so
+        // `normalize(u_normalMatrix * a_normal)` produced a view-space normal
+        // rotated the wrong way. Lighting was correct only at the single camera
+        // orientation where R == I, and drifted as the camera turned — the reported
+        // "lighting changes with view angle".
+        float c00 = m[4] * m[8] - m[7] * m[5];
+        float c10 = m[6] * m[5] - m[3] * m[8];
+        float c20 = m[3] * m[7] - m[6] * m[4];
+        float c01 = m[7] * m[2] - m[1] * m[8];
+        float c11 = m[0] * m[8] - m[6] * m[2];
+        float c21 = m[6] * m[1] - m[0] * m[7];
+        float c02 = m[1] * m[5] - m[4] * m[2];
+        float c12 = m[3] * m[2] - m[0] * m[5];
+        float c22 = m[0] * m[4] - m[3] * m[1];
 
         // If the cofactor matrix is all zeros the source is singular and any value
         // would be meaningless. Fall back to identity so `normalize(M * n)` yields
@@ -485,6 +567,11 @@ public final class PackUniformMap {
         // Order is column-major (m00 m10 m20, m01 m11 m21, m02 m12 m22), matching
         // how bgfx's Metal commit reads it: it walks `value += 9` per matrix and
         // fills columns 0..2 from consecutive triples.
+        //
+        // The `c<row><col>` names above already follow that order — c00 c10 c20 is
+        // element (0,0), (1,0), (2,0), i.e. column 0 — so they are emitted in the
+        // order they are named. Reordering these to match a row-major reading of
+        // the formulas is what would transpose the matrix.
         byte[] out = new byte[36];
         writeFloat(out, 0, c00);
         writeFloat(out, 4, c10);
@@ -775,6 +862,77 @@ public final class PackUniformMap {
         float sunAngle = sunAngleFromLevel();
         if (!Float.isNaN(sunAngle)) {
             out.put("sunAngle", scalar(sunAngle));
+        }
+
+        // skyColor and fogColor, both from vanilla's Fog.FogColor.
+        //
+        // This is the one source that actually reaches a terrain draw. The
+        // alternatives were tried and are not available here:
+        //  * the backbuffer clear — the world pass declares NO clear (vanilla
+        //    clears via RenderSystem separately), so nothing publishes a colour;
+        //  * LightmapInfo.SkyLightColor — terrain draws do not receive that block
+        //    (it belongs to the lightmap generation pipeline).
+        //
+        // Fog.FogColor, by contrast, is in every terrain pipeline's uniform block
+        // precisely because terrain fogs, and vanilla builds it from the biome's
+        // sky/fog colour. It is therefore the sky the world is seen against.
+        //
+        // The pack derives its ENTIRE ambient term from skyColor:
+        //   noonClearAmbientColor = pow(skyColor, 0.75) * 0.85
+        // Unbound, `pow(0, 0.75)` is exactly 0, so ambient is identically zero and
+        // every surface the sun does not directly light renders black — while
+        // torches keep working, because block light comes from the lightmap and not
+        // from this. That split is the reported symptom.
+        //
+        // fogColor is set from the same value: the pack uses it only for underwater
+        // and nether tinting, so an approximate sky-coloured value is better than
+        // the black it otherwise gets, and it must not be left to drift.
+        byte[] fog = supplied.get(FOG_BLOCK);
+        Map<String, Integer> fogAt = blockOffsets.get(FOG_BLOCK);
+        if (fog != null && fogAt != null) {
+            Integer at = fogAt.get(FOG_COLOUR);
+            if (at != null && at + 12 <= fog.length) {
+                byte[] colour = new byte[16];
+                // Read r/g/b only: std140 pads vec3 to 16 bytes, and the pack
+                // declares these as vec3, so the fourth component is not read.
+                System.arraycopy(fog, at, colour, 0, 12);
+                out.put("skyColor", colour);
+                out.put("fogColor", colour);
+            }
+        }
+
+        // screenBrightness, which the pack turns into `vsBrightness`:
+        //
+        //   vsBrightness = clamp(screenBrightness, 0.0, 1.0)
+        //
+        // and then uses to lift the night ambient and the minimum light floor:
+        //
+        //   nightClearAmbientColor = vec3(0.081, 0.108, 0.153)
+        //                          * (1.55 + vsBrightness * 0.77)
+        //
+        // Unbound it is 0, i.e. the darkest possible night, which is why the world
+        // went fully black at night rather than dimly blue. It is vanilla's gamma
+        // option normalised to 0..1; vanilla's own default gamma sits at 0.5.
+        Float brightness = screenBrightness();
+        if (brightness != null) {
+            out.put("screenBrightness", scalar(brightness));
+        }
+    }
+
+    /**
+     * Vanilla's brightness option as {@code [0,1]}, or null when unavailable.
+     *
+     * <p>Vanilla stores gamma in {@code [0,1]} already (its slider is a percentage
+     * of the same range), so this is a read rather than a conversion. Iris passes
+     * the identical number as {@code screenBrightness}.
+     */
+    private static Float screenBrightness() {
+        try {
+            var client = net.minecraft.client.Minecraft.getInstance();
+            if (client == null) return null;
+            return client.options.gamma().get().floatValue();
+        } catch (RuntimeException | LinkageError e) {
+            return null;
         }
     }
 

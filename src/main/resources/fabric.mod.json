@@ -1,18 +1,18 @@
 {
 	"schemaVersion": 1,
-	"id": "modid",
+	"id": "thermite",
 	"version": "${version}",
-	"name": "Example Mod",
-	"description": "This is an example description! Tell everyone what your mod is about!",
+	"name": "Thermite",
+	"description": "A bgfx (Metal/Vulkan/D3D11) rendering backend for Minecraft, replacing the OpenGL path.",
 	"authors": [
-		"Me!"
+		"Psipheron"
 	],
 	"contact": {
-		"homepage": "https://fabricmc.net/",
-		"sources": "https://github.com/FabricMC/fabric-example-mod"
+		"homepage": "https://github.com/Psipheron/thermite",
+		"sources": "https://github.com/Psipheron/thermite"
 	},
-	"license": "CC0-1.0",
-	"icon": "assets/modid/icon.png",
+	"license": "MIT",
+	"icon": "assets/thermite/icon.png",
 	"environment": "*",
 	"entrypoints": {
 		"main": [
@@ -23,9 +23,9 @@
 		]
 	},
 	"mixins": [
-		"modid.mixins.json",
+		"thermite.mixins.json",
 		{
-			"config": "modid.client.mixins.json",
+			"config": "thermite.client.mixins.json",
 			"environment": "client"
 		}
 	],

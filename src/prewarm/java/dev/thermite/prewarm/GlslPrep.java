@@ -142,6 +142,32 @@ public final class GlslPrep {
      * Reassigning them by name hash desynchronises that pairing and drops every
      * attribute, so they are left to glslang's {@code auto_map_locations}. The
      * same applies to fragment {@code out}s, which are attachments.
+     *
+     * <h2>Attributes in the fragment stage</h2>
+     *
+     * <p>The "own stage" rule above is not sufficient on its own, because a pack
+     * hands this method <em>both</em> stages in one file: the transpiler injects
+     * attribute declarations for the vertex stage but places them outside the
+     * {@code #ifdef} branches, so the fragment stage's text carries them too
+     * ({@code in vec2 a_texcoord0;}, {@code in vec4 mc_Entity;}, …). Those are
+     * not varyings, but they match the fragment {@code in} pattern and so
+     * consumed slots from the same probe map.
+     *
+     * <p>That pushed every real varying off the slot the vertex stage had chosen:
+     * measured on Complementary's {@code gbuffers_terrain}, the vertex stage wrote
+     * {@code lmCoord} at 4, {@code normal} at 7 and {@code glColorRaw} at 11,
+     * while the fragment stage — after the five injected attributes took 4–7 and
+     * 11 — read them at 8, 12 and 15. Metal rejects that pairing outright
+     * ("Fragment input(s) `user(locn8),user(locn12),user(locn15)` mismatching
+     * vertex shader output type(s) or not written by vertex shader"),
+     * {@code newRenderPipelineStateWithDescriptor} returns nil, and bgfx drops
+     * every draw that uses the program. The terrain simply does not appear.
+     *
+     * <p>So attribute-named inputs are excluded here in both stages, exactly as
+     * the vertex stage already excluded them. With them gone the two stages
+     * probe the same name sequence and agree again. Vanilla is unaffected: it
+     * never declares an {@code a_}/{@code mc_}/{@code at_} input, so the test
+     * never fires.
      */
     private static String assignVaryingLocations(String src, boolean vertexStage) {
         // Only the stage's *output side* carries inter-stage varyings: vertex
@@ -175,6 +201,17 @@ public final class GlslPrep {
             for (String one : names.split(",")) {
                 String name = one.strip();
                 if (name.isEmpty()) continue;
+                // Attribute-named inputs are not varyings, whichever stage they
+                // appear in. The vertex stage already skipped them by direction;
+                // the fragment stage cannot, because the transpiler's injected
+                // attribute declarations sit outside the stage guards (see the
+                // method note). Excluding them here keeps the probe sequence
+                // identical across a linked pair, which is what makes the two
+                // stages agree on a slot for every real varying.
+                if (isAttributeName(name)) {
+                    parts.add(indent + qual + type + " " + name + ";");
+                    continue;
+                }
                 parts.add(indent + "layout(location = " + nextFreeSlot(name, taken) + ") "
                         + qual + type + " " + name + ";");
             }
@@ -182,6 +219,24 @@ public final class GlslPrep {
         }
         m.appendTail(sb);
         return sb.toString();
+    }
+
+    /**
+     * True for a name that denotes a vertex attribute rather than a varying.
+     *
+     * <p>The prefixes are the transpiler's own: {@code a_} covers bgfx's
+     * attribute table ({@code a_position}, {@code a_color0}, {@code a_texcoordN}),
+     * and {@code mc_}/{@code at_} are the OptiFine spellings the pack writes
+     * ({@code mc_Entity}, {@code mc_midTexCoord}, {@code at_tangent}) before
+     * {@code ShaderCompiler} renames them onto {@code a_} names.
+     *
+     * <p>A prefix test rather than a table of known names deliberately: a pack
+     * may declare an attribute this code has not seen, and missing it would
+     * reintroduce exactly the skew this guards against — silently, since the
+     * shaders still compile and only the link fails.
+     */
+    private static boolean isAttributeName(String name) {
+        return name.startsWith("a_") || name.startsWith("mc_") || name.startsWith("at_");
     }
 
     /**

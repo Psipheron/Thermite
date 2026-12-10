@@ -530,6 +530,7 @@ public final class BgfxRenderPass implements RenderPass {
             System.getProperty("thermite.itemsDump") != null;
     private static final boolean DEBUG_TEXTURE_TRACE = Boolean.getBoolean("thermite.textureTrace");
     private static final boolean DEBUG_UNIFORM_DUMP = Boolean.getBoolean("thermite.uniformDump");
+    private static final boolean DEBUG_PACK_DUMP = Boolean.getBoolean("thermite.packDump");
     private static final boolean DEBUG_NO_PROJ_FIX = Boolean.getBoolean("thermite.noProjFix");
     private static final boolean DEBUG_NO_RGSS = Boolean.getBoolean("thermite.noRgss");
 
@@ -905,6 +906,10 @@ public final class BgfxRenderPass implements RenderPass {
     private static final java.util.Map<String, Integer> DEBUG_DUMPED =
             java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>());
 
+    /** One-shot guard for {@code thermite.packDump}; keys are pack member names. */
+    private static final java.util.Map<String, Integer> DEBUG_PACK_DUMPED =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>());
+
     /**
      * Pass/sampler pairs already reported as sampling the item atlas.
      *
@@ -1095,7 +1100,68 @@ public final class BgfxRenderPass implements RenderPass {
 
         warnOnceDepthMissing();
         bindTextures();
+        bindUnboundPackSamplers();
         bindUniforms();
+    }
+
+    /**
+     * Binds a "fully lit" texture into any pack sampler the pass left unbound.
+     *
+     * <p>The one that matters is the shadow map. This renderer has no shadow pass,
+     * so {@code shadowtex0}/{@code shadowtex1} are never supplied by vanilla and
+     * {@link #bindTextures} has nothing to bind for them. A pack's shadow lookup
+     * then samples an invalid texture, which reads 0, and Complementary treats 0 as
+     * "fully shadowed": {@code GetShadow} returns
+     * {@code (shadowcol * (1 - shadow0)) + shadow0} — i.e. 0 — and the direct-sun
+     * term is multiplied by it.
+     *
+     * <p>The reason this is a disc rather than a uniformly dark world is the
+     * distance guard the pack puts around it. Complementary only samples the shadow
+     * map while {@code shadowLength = shadowDistance * 0.9167 - lViewPos > 0}; with
+     * {@code shadowDistance = 192} that stops at 176 blocks, so beyond 11 chunks the
+     * term is skipped and the sun lights everything normally. That is exactly the
+     * reported symptom: "about 12 chunks around me is dark, past that it is sunny".
+     *
+     * <p>Supplying a 1x1 depth texture containing 1.0 makes every comparison sample
+     * read "not shadowed", so {@code shadowMult} is left at its initial 1.0 and
+     * sunlight is unoccluded — the same picture the pack produces under
+     * {@code SHADOW_QUALITY = -1}. It does not add shadows; it removes an
+     * occlusion term that was never real.
+     *
+     * <p>Scoped to {@code shadow*} samplers on purpose: other unbound pack samplers
+     * ({@code noisetex}, {@code shadowcolor0}) have different correct fallbacks, and
+     * binding one texture for all of them would be a guess.
+     */
+    private void bindUnboundPackSamplers() {
+        if (!packOverridden) return;
+        if (program.samplerStages().isEmpty()) return;
+
+        for (var e : program.samplerStages().entrySet()) {
+            String name = e.getKey();
+            if (!name.startsWith("shadow")) continue;
+
+            // Already bound by the pass under either its pack name or vanilla's.
+            if (textures.containsKey(name)) continue;
+            if (textures.containsKey(PackPipelineMap.vanillaSamplerName(name))) continue;
+
+            int sampler = program.samplerHandle(name);
+            if (sampler == 0xffff || sampler == 0) continue;
+
+            int handle = BgfxTexture.shadowFallbackHandle();
+            if (handle == 0) continue;
+
+            // The flags passed here REPLACE the texture's creation flags rather
+            // than merging with them, so they must include COMPARE_LEQUAL or the
+            // bind is an ordinary depth texture and `sample_compare` returns a raw
+            // depth instead of an occluded/not-occluded answer. See
+            // BgfxTexture.shadowFallbackSamplerFlags.
+            BgfxNative.setTexture(e.getValue(), sampler, handle,
+                    BgfxTexture.shadowFallbackSamplerFlags());
+            if (tracing()) {
+                trace.add("SHADOW-FALLBACK " + name + " stage=" + e.getValue()
+                        + " tex=0x" + Integer.toHexString(handle));
+            }
+        }
     }
 
     /** Pipelines already warned about for lacking a depth target. */
@@ -1658,6 +1724,26 @@ public final class BgfxRenderPass implements RenderPass {
             MemorySegment.copy(bytes, 0, seg, ValueLayout.JAVA_BYTE, 0, len);
             BgfxNative.setUniform(slot.handle(), seg.address(), slot.setUniformNum());
 
+            if (DEBUG_PACK_DUMP) {
+                int seen = DEBUG_PACK_DUMPED.merge(e.getKey(), 1, Integer::sum);
+                if (seen <= UNIFORM_DUMP_REPEATS) {
+                    StringBuilder sb = new StringBuilder();
+                    int dumpN = Math.min(len, 16) / 4;
+                    for (int i = 0; i < dumpN; i++) {
+                        int bits = ((bytes[i * 4    ] & 0xff))
+                                  | ((bytes[i * 4 + 1] & 0xff) << 8)
+                                  | ((bytes[i * 4 + 2] & 0xff) << 16)
+                                  | ((bytes[i * 4 + 3] & 0xff) << 24);
+                        if (i > 0) sb.append(", ");
+                        sb.append(String.format("%.4f", Float.intBitsToFloat(bits)));
+                    }
+                    System.out.printf("packDump %s handle=0x%s num=%d vals=[%s]%n",
+                            e.getKey(),
+                            Integer.toHexString(slot.handle()),
+                            slot.setUniformNum(),
+                            sb);
+                }
+            }
             if (tracing()) {
                 trace.add("PACKBIND " + e.getKey() + " handle=0x"
                         + Integer.toHexString(slot.handle()) + " num=" + slot.setUniformNum()

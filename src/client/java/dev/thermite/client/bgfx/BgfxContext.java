@@ -755,6 +755,15 @@ public final class BgfxContext {
         BgfxNative.frame(false);
         framesPresented++;
 
+        // Drain any completed capture readback from the previous frame and, if a
+        // screenshot was requested for this frame, queue a blit+readback into a
+        // Java-owned staging texture (see BgfxCapture for why this is needed at all).
+        if (captureWanted()) {
+            BgfxCapture.poll();
+            BgfxCapture.maybeCapture(backbufferWidth, backbufferHeight,
+                    BgfxTexture.mainColorHandle());
+        }
+
         if (framesPresented % 300 == 0) {
             // numDraw/numPrims are the backend's own counts: if draws were issued
             // they appear here, and if the count is 0 the submit path is the

@@ -17,11 +17,10 @@ import java.util.Map;
  * concept) and vanilla's is per-render-type (solid/cutout/translucent variants),
  * so the mapping is many-to-one and has to be stated explicitly somewhere.
  *
- * <p>Deliberately small. Only the entries needed to draw terrain are mapped; an
- * unmapped pipeline falls through to the vanilla artifact and keeps working.
- * That is what makes this safe to enable one program at a time — mapping a
- * program whose uniforms are not yet supplied would replace a working draw with a
- * broken one.
+ * <p>Deliberately small. Only terrain is mapped; an unmapped pipeline falls
+ * through to the vanilla artifact and keeps working. That is what makes this
+ * safe to enable one program at a time — mapping a program whose uniforms are
+ * not yet supplied would replace a working draw with a broken one.
  */
 public final class PackPipelineMap {
 
@@ -47,9 +46,42 @@ public final class PackPipelineMap {
      * the vanilla artifact cache is keyed on, so both lookups agree on identity.
      *
      * <p>Terrain maps to {@code gbuffers_terrain} for both solid and cutout: Iris
-     * runs one program for both and distinguishes them with a define. Translucent
-     * terrain stays unmapped for now because it belongs to {@code gbuffers_water},
-     * whose uniform needs are larger.
+     * runs one program for both and distinguishes them with a define.
+     *
+     * <h2>Why water is NOT mapped, though it looks like it should be</h2>
+     *
+     * <p>Vanilla draws water with {@code minecraft:pipeline/translucent_terrain}, so
+     * leaving it unmapped means water uses vanilla shading while every surrounding
+     * surface is pack-rendered. Mapping it to {@code gbuffers_water} was tried and
+     * reverted: the pack's water surface samples buffers this renderer cannot
+     * provide, and the result is a per-pixel noise pattern (measured: a "QR code"
+     * checker over the water area) rather than a plausible water surface.
+     *
+     * <p>The reason it does not degrade gently is specific and worth recording.
+     * {@code gbuffers_water}'s reflection path is <b>unconditional</b>:
+     *
+     * <pre>
+     *   #if WATER_REFLECT_QUALITY &gt;= 0
+     *       vec4 reflection = GetReflection(..., depthtex1, ...);
+     *       color.rgb = mix(color.rgb, reflection.rgb, fresnelM);
+     *   #endif
+     * </pre>
+     *
+     * <p>Every shipped profile sets {@code WATER_REFLECT_QUALITY} to at least 1
+     * ({@code shaders.properties}, POTATO included), so there is no configuration in
+     * which that branch is skipped. {@code depthtex1} and the reflection target are
+     * produced by gbuffer passes this renderer does not run, so they read as
+     * uninitialised and the mix injects that garbage at full strength.
+     *
+     * <p>Contrast terrain: {@code gbuffers_terrain} declares {@code noisetex} too,
+     * but only reads it inside paths gated on features that are off by default, so
+     * an unbound sampler there costs nothing. The difference is not "how many
+     * samplers" — it is whether an unbound sampler is reachable from the default
+     * configuration.
+     *
+     * <p>So water needs the same substrate god rays do: a readable depth texture and
+     * a reflection render target, i.e. the gbuffer/composite chain. Until that
+     * exists, vanilla water is the better picture.
      */
     private static final Map<String, String> BY_LOCATION = Map.of(
             "minecraft:pipeline/solid_terrain", "gbuffers_terrain",
@@ -87,6 +119,22 @@ public final class PackPipelineMap {
      */
     public static String packSamplerName(String vanillaName) {
         return SAMPLER_ALIAS.getOrDefault(vanillaName, vanillaName);
+    }
+
+    /**
+     * Vanilla's name for a pack sampler, or the input unchanged.
+     *
+     * <p>The inverse of {@link #packSamplerName}, needed to answer "did the pass
+     * already bind this pack sampler under its vanilla name?". Without it a
+     * fallback would overwrite a real binding: the pass binds {@code Sampler0},
+     * which maps to {@code tex}, and a check against the pack's name alone would
+     * not see it.
+     */
+    public static String vanillaSamplerName(String packName) {
+        for (var e : SAMPLER_ALIAS.entrySet()) {
+            if (e.getValue().equals(packName)) return e.getKey();
+        }
+        return packName;
     }
 
     /** Pack entries actually loaded, for the startup log. */

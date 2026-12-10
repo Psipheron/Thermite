@@ -212,8 +212,27 @@ public final class BgfxTexture extends GpuTexture {
     int handle() {
         if (closed) return 0;
         if (handle != 0) return handle;
-        return allocate();
+        int h = allocate();
+        // Side-channel: surface the Main / Color backbuffer handle for diagnostics
+        // like {@link BgfxCapture}. The label is fixed by vanilla; checking for it
+        // here is the cheapest hook into the texture creation path.
+        if (h != 0 && h != 0xffff) {
+            String l = getLabel();
+            if (l != null && l.startsWith("Main / Color")) {
+                mainColorHandle = h;
+            }
+        }
+        return h;
     }
+
+    /** bgfx handle of vanilla's main backbuffer (Main / Color). 0xffff until set. */
+    static volatile int mainColorHandle = 0xffff;
+
+    /**
+     * Read-back accessor used by {@link BgfxCapture} to obtain the Main / Color
+     * handle for capture. Public so the capture subsystem can call it.
+     */
+    public static int mainColorHandle() { return mainColorHandle; }
 
     /**
      * True when this texture is a cube map rather than a 2D texture (array).
@@ -692,6 +711,98 @@ public final class BgfxTexture extends GpuTexture {
     static int itemsAtlasHandle = 0;
     static int itemsAtlasWidth;
     static int itemsAtlasHeight;
+
+    /**
+     * A 1x1 "nothing is shadowing this" depth texture, bound in place of the
+     * pack's shadow map.
+     *
+     * <p>There is no shadow pass in this renderer: {@code shadowtex0} and
+     * {@code shadowtex1} are never rendered into, so binding them leaves bgfx with
+     * an invalid texture handle and every {@code sample_compare} reads 0. The pack
+     * treats 0 as "entirely in shadow" — {@code GetShadow} returns
+     * {@code (shadowcol * (1 - shadow0)) + shadow0}, i.e. 0 — and multiplies the
+     * direct-sun term by it.
+     *
+     * <p>What makes that a precise, recognisable symptom rather than uniform
+     * darkness is the distance guard around it. Complementary applies the shadow
+     * term only while {@code shadowLength = shadowDistance * 0.9167 - lViewPos > 0},
+     * with {@code shadowDistance = 192}, so beyond 176 blocks the term is skipped
+     * entirely and the sun lights the terrain normally. The result is a dark disc
+     * exactly 11 chunks in radius with a correct sunny world outside it — measured
+     * against a real report of "about 12 chunks around me is dark, past that it is
+     * sunny".
+     *
+     * <p>So the fallback is "fully lit": depth 1.0 everywhere. A comparison sample
+     * against 1.0 passes whenever the fragment's own depth is ≤ 1.0, which yields
+     * {@code shadow0 = 1} and leaves {@code shadowMult} untouched. That reproduces
+     * the no-shadow configuration the pack already supports
+     * ({@code SHADOW_QUALITY = -1}), where direct sunlight is unoccluded. It is not
+     * a shadow implementation; it is the absence of one, made explicit.
+     */
+    static int shadowFallback = 0;
+
+    /**
+     * Creates {@link #shadowFallback} once, returning 0 if bgfx rejects it.
+     *
+     * <p>Created lazily on first bind rather than at startup so a build with no
+     * pack never allocates it. Depth format {@code D32F} with a single texel, and
+     * the value written is the float 1.0 so a comparison sample reads "not
+     * shadowed". Sampling is clamped so the single texel is returned for every
+     * coordinate rather than wrapping to nothing.
+     */
+    static int shadowFallbackHandle() {
+        if (shadowFallback != 0) return shadowFallback;
+        try (java.lang.foreign.Arena arena = java.lang.foreign.Arena.ofConfined()) {
+            java.lang.foreign.MemorySegment px =
+                    arena.allocate(java.lang.foreign.ValueLayout.JAVA_FLOAT, 1);
+            px.set(java.lang.foreign.ValueLayout.JAVA_FLOAT, 0, 1.0f);
+            int h = BgfxNative.createTexture2DWithPixels(1, 1,
+                    BgfxNative.TEXTURE_FORMAT_D32F,
+                    FLAGS_CLAMP_POINT | SAMPLER_COMPARE_LEQUAL,
+                    px, 4);
+            if (h == 0xffff) {
+                LOG.error("bgfx rejected the shadow fallback texture");
+                return 0;
+            }
+            shadowFallback = h;
+            LOG.info("registered shadow fallback texture 0x{} (depth 1.0 = fully lit)",
+                    Integer.toHexString(h));
+            return h;
+        }
+    }
+
+    /**
+     * The sampler flags {@code bgfx_set_texture} must pass for
+     * {@link #shadowFallbackHandle}.
+     *
+     * <p>The flags given to {@code bgfx_set_texture} <em>replace</em> the ones the
+     * texture was created with ({@code Binding::setTexture} in bgfx_p.h copies
+     * {@code _flags} straight into the bind), so a bind that passes only
+     * clamp bits silently drops {@link #SAMPLER_COMPARE_LEQUAL}. bgfx then binds
+     * an ordinary depth texture instead of a comparison sampler: the shader's
+     * {@code sample_compare} still returns a number, but it is a raw depth read
+     * rather than the "is this fragment nearer than the stored depth" answer, so
+     * {@code GetShadow} gets a value that has nothing to do with occlusion and the
+     * sun term is scaled by it.
+     */
+    static int shadowFallbackSamplerFlags() {
+        return (int) ((FLAGS_CLAMP_POINT | SAMPLER_COMPARE_LEQUAL) & 0xffffffffL);
+    }
+
+    /**
+     * {@code BGFX_SAMPLER_COMPARE_LEQUAL}.
+     *
+     * <p>0x00020000, from bgfx's {@code defines.h}. This is the bit that makes the
+     * sampler a depth-comparison sampler, which is what the pack's
+     * {@code sampler2DShadow} lookups require: without it the texture is an
+     * ordinary depth texture and {@code sample_compare} has no compare function
+     * configured.
+     *
+     * <p>Note 0x00000400 is {@code BGFX_SAMPLER_MIP_POINT}, not a compare mode — an
+     * easy mix-up, and wrong here in a way that fails silently: the sample still
+     * returns a number, it is just not the comparison the shader asked for.
+     */
+    private static final long SAMPLER_COMPARE_LEQUAL = 0x0000000000020000L;
 
     /**
      * Bumped every time the item atlas is created, and the frame it was created on.

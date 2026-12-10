@@ -262,15 +262,20 @@ class GlslPrepUniformsTest {
      * The location must not depend on declaration order within a stage: a
      * fragment shader declaring its inputs in a different order than the vertex
      * shader declared its outputs still has to agree.
+     *
+     * <p>The names are deliberately <em>not</em> {@code a_}-prefixed. That prefix
+     * marks a vertex attribute, and attributes are excluded from location probing
+     * (see {@link #fragmentAttributesDoNotShiftVaryings}), so an {@code a_} name
+     * here would be testing that exclusion rather than order independence.
      */
     @Test
     void varyingLocationIsOrderIndependent() {
         String[] orders = {
-                "#version 330\nout vec2 a_uv;\nout float b_light;\nvoid main() { }",
-                "#version 330\nout float b_light;\nout vec2 a_uv;\nvoid main() { }",
+                "#version 330\nout vec2 uv;\nout float lightLevel;\nvoid main() { }",
+                "#version 330\nout float lightLevel;\nout vec2 uv;\nvoid main() { }",
         };
-        int first = locationOf(prep().transform(orders[0], 450, true).source(), "a_uv");
-        int second = locationOf(prep().transform(orders[1], 450, true).source(), "a_uv");
+        int first = locationOf(prep().transform(orders[0], 450, true).source(), "uv");
+        int second = locationOf(prep().transform(orders[1], 450, true).source(), "uv");
         assertEquals(first, second,
                 "reordering declarations must not move a varying's location");
     }
@@ -380,6 +385,74 @@ class GlslPrepUniformsTest {
 
         assertFalse(out.contains("layout(location = ") && out.contains("in vec3 Position"),
                 "vertex attributes must not be given a name-hashed location");
+    }
+
+    /**
+     * Attribute declarations in the <em>fragment</em> stage must not consume
+     * varying slots.
+     *
+     * <p>A pack hands both halves of the program to {@link GlslPrep} in one file,
+     * and {@code PackTranspiler} injects the attribute declarations outside the
+     * stage guards, so the fragment stage's text carries {@code in vec2
+     * a_texcoord0;} and friends even though they are only meaningful to the vertex
+     * stage. Those matched the fragment {@code in} pattern and took slots from the
+     * same probe map, which pushed every real varying off the location the vertex
+     * stage had chosen.
+     *
+     * <p>Measured on Complementary's {@code gbuffers_terrain}: the vertex stage
+     * wrote {@code lmCoord} at 4 and {@code normal} at 7, the fragment stage read
+     * them at 8 and 12. Metal rejects that with "Fragment input(s)
+     * `user(locn8),user(locn12)` mismatching vertex shader output type(s) or not
+     * written by vertex shader", and bgfx then drops every draw using the program —
+     * which is why terrain vanished while non-pack draws kept working.
+     *
+     * <p>This is the regression test for that: the two stages must agree even when
+     * only the fragment text carries the attributes.
+     */
+    @Test
+    @DisplayName("fragment attribute declarations do not shift varying locations")
+    void fragmentAttributesDoNotShiftVaryings() {
+        // The vertex half is what the pack actually declares: attributes are
+        // compiled out here, so only the varyings matter.
+        String vertex = """
+                #version 130
+                out vec2 lmCoord;
+                out vec3 normal;
+                out vec4 glColorRaw;
+                void main() { }
+                """;
+        // The fragment half keeps the injected attributes ahead of the varyings,
+        // in the order the transpiler emits them.
+        String fragment = """
+                #version 130
+                in vec2 a_texcoord0;
+                flat in ivec2 a_texcoord2;
+                in vec3 a_position;
+                in vec4 a_color0;
+                in vec3 a_normal;
+                in vec2 lmCoord;
+                in vec3 normal;
+                in vec4 glColorRaw;
+                void main() { }
+                """;
+
+        String vs = prep().transform(vertex, 450, true).source();
+        String fs = prep().transform(fragment, 450, false).source();
+
+        for (String varying : new String[]{"lmCoord", "normal", "glColorRaw"}) {
+            assertEquals(locationOf(vs, varying), locationOf(fs, varying),
+                    varying + " must land on the same location in both stages; the"
+                            + " fragment stage's attribute declarations must not consume"
+                            + " varying slots. vs:\n" + vs + "\nfs:\n" + fs);
+        }
+
+        // The attributes themselves must still be declared (the vertex stage needs
+        // them), but with no explicit location, so glslang's auto-map pairs them
+        // with bgfx's VertexLayout as before.
+        assertTrue(fs.contains("in vec2 a_texcoord0;"),
+                "attribute declarations must survive, got:\n" + fs);
+        assertFalse(fs.matches("(?s).*layout\\(location = \\d+\\)\\s+in vec\\d a_texcoord0;.*"),
+                "attributes must not be given a name-hashed varying location, got:\n" + fs);
     }
 
     /** Fragment outputs are attachments, not varyings, for the same reason. */
