@@ -3,8 +3,8 @@
 A bgfx-backed renderer for Minecraft Java Edition, replacing the OpenGL backend.
 
 Status: **First frame presenting.** The game runs with no OpenGL context and
-bgfx owns the window; frames present through Metal. Nothing is drawn yet — the
-image is a clear colour. Chunk rendering is not started.
+bgfx owns the window; frames present through Metal. Without prewarm artifacts
+on the classpath the renderer still boots and presents frames — see below.
 
 <br>
 
@@ -35,6 +35,15 @@ Backend library: LWJGL version 3.3.3-snapshot
 
 No `Cannot swap buffers` errors, no LWJGL version warnings, Minecraft's LWJGL
 untouched at 3.3.3. The frame loop turns at vsync with nothing drawn.
+
+**Running without prewarm artifacts.** A jar built without `./gradlew
+prewarmShaders` first still boots and presents frames — bgfx clears to the
+configured sky colour, vanilla draws its skybox and sun/moon, and every
+`RenderPipeline` lookup returns null because no matching `.bin` exists on the
+classpath. Draws are skipped rather than crashed, so the failure mode is "you
+see the clear colour and a debug overlay" rather than a hard abort. The log
+shows `missing prewarm artifact for <pipeline>` once per pipeline at first
+use.
 
 <br>
 
@@ -172,6 +181,21 @@ the buffer-slot collision that was being avoided.
 Present is therefore disabled (`DRAW_ENABLED = false` in `Presenter`, and the
 call site in `BgfxContext.frame`), and frames stay a clear colour. Everything
 else — device, window ownership, frame loop, prewarm — is unaffected.
+
+<br>
+
+## Licence
+
+thermite is MIT licensed — see `LICENSE`.
+
+It ships one prebuilt native, `libbgfx`, which statically links bgfx, bx and
+bimg (BSD-2-Clause) and ASTCENC (Apache-2.0). Those notices are reproduced in
+`THIRD_PARTY_NOTICES.md`, and both files are copied into the jar by the build,
+so a released jar carries the attribution it owes. Neither licence is copyleft,
+so they place no condition on thermite's own licence.
+
+Sodium is a compile-time dependency only and is never bundled: it is PolyForm
+Shield 1.0.0, which forbids it. See `docs/sodium-integration.md`.
 
 <br>
 

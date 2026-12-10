@@ -45,8 +45,24 @@ public final class BgfxPipelineResolver {
     /** Cache-file directory inside the jar, matching the prewarm output layout. */
     private static final String RESOURCE_ROOT = "/prewarm/msl/";
 
-    /** Must match {@code Prewarm.CACHE_FORMAT}; part of the artifact key. */
-    private static final int CACHE_FORMAT = 13;
+    /**
+     * Cache-format version baked into the runtime artifact key.
+     *
+     * <p>Must match {@code Prewarm.CACHE_FORMAT} — see {@code
+     * PackProgramLoader.CACHE_FORMAT} for the same constant. Three copies of
+     * this constant exist (Prewarm, PackProgramLoader, BgfxPipelineResolver)
+     * because the prewarm source set is intentionally not on the client
+     * classpath; the only way to keep them in lockstep today is a compile-time
+     * unit test (see {@code CacheFormatDriftTest}).
+     *
+     * <p>If this drifts from {@code Prewarm.CACHE_FORMAT}, the runtime looks for
+     * artifacts under a hash that never appears on disk — the manifests are
+     * "not found", {@code BgfxPipelineResolver} silently produces zero
+     * programs, and the world renders nothing with no error. Stale on-disk
+     * artifacts from before the drift mask this for as long as they exist;
+     * a clean rebuild surfaces it.
+     */
+    private static final int CACHE_FORMAT = 15;
 
     /**
      * Sidecar kind for a GLSL integer {@code _mtl_u} member (e.g. terrain's
