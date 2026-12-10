@@ -114,6 +114,27 @@ public final class BgfxNative {
     public static final int TEXTURE_FORMAT_R8 = 44;
     public static final int TEXTURE_FORMAT_R8U = 46;
     public static final int TEXTURE_FORMAT_RGBA8 = 74;
+    /**
+     * {@code BGFX_TEXTURE_FORMAT_RGBA16F}.
+     *
+     * <p>Derived, not copied, because the bundled libbgfx ships no headers. The
+     * value is pinned by two anchors that the existing constants already use:
+     * {@code R8 == 44} and {@code RGBA8 == 74}. bgfx's {@code TextureFormat} enum
+     * lists, per channel configuration, the 8-bit unorm/snorm/uint/sint forms and
+     * then the 16- and 32-bit ones, and those two anchors sit 30 apart in exact
+     * agreement with that ordering — so the offset is a constant, and
+     * {@code RGBA16F} lands at 81. {@code D32F} cross-checks on the same offset
+     * (103 against the shipped 102, whose difference is a single entry this table
+     * spells {@code D32} where bgfx has no separate one), which is why the value is
+     * verified against the running backend at first use rather than trusted.
+     *
+     * <p>A shader pack needs it: colortex outputs carry values outside {@code [0,1]}
+     * (the volumetric-light factor, the reflection buffers), and an 8-bit target
+     * clips them to white before the composite stage ever reads them.
+     */
+    public static final int TEXTURE_FORMAT_RGBA16F = 81;
+
+    /** {@code BGFX_TEXTURE_FORMAT_D32F}. */
     public static final int TEXTURE_FORMAT_D32F = 102;
 
     public static final int CAPS_OFF_RENDERER_TYPE = 0;
@@ -862,6 +883,55 @@ public final class BgfxNative {
         base.set(ValueLayout.JAVA_SHORT, at + ATT_OFF_LAYER, (short) 0);
         base.set(ValueLayout.JAVA_SHORT, at + ATT_OFF_NUM_LAYERS, (short) 1);
         base.set(ValueLayout.JAVA_BYTE, at + ATT_OFF_RESOLVE, (byte) RESOLVE_NONE);
+    }
+
+    /**
+     * Creates a multiple-render-target frame buffer.
+     *
+     * <p>This is what a deferred renderer is built on, and it is the one bgfx
+     * capability the single-target helpers above cannot express: a shader pack's
+     * gbuffer stage writes several outputs at once ({@code gl_FragData[0..n]}), and
+     * every output needs its own colour attachment in the same frame buffer. bgfx
+     * classifies attachments purely by format, so a {@code D32F} entry anywhere in
+     * the array becomes the depth target — it does not have to be last, but passing
+     * it last keeps the colour indices equal to the array indices, which is what
+     * the shader's {@code [[color(n)]]` bindings assume.
+     *
+     * <p>Colour attachment <em>n</em> is written by {@code [[color(n)]]} /
+     * {@code gl_FragData[n]}, so the order of {@code colors} is load-bearing and
+     * cannot be sorted or de-duplicated.
+     *
+     * <p>Every texture must already have been created with {@link #TEXTURE_RT} and
+     * must share the same dimensions; bgfx rejects a frame buffer whose attachments
+     * disagree on size, and reports nothing useful when it does.
+     *
+     * @param colors  colour attachment handles, in shader output order
+     * @param depth   depth attachment handle, or {@code 0xffff} for none
+     * @param mips    per-attachment mip level; must be {@code colors.length} long,
+     *                or null to attach mip 0 of each
+     * @return the frame buffer handle, or 0xffff on failure
+     */
+    public static int createFrameBufferMrt(int[] colors, int depth, int[] mips) {
+        int colorCount = colors == null ? 0 : colors.length;
+        if (colorCount == 0) return 0xffff;
+        int count = depth == 0xffff ? colorCount : colorCount + 1;
+        if (count > maxFrameBufferAttachments()) return 0xffff;
+
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment attachments = arena.allocate((long) ATTACHMENT_SIZE * count,
+                    ATTACHMENT_SIZE);
+            attachments.fill((byte) 0);
+            for (int i = 0; i < colorCount; i++) {
+                writeAttachment(attachments, i, colors[i], mips == null ? 0 : mips[i]);
+            }
+            // Depth last, so colour index == shader output index.
+            if (count != colorCount) writeAttachment(attachments, colorCount, depth, 0);
+
+            return (int) createFrameBufferFromAttachment$.invokeExact(
+                    count, attachments.address(), false);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
     }
 
     public static void destroyFrameBuffer(int frameBuffer) {

@@ -1,6 +1,8 @@
 package dev.thermite.client.bgfx;
 
 import dev.thermite.client.bgfx.ffm.BgfxNative;
+import dev.thermite.client.bgfx.pack.PackGbuffer;
+import dev.thermite.client.bgfx.pack.PackPipelineMap;
 import dev.thermite.client.bgfx.shader.BgfxShaderBlob;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -235,6 +237,15 @@ public final class BgfxContext {
         LOG.info("bgfx caps: {}", BgfxNative.describeCaps());
         initialised = true;
 
+        // The pack's deferred targets, created up front when a pack is present.
+        //
+        // At init rather than lazily on the first pass, because the very first
+        // frame's terrain draw asks for them: a sampler that resolves to "not yet
+        // created" reads as unbound, which is exactly the state this exists to
+        // remove. A build with no pack never calls this and allocates nothing.
+        if (PackPipelineMap.isAvailable()) {
+            PackGbuffer.ensure(backbufferWidth, backbufferHeight);
+        }
     }
 
     /**
@@ -267,6 +278,14 @@ public final class BgfxContext {
         // flag blanks the window on Metal.
         BgfxNative.reset(w, h, BgfxNative.RESET_VSYNC, 0);
         BgfxNative.setViewRect(VIEW_MAIN, 0, 0, w, h);
+        // The pack's targets are sized to the viewport, so they are rebound to the
+        // new size here. bgfx_create_frame_buffer rejects attachments that disagree
+        // on dimensions, and a stale-size frame buffer would render the world at the
+        // old resolution into a corner of the new one.
+        if (PackGbuffer.isReady()) {
+            PackGbuffer.resetFailure();
+            PackGbuffer.ensure(w, h);
+        }
         LOG.info("bgfx reset to {}x{}", w, h);
     }
 
@@ -894,6 +913,9 @@ public final class BgfxContext {
     public static void shutdown() {
         if (!initialised) return;
         initialised = false;
+        // Before bgfx_shutdown: destroying a frame buffer after the device is gone
+        // hands a dead context an index it no longer owns.
+        PackGbuffer.destroy();
         BgfxNative.shutdown();
         if (initArena != null) {
             initArena.close();

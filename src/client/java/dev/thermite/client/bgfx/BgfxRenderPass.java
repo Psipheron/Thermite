@@ -8,6 +8,7 @@ import com.mojang.blaze3d.textures.GpuSampler;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import dev.thermite.client.bgfx.ffm.BgfxNative;
+import dev.thermite.client.bgfx.pack.PackGbuffer;
 import dev.thermite.client.bgfx.pack.PackPipelineMap;
 import dev.thermite.client.bgfx.pack.PackProgramLoader;
 import dev.thermite.client.bgfx.pack.PackUniformMap;
@@ -1105,32 +1106,40 @@ public final class BgfxRenderPass implements RenderPass {
     }
 
     /**
-     * Binds a "fully lit" texture into any pack sampler the pass left unbound.
+     * Binds a stand-in texture into every pack sampler the pass left unbound.
      *
-     * <p>The one that matters is the shadow map. This renderer has no shadow pass,
-     * so {@code shadowtex0}/{@code shadowtex1} are never supplied by vanilla and
-     * {@link #bindTextures} has nothing to bind for them. A pack's shadow lookup
-     * then samples an invalid texture, which reads 0, and Complementary treats 0 as
-     * "fully shadowed": {@code GetShadow} returns
-     * {@code (shadowcol * (1 - shadow0)) + shadow0} — i.e. 0 — and the direct-sun
-     * term is multiplied by it.
+     * <p>Vanilla supplies textures only under its own names ({@code Sampler0}, the
+     * lightmap), so every pack sampler outside that set arrives here unbound. Two
+     * families matter and they need different stand-ins:
      *
-     * <p>The reason this is a disc rather than a uniformly dark world is the
-     * distance guard the pack puts around it. Complementary only samples the shadow
-     * map while {@code shadowLength = shadowDistance * 0.9167 - lViewPos > 0}; with
-     * {@code shadowDistance = 192} that stops at 176 blocks, so beyond 11 chunks the
-     * term is skipped and the sun lights everything normally. That is exactly the
-     * reported symptom: "about 12 chunks around me is dark, past that it is sunny".
+     * <ul>
+     *   <li><b>{@code shadow*}</b> — this renderer has no shadow pass, so
+     *       {@code shadowtex0}/{@code shadowtex1} are never rendered into. An
+     *       invalid bind reads 0, and Complementary treats 0 as "fully shadowed":
+     *       {@code GetShadow} returns {@code (shadowcol * (1 - shadow0)) + shadow0},
+     *       i.e. 0, and the whole direct-sun term is multiplied by it. What makes
+     *       that a recognisable symptom rather than uniform darkness is the
+     *       distance guard around it — the pack samples the shadow map only while
+     *       {@code shadowLength = shadowDistance * 0.9167 - lViewPos > 0}, which
+     *       with {@code shadowDistance = 192} stops at 176 blocks. Hence "about 12
+     *       chunks around me is dark, past that it is sunny". A 1x1 depth texture
+     *       holding 1.0 makes every comparison read "not shadowed", leaving
+     *       {@code shadowMult} at 1.0: not a shadow implementation, the absence of
+     *       one made explicit.</li>
+     *   <li><b>{@code colortex*}, {@code depthtex*}, {@code gaux*}</b> — the
+     *       deferred chain's buffers. {@link PackGbuffer} owns the ones this
+     *       renderer actually produces; anything else it cannot source resolves to
+     *       a cleared 1x1 placeholder, because a defined zero is a term that
+     *       switches off whereas uninitialised memory is noise. The water surface
+     *       is the case that made this concrete: it samples {@code depthtex1} on
+     *       every fragment, and an unbound read there dithers over exactly the
+     *       water area.</li>
+     * </ul>
      *
-     * <p>Supplying a 1x1 depth texture containing 1.0 makes every comparison sample
-     * read "not shadowed", so {@code shadowMult} is left at its initial 1.0 and
-     * sunlight is unoccluded — the same picture the pack produces under
-     * {@code SHADOW_QUALITY = -1}. It does not add shadows; it removes an
-     * occlusion term that was never real.
-     *
-     * <p>Scoped to {@code shadow*} samplers on purpose: other unbound pack samplers
-     * ({@code noisetex}, {@code shadowcolor0}) have different correct fallbacks, and
-     * binding one texture for all of them would be a guess.
+     * <p>Deliberately does not invent values for anything else. {@code noisetex},
+     * for instance, is only read behind pack features that are off by default, so
+     * leaving it unbound costs nothing — binding an arbitrary texture to it would
+     * be a guess that shows up as textured noise the moment such a feature is on.
      */
     private void bindUnboundPackSamplers() {
         if (!packOverridden) return;
@@ -1138,7 +1147,6 @@ public final class BgfxRenderPass implements RenderPass {
 
         for (var e : program.samplerStages().entrySet()) {
             String name = e.getKey();
-            if (!name.startsWith("shadow")) continue;
 
             // Already bound by the pass under either its pack name or vanilla's.
             if (textures.containsKey(name)) continue;
@@ -1147,18 +1155,33 @@ public final class BgfxRenderPass implements RenderPass {
             int sampler = program.samplerHandle(name);
             if (sampler == 0xffff || sampler == 0) continue;
 
-            int handle = BgfxTexture.shadowFallbackHandle();
-            if (handle == 0) continue;
+            if (name.startsWith("shadow")) {
+                int handle = BgfxTexture.shadowFallbackHandle();
+                if (handle == 0) continue;
+                // The flags passed here REPLACE the texture's creation flags rather
+                // than merging, so they must include COMPARE_LEQUAL or the bind is an
+                // ordinary depth texture and `sample_compare` returns a raw depth
+                // instead of an occluded/not-occluded answer. See
+                // BgfxTexture.shadowFallbackSamplerFlags.
+                BgfxNative.setTexture(e.getValue(), sampler, handle,
+                        BgfxTexture.shadowFallbackSamplerFlags());
+                if (tracing()) {
+                    trace.add("SHADOW-FALLBACK " + name + " stage=" + e.getValue()
+                            + " tex=0x" + Integer.toHexString(handle));
+                }
+                continue;
+            }
 
-            // The flags passed here REPLACE the texture's creation flags rather
-            // than merging with them, so they must include COMPARE_LEQUAL or the
-            // bind is an ordinary depth texture and `sample_compare` returns a raw
-            // depth instead of an occluded/not-occluded answer. See
-            // BgfxTexture.shadowFallbackSamplerFlags.
+            int handle = PackGbuffer.samplerTarget(name);
+            if (handle == BgfxNative.INVALID_HANDLE) continue;
+
+            // Clamp only: these are screen-sized buffers and the pack samples them
+            // with screen coordinates, so wrap would read the opposite edge. No
+            // point/mip flags — none of them has a mip chain.
             BgfxNative.setTexture(e.getValue(), sampler, handle,
-                    BgfxTexture.shadowFallbackSamplerFlags());
+                    (int) (0x00000002L | 0x00000008L));
             if (tracing()) {
-                trace.add("SHADOW-FALLBACK " + name + " stage=" + e.getValue()
+                trace.add("GBUFFER-FALLBACK " + name + " stage=" + e.getValue()
                         + " tex=0x" + Integer.toHexString(handle));
             }
         }
