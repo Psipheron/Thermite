@@ -56,6 +56,17 @@ public final class PackPipelineMap {
             "minecraft:pipeline/cutout_terrain", "gbuffers_terrain");
 
     /**
+     * Pack substitution is still experimental: the terrain shader does not yet
+     * have the complete vertex-format and shadow-sampler inputs expected by packs.
+     * Keep vanilla rendering as the safe default until that path is complete.
+     * Set {@code -Dthermite.enableExperimentalPack=true} to opt in to testing the
+     * current pack implementation; {@code -Dthermite.noPack=true} remains an
+     * explicit force-vanilla override.
+     */
+    private static final boolean ENABLE_EXPERIMENTAL_PACK =
+            Boolean.getBoolean("thermite.enableExperimentalPack");
+
+    /**
      * Vanilla sampler name to the pack's name for the same texture.
      *
      * <p>Needed because the render pass binds textures by <em>vanilla's</em> names
@@ -105,37 +116,27 @@ public final class PackPipelineMap {
     }
 
     /**
-     * True when pack artifacts are on the classpath.
+     * True when pack artifacts are on the classpath and experimental substitution
+     * has explicitly been enabled.
      *
      * <p>Probed once. A missing pack directory is the normal case — this is opt-in
      * — so it logs at debug, not warn. {@code prewarmPack} output has to be copied
      * into {@code /prewarm/pack/} for this to be true.
-     *
-     * <p>Probes for an actual artifact rather than for the directory entry.
-     * {@code ClassLoader.getResourceAsStream("dir/")} happens to return non-null
-     * for both a directory classpath and this build's jar, because Gradle writes
-     * directory entries — but that is a side effect of how the jar was packaged,
-     * not a guaranteed property of the format. A jar repacked without directory
-     * entries (several shading and fat-jar tools drop them) would make this probe
-     * return false and silently disable every pack program, while the artifacts
-     * sat right there next to it. Asking for a file that must exist cannot fail
-     * that way.
      */
     public static synchronized boolean isAvailable() {
         if (available != null) return available;
         // {@code -Dthermite.noPack=true} forces every pipeline back to vanilla.
-        //
-        // The two ways a pack frame can look wrong — its geometry lands in the
-        // wrong place, or its shading is wrong — are indistinguishable from the
-        // image alone, and from most logs too: both show the pack program bound
-        // and every draw submitted. Flipping the substitution off draws the same
-        // chunks with vanilla's terrain shader from the same vertex buffers, so
-        // the difference between the two frames attributes the fault to the pack
-        // or to the path underneath it. Cheaper and more decisive than reading
-        // another thousand lines of the generated MSL.
         if (Boolean.getBoolean("thermite.noPack")) {
             LOG.info("thermite.noPack is set; ignoring pack artifacts and drawing every "
                     + "pipeline with vanilla shaders");
+            available = false;
+            return false;
+        }
+        // Avoid silently substituting an incomplete experimental terrain pipeline
+        // merely because prewarm artifacts happen to be present in the build.
+        if (!ENABLE_EXPERIMENTAL_PACK) {
+            LOG.info("shader-pack substitution is experimental and disabled; set "
+                    + "thermite.enableExperimentalPack=true to opt in, using vanilla shaders");
             available = false;
             return false;
         }
