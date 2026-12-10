@@ -67,6 +67,18 @@ public final class Prewarm {
     public static final int CACHE_FORMAT = 13;
 
     /**
+     * Per-stage tracing, off by default.
+     *
+     * <p>Enabled with {@code -Dthermite.prewarmVerbose=true} or {@code --verbose}.
+     * The summary line answers "how many", which is the wrong question when
+     * something regresses: it says 10 stages failed without saying which stage of
+     * the pipeline they failed in, whether they are even fixable, or how long the
+     * successful ones took. Those three are what actually localise a fault.
+     */
+    private static boolean verbose =
+            Boolean.getBoolean("thermite.prewarmVerbose");
+
+    /**
      * One shader stage to compile.
      *
      * @param flipY true for the clip-space-Y-negated variant of a vertex shader,
@@ -188,6 +200,19 @@ public final class Prewarm {
         if (!failures.isEmpty()) {
             System.out.println("failures:");
             failures.stream().sorted().forEach(f -> System.out.println("  " + f));
+
+            // Classify, because "10 stages failed" is not actionable: a stage that
+            // needs a mod the client does not have is a different problem from one
+            // the transpiler got wrong, and only the second is a bug here.
+            java.util.Map<String, Integer> byClass = new java.util.TreeMap<>();
+            for (String f : failures) {
+                String cls = PackDiagnostics.classify(f);
+                // Collapse to a count per stage name so 9 stages + 3 .flipy
+                // variants read as 9, not 12.
+                byClass.merge(cls, 1, Integer::sum);
+            }
+            System.out.println("failure classes:");
+            byClass.forEach((k, v) -> System.out.printf("  %-28s %3d%n", k, v));
         }
         return new Stats(pipelines.size(), jobs.size(), cached, compiled,
                 failures.size(), glsl, cross, metalMs);
@@ -205,8 +230,10 @@ public final class Prewarm {
                 && Files.exists(out.resolveSibling(out.getFileName() + ".layoutbin"))) {
             return new long[]{0, 0, 0, 1};
         }
+        long jobStart = System.nanoTime();
         try {
             String raw = source.load(job.asset(), job.vertex());
+            int flatChars = raw.length();
             // A pack needs its compatibility-profile constructs rewritten before
             // GlslPrep sees them; vanilla does not. Order matters: the transpiler
             // runs first because it decides which outputs exist, and GlslPrep then
@@ -214,6 +241,7 @@ public final class Prewarm {
             if (transpiler != null) {
                 raw = transpiler.transpile(raw, job.vertex());
             }
+            int rewrittenChars = raw.length();
             GlslPrep.Result prepped = new GlslPrep(includes)
                     .transform(raw, 450, job.vertex());
             // The Y-negated variant is produced after transform() so the uniform
@@ -250,6 +278,16 @@ public final class Prewarm {
                         failures.add(job.label() + ": MSL does not compile: " + err);
                         return new long[]{0, 0, 0, 2};
                     }
+                }
+                if (verbose) {
+                    System.out.printf(
+                            "ok   %-40s flat=%d rewritten=%d prepped=%d msl=%d "
+                                    + "uniforms=%dB slots=%d samplers=%d in %dms%n",
+                            job.label(), flatChars, rewrittenChars, glsl.length(),
+                            result.source().length(), prepped.blockSize(),
+                            prepped.members().size(),
+                            result.source().split("\\[\\[texture\\(", -1).length - 1,
+                            (System.nanoTime() - jobStart) / 1_000_000);
                 }
                 return new long[]{result.glslNanos() / 1_000_000, result.crossNanos() / 1_000_000,
                         metalMs, 0};
@@ -549,6 +587,7 @@ public final class Prewarm {
         boolean metallib = rest.remove("--metallib");
         boolean dump = rest.remove("--dump");
         boolean diagnose = rest.remove("--diagnose");
+        if (rest.remove("--verbose")) verbose = true;
 
         if (dump) {
             PipelineCensus.dump();

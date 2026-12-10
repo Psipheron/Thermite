@@ -221,6 +221,26 @@ public interface PackTranspiler {
                         .replaceAll("\\bgl_Fog\\b", "u_fog");
             }
 
+            // MC 1.17+ core uniforms. Iris injects these into every pack shader;
+            // this pack uses them in exactly one place (`gbuffers_basic`'s
+            // GBUFFERS_LINE branch) and declares none of them, so without this the
+            // line pipeline fails with four undeclared identifiers.
+            //
+            // They are not a compatibility-profile concept at all — they are the
+            // modern vanilla vertex contract — so they map onto the same attribute
+            // names gl_Vertex/gl_Normal already use. That is what the lines
+            // pipeline actually carries: `Position(Float3) Color(UByte4)
+            // Normal(Byte3) Generic(Float1)`, so a_position and a_normal are both
+            // present and correctly wide. The two matrices become the same mat4
+            // uniforms gl_ProjectionMatrix and gl_ModelViewMatrix already produce,
+            // so a shader that mentions both spellings still declares each once.
+            out = replaceWithDecl(out, decls, "vaPosition", "a_position", "in vec3 a_position;");
+            out = replaceWithDecl(out, decls, "vaNormal", "a_normal", "in vec3 a_normal;");
+            out = replaceWithDecl(out, decls, "projectionMatrix",
+                    "u_projection", "uniform mat4 u_projection;");
+            out = replaceWithDecl(out, decls, "modelViewMatrix",
+                    "u_modelView", "uniform mat4 u_modelView;");
+
             // ftransform() is the definition of the fixed-function vertex path.
             //
             // The product needs a vec4 operand: a_position is vec3 (see the gl_Vertex

@@ -219,6 +219,54 @@ public final class PackDiagnostics {
         return found;
     }
 
+    /**
+     * Classifies a failure message into something actionable.
+     *
+     * <p>Exists because a bare failure list mixes two unrelated kinds of problem.
+     * {@code dh_terrain} fails because the Distant Horizons mod is not installed
+     * and supplies {@code dhProjection} and the {@code DH_BLOCK_*} material ids;
+     * no change to this project can fix it. {@code gbuffers_line} failed because
+     * the transpiler did not know about Iris's MC 1.17 core uniforms, which is a
+     * bug here. Reporting both as "failed" is what let the second hide behind the
+     * first.
+     *
+     * @return a short class name, suitable for a histogram key
+     */
+    static String classify(String message) {
+        if (message == null) return "unknown";
+        String m = message;
+
+        // Mod-supplied symbols. These are declared by the mod's own shader patch,
+        // never by the pack, so an entry point that needs them cannot be compiled
+        // without that mod present.
+        if (m.contains("clrwl_")) return "needs Colorwheel mod";
+        // Every DH symbol is dh-prefixed in camelCase (dhProjection, dhMaterialId,
+        // dhDepthTex) except the material-id constants, which are DH_UPPER_SNAKE.
+        // Matching the two prefixes rather than an enumerated list matters: I first
+        // listed the names I had seen, and dhMaterialId then fell through to
+        // "rewrite gap" — a real bug reported as a fixable one.
+        if (m.contains("dhMaterialId") || m.contains("dhProjection")
+                || m.contains("dhPreviousProjection") || m.contains("dhDepthTex")
+                || m.contains("DH_BLOCK_") || m.contains("DISTANT_HORIZONS")) {
+            return "needs Distant Horizons";
+        }
+
+        // Compiler verdicts that name a stage of our own pipeline.
+        if (m.contains("OutOfMemory") || m.contains("Out of stack")) return "shaderc stack";
+        if (m.contains("does not compile") || m.contains("metal compile failed")) return "MSL rejected";
+        if (m.contains("ConcurrentModification")) return "concurrency bug";
+        if (m.contains("NullPointer")) return "null dereference";
+
+        // A compiler diagnostic that names an undeclared identifier is a rewrite
+        // gap, which is the class worth acting on.
+        if (m.contains("undeclared identifier") || m.contains("no matching")
+                || m.contains("no matching overloaded")) {
+            return "rewrite gap";
+        }
+        if (m.contains("error:")) return "GLSL rejected";
+        return "other";
+    }
+
     /** Which external identifiers a compiler error mentions, if any. */
     static String externalCause(String detail) {
         if (detail == null) return null;
