@@ -223,7 +223,14 @@ tasks.register('prewarmPack', JavaExec) {
 	// "OutOfMemoryError: Out of stack space" from inside
 	// shaderc_compile_into_spv, which reads as a shaderc bug rather than a
 	// sizing one.
-	jvmArgs '-Dorg.lwjgl.system.stackSize=4194304'
+	//
+	// 128 KB, and NOT more. This is a per-thread allocation, so it is 128 KB per
+	// compile thread rather than one big buffer, and 131072 compiles all 96 pack
+	// artifacts in seconds. 4 MB throws the very OutOfMemoryError it is meant to
+	// prevent — on this JDK/LWJGL pair the large value fails where the small one
+	// succeeds — so this is pinned to a measured value. It was 4194304, which
+	// meant prewarmPack could never succeed.
+	jvmArgs '-Dorg.lwjgl.system.stackSize=131072'
 	systemProperty 'java.awt.headless', 'true'
 	if (!project.hasProperty('packDir')) {
 		doFirst {
@@ -234,6 +241,13 @@ tasks.register('prewarmPack', JavaExec) {
 	args = [
 		'--pack', project.findProperty('packDir') ?: '',
 		'--out', layout.buildDirectory.dir('prewarm-pack').get().asFile.absolutePath,
+		// Standard, not Identity. Identity is the *control* — it deliberately
+		// leaves every compatibility-profile builtin for the compiler to name, and
+		// compiles a fraction of a pack. It is the right default for the diagnostic
+		// (differencing the two localises a fault to the rewrite) but the wrong
+		// default for producing artifacts to ship. Without this flag the task
+		// succeeded and wrote mostly-unusable shaders with no indication why.
+		'--transpiler', project.findProperty('transpiler')?.toString() ?: 'standard',
 	]
 	if (project.hasProperty('backend')) {
 		args '--backend', project.property('backend').toString()
