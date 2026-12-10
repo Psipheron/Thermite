@@ -127,14 +127,48 @@ public interface PackTranspiler {
             // `gl_MultiTexCoord[0]` — so `highestIndex` (which looks for brackets)
             // does not apply. Using it left the construct untouched and made this
             // the single largest source of compile errors.
+            // The declared width must equal the width of the stream bgfx binds to
+            // that name, or the program fails to create: bgfx takes the Metal
+            // vertex format from the *pipeline's* VertexFormat, not from the
+            // shader, and Metal refuses to read a float2 stream into a float4
+            // input. Vanilla's terrain layout supplies float2 at a_texcoord0.
+            //
+            // Every use site therefore gets an explicit widening rather than a
+            // bare reference. GLSL does *not* promote `mat4 * vec2` — that is a
+            // type error, not an implicit w=1 — so `gl_TextureMatrix[0] *
+            // gl_MultiTexCoord0` has to become `u_textureMatrix[0] *
+            // vec4(a_texcoord0, 0.0, 1.0)`. `.t` is an alias for `.y` in GLSL
+            // (not `.w`), so the comparison uses are already correct against a
+            // vec2 and widening them costs nothing.
             if (out.contains("gl_MultiTexCoord")) {
                 java.util.TreeSet<Integer> coords = new java.util.TreeSet<>();
                 java.util.regex.Matcher cm = java.util.regex.Pattern
                         .compile("\\bgl_MultiTexCoord(\\d+)\\b").matcher(out);
                 while (cm.find()) coords.add(Integer.parseInt(cm.group(1)));
                 for (int i : coords) {
-                    decls.append("in vec4 a_texcoord").append(i).append(";\n");
-                    out = out.replaceAll("\\bgl_MultiTexCoord" + i + "\\b", "a_texcoord" + i);
+                    if (i == 1) {
+                        // gl_MultiTexCoord1 is the lightmap coordinate. Vanilla
+                        // passes it as int2 at a_texcoord2 (its own terrain shader
+                        // declares `int2 a_texcoord2 [[attribute(3)]]` and feeds it
+                        // to `UV2`), and the pack reads it only through
+                        // `gl_TextureMatrix[1] * gl_MultiTexCoord1`, so an integer
+                        // stream is what actually holds the value. Converting to
+                        // float here is what the compatibility profile did anyway.
+                        // `flat` is required, not stylistic: GLSL forbids
+                        // interpolation of an integer varying, and glslang rejects
+                        // a bare `in ivec2` in a fragment stage with "must be
+                        // qualified as flat in". Vertex-stage inputs cannot carry
+                        // an interpolation qualifier at all, so it is only added
+                        // on the fragment side.
+                        decls.append(vertex ? "in ivec2 a_texcoord2;\n"
+                                : "flat in ivec2 a_texcoord2;\n");
+                        out = out.replaceAll("\\bgl_MultiTexCoord1\\b",
+                                "vec4(vec2(a_texcoord2), 0.0, 1.0)");
+                    } else {
+                        decls.append("in vec2 a_texcoord").append(i).append(";\n");
+                        out = out.replaceAll("\\bgl_MultiTexCoord" + i + "\\b",
+                                "vec4(a_texcoord" + i + ", 0.0, 1.0)");
+                    }
                 }
             }
             // The attribute is vec3 because that is what the stream holds — vanilla

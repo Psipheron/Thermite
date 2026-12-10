@@ -84,8 +84,60 @@ class PackTranspilerRewriteTest {
                 """, true);
 
         assertFalse(out.contains("gl_MultiTexCoord"), "got:\n" + out);
-        assertTrue(out.contains("in vec4 a_texcoord0"), "got:\n" + out);
-        assertTrue(out.contains("in vec4 a_texcoord1"), "got:\n" + out);
+        assertTrue(out.contains("in vec2 a_texcoord0"), "got:\n" + out);
+        assertTrue(out.contains("in ivec2 a_texcoord2"), "got:\n" + out);
+        // Widened at the use site, because GLSL will not promote mat4 * vec2 and
+        // the pack multiplies by a texture matrix.
+        assertTrue(out.contains("vec4(a_texcoord0, 0.0, 1.0)"), "got:\n" + out);
+    }
+
+    /**
+     * The declared width has to equal the width of the stream bgfx binds to that
+     * name. bgfx takes the Metal vertex format from the pipeline's VertexFormat,
+     * not from the shader, and Metal refuses to read a float2 stream into a float4
+     * input — "cannot be read using MTLAttributeFormatFloat2". Vanilla's terrain
+     * layout supplies float2 at a_texcoord0 and int2 at a_texcoord2.
+     *
+     * <p>This is the difference between a program that builds and one that does
+     * not, so it is asserted on the declaration rather than on a use site.
+     */
+    @Test
+    @DisplayName("attribute widths match the stream vanilla actually supplies")
+    void attributeWidthsMatchStream() {
+        String out = rewrite("""
+                #version 130
+                void main() {
+                    vec4 p = gl_Vertex;
+                    vec4 c = gl_Color;
+                    vec3 n = gl_Normal;
+                    vec4 t0 = gl_MultiTexCoord0;
+                    vec4 t1 = gl_MultiTexCoord1;
+                }
+                """, true);
+
+        // Vanilla terrain: float3 a_position, float4 a_color0, float2 a_texcoord0,
+        // int2 a_texcoord2. gl_Normal is not in that layout at all.
+        assertTrue(out.contains("in vec3 a_position"), "got:\n" + out);
+        assertTrue(out.contains("in vec4 a_color0"), "got:\n" + out);
+        assertTrue(out.contains("in vec2 a_texcoord0"), "got:\n" + out);
+        assertTrue(out.contains("in ivec2 a_texcoord2"), "got:\n" + out);
+    }
+
+    /**
+     * An integer varying cannot be interpolated, so glslang rejects a bare
+     * {@code in ivec2} in a fragment stage with "must be qualified as flat in".
+     * A vertex-stage *input* cannot carry an interpolation qualifier at all, so
+     * the qualifier is only legal on one side.
+     */
+    @Test
+    @DisplayName("the lightmap attribute is flat in fragment, bare in vertex")
+    void lightmapAttributeIsFlatOnlyInFragment() {
+        String vs = rewrite("#version 130\nvoid main() { vec4 t = gl_MultiTexCoord1; }", true);
+        assertTrue(vs.contains("in ivec2 a_texcoord2"), "got:\n" + vs);
+        assertFalse(vs.contains("flat in ivec2"), "vertex inputs cannot be flat, got:\n" + vs);
+
+        String fs = rewrite("#version 130\nvoid main() { vec4 t = gl_MultiTexCoord1; }", false);
+        assertTrue(fs.contains("flat in ivec2 a_texcoord2"), "got:\n" + fs);
     }
 
     /**
