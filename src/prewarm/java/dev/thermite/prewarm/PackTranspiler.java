@@ -137,7 +137,24 @@ public interface PackTranspiler {
                     out = out.replaceAll("\\bgl_MultiTexCoord" + i + "\\b", "a_texcoord" + i);
                 }
             }
-            out = replaceWithDecl(out, decls, "gl_Vertex", "a_position", "in vec4 a_position;");
+            // The attribute is vec3 because that is what the stream holds — vanilla
+            // supplies three floats and its own terrain shader declares
+            // `float3 a_position [[attribute(0)]]`. bgfx derives the vertex format
+            // from the declared type, so a vec4 input would bind a float4 format to
+            // a 3-float stream, read the next vertex's x as this one's w, and
+            // collapse the geometry through the w divide.
+            //
+            // But gl_Vertex is a vec4 in the compatibility profile, and the pack
+            // relies on that in places: `vec4 position = matrix * gl_ModelViewMatrix
+            // * gl_Vertex;` needs a vec4 operand or glslang rejects the multiply.
+            // So the substitution restores w explicitly rather than using the bare
+            // attribute. `vec4(a_position, 1.0)` is valid everywhere gl_Vertex is
+            // used — as a matrix operand, as `.xyz`, and in an assignment — so no
+            // call site needs to be distinguished.
+            if (out.contains("gl_Vertex")) {
+                decls.append("in vec3 a_position;\n");
+                out = out.replaceAll("\\bgl_Vertex\\b(?![A-Za-z0-9_])", "vec4(a_position, 1.0)");
+            }
             out = replaceWithDecl(out, decls, "gl_Color", "a_color0", "in vec4 a_color0;");
             out = replaceWithDecl(out, decls, "gl_Normal", "a_normal", "in vec3 a_normal;");
 
@@ -171,14 +188,18 @@ public interface PackTranspiler {
             }
 
             // ftransform() is the definition of the fixed-function vertex path.
+            //
+            // The product needs a vec4 operand: a_position is vec3 (see the gl_Vertex
+            // note above), and `mat4 * vec3` is a type error. `vec4(a_position, 1.0)`
+            // is also what gl_Vertex expands to, so the two paths agree.
             if (out.contains("ftransform")) {
                 decls.append("uniform mat4 u_modelViewProjection;\n");
                 out = out.replaceAll("\\bftransform\\s*\\(\\s*\\)",
-                        "(u_modelViewProjection * a_position)");
+                        "(u_modelViewProjection * vec4(a_position, 1.0))");
                 // ftransform implies a position attribute even if gl_Vertex was
                 // never written.
-                if (!out.contains("in vec4 a_position;") && !decls.toString().contains("a_position")) {
-                    decls.append("in vec4 a_position;\n");
+                if (!decls.toString().contains("in vec3 a_position;")) {
+                    decls.append("in vec3 a_position;\n");
                 }
             }
 

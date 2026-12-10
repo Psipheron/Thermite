@@ -482,13 +482,29 @@ public final class ShaderCompiler implements AutoCloseable {
      * {@code UV1}/{@code UV2} entries cannot shadow {@code UV0} through a prefix
      * match — the regex anchors on a whole word via the surrounding group.
      */
-    private static final java.util.Map<String, String> ATTRIBUTE_NAMES = java.util.Map.of(
-            "Position", "a_position",
-            "Normal", "a_normal",
-            "Color", "a_color0",
-            "UV0", "a_texcoord0",
-            "UV1", "a_texcoord1",
-            "UV2", "a_texcoord2");
+    private static final java.util.Map<String, String> ATTRIBUTE_NAMES = java.util.Map.ofEntries(
+            // Vanilla's names.
+            java.util.Map.entry("Position", "a_position"),
+            java.util.Map.entry("Normal", "a_normal"),
+            java.util.Map.entry("Color", "a_color0"),
+            java.util.Map.entry("UV0", "a_texcoord0"),
+            java.util.Map.entry("UV1", "a_texcoord1"),
+            java.util.Map.entry("UV2", "a_texcoord2"),
+            // OptiFine/Iris names. bgfx matches a vertex input by *string* against
+            // its own s_attribName table and takes the location from
+            // attributeIndex(), so an input called `mc_Entity` is never bound: the
+            // lookup fails, the stream is never attached, and every draw reads
+            // zeros. These are the names Iris patches vanilla's shaders with, and
+            // they have to land on bgfx names before the shader leaves this class.
+            //
+            // Slots chosen to collide with nothing the pack otherwise uses:
+            // gl_Vertex/Color/MultiTexCoord0-1/Normal already claim
+            // a_position/a_color0/a_texcoord0-1/a_normal, so the three OptiFine
+            // extras take the next free ones. at_tangent is a vec4 and so is
+            // mc_Entity under Iris's patch, which is why an extended block id fits.
+            java.util.Map.entry("mc_Entity", "a_tangent"),
+            java.util.Map.entry("mc_midTexCoord", "a_texcoord4"),
+            java.util.Map.entry("at_tangent", "a_texcoord5"));
 
     private static int backendId(Backend backend) {
         return switch (backend) {
