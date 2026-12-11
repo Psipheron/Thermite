@@ -131,7 +131,13 @@ final class BgfxState {
             LOG.info("state topology {} for {}", name, pipeline.getLocation());
         }
         return switch (name) {
-            case "TRIANGLES", "QUADS", "TRIANGLE_FAN" -> 0L; // list is bgfx's default
+            // QUADS and TRIANGLE_FAN have no bgfx topology: bgfx expresses triangles
+            // as a list or a strip only. They cannot be submitted as a list either —
+            // a list reads independent (a,b,c) triples, so a quad keeps one of its
+            // two triangles (a wedge-shaped hole) and a fan keeps only its first
+            // triangle (a wedge-shaped wedge). See expandTopology(), which converts
+            // both into a real index buffer of list triangles before submission.
+            case "TRIANGLES", "QUADS", "TRIANGLE_FAN" -> 0L;
             case "TRIANGLE_STRIP" -> PT_TRISTRIP;
             case "LINES", "DEBUG_LINES" -> PT_LINES;
             case "DEBUG_LINE_STRIP" -> PT_LINESTRIP;
@@ -142,6 +148,63 @@ final class BgfxState {
                 yield 0L;
             }
         };
+    }
+
+    /**
+     * True when a mode's vertices must be expanded into list triangles by us.
+     *
+     * <p>Only for <b>non-indexed</b> draws. An indexed draw is already expanded:
+     * vanilla builds the index buffer for a quad or fan mode with
+     * {@code RenderSystem.getSequentialBuffer(mode)}, which emits the real list
+     * triangles, so the index buffer alone determines the geometry and the mode is
+     * irrelevant. That is why chunk terrain has always drawn correctly — the chunk
+     * mesh is indexed — while the sky, which submits a bare fan, did not.
+     */
+    static boolean needsExpansion(String mode) {
+        return "QUADS".equals(mode) || "TRIANGLE_FAN".equals(mode);
+    }
+
+    /**
+     * Expands quad or fan vertices into triangle-list indices.
+     *
+     * <p>The counts and the arithmetic are vanilla's own, from
+     * {@code VertexFormat.Mode}: a quad is two triangles {@code (0,1,2) (0,2,3)}, and
+     * a fan of {@code n} vertices is {@code n-2} triangles {@code (0,i,i+1)}, with the
+     * first vertex shared. Vertex winding is preserved, so culling behaves exactly as
+     * it did in GL.
+     *
+     * @param mode  the vertex-format mode, already known to need expansion
+     * @param count number of vertices in the draw
+     * @return the index list, or null when the vertex count cannot form any triangle
+     */
+    static int[] expandTopology(String mode, int count) {
+        // Indices are 0-relative: the caller binds the vertex stream at the draw's
+        // first vertex, and bgfx adds that stream start to every index. Folding
+        // the first vertex in here would double it.
+        if ("QUADS".equals(mode)) {
+            int quads = count / 4;
+            if (quads <= 0) return null;
+            int[] idx = new int[quads * 6];
+            for (int q = 0, o = 0; q < quads; q++) {
+                int v = q * 4;
+                idx[o++] = v;
+                idx[o++] = v + 1;
+                idx[o++] = v + 2;
+                idx[o++] = v;
+                idx[o++] = v + 2;
+                idx[o++] = v + 3;
+            }
+            return idx;
+        }
+        int tris = count - 2;
+        if (tris <= 0) return null;
+        int[] idx = new int[tris * 3];
+        for (int i = 0; i < tris; i++) {
+            idx[i * 3] = 0;
+            idx[i * 3 + 1] = i + 1;
+            idx[i * 3 + 2] = i + 2;
+        }
+        return idx;
     }
 
     private static long depthTest(DepthTestFunction fn) {

@@ -79,8 +79,15 @@ public final class Prewarm {
      * unreachable: every texture coordinate came out (0,0), terrain sampled a
      * single texel (flat black) and cutout foliage never discarded. The scalar
      * form stays inside the block and is bound by name like any other member.
+     * v16: the pack's {@code shadow.vsh} carries the GL viewport depth transform
+     * ({@code z_win = 0.5z + 0.5w}) on its clip position, because Metal performs
+     * none and the pack splits the transform between writer and reader rather
+     * than applying it on both sides. The key carries no source text, so without
+     * the bump the v15 {@code shadow.v} artifact (written at {@code 0.2z}) is
+     * reused against readers that query {@code 0.1z + 0.5} and the whole world
+     * stays shadowed.
      */
-    public static final int CACHE_FORMAT = 15;
+    public static final int CACHE_FORMAT = 16;
 
     /**
      * Per-stage tracing, off by default.
@@ -260,11 +267,18 @@ public final class Prewarm {
             int rewrittenChars = raw.length();
             GlslPrep.Result prepped = new GlslPrep(includes)
                     .transform(raw, 450, job.vertex());
-            // The Y-negated variant is produced after transform() so the uniform
-            // block merge has already run: the flip only adds a wrapper around the
+            // Clip-position corrections are applied after transform() so the
+            // uniform block merge has already run: the wrapper only renames the
             // entry point, and the sidecar must describe the same merged block as
-            // the unflipped artifact or the runtime would read the wrong offsets.
-            String glsl = job.flipY() ? GlslPrep.flipClipY(prepped.source()) : prepped.source();
+            // the unwrapped artifact or the runtime would read the wrong offsets.
+            //
+            // Both flags are passed rather than selecting one, because they are
+            // not alternatives: the shadow writer renders into a sampled depth
+            // target (needs the viewport depth transform) and its mirrored variant
+            // needs the clip-Y negation, and a wrapper that renames `main` cannot
+            // be applied twice. See GlslPrep.wrapClipPosition.
+            boolean shadowWriter = job.vertex() && isShadowWriter(job.asset());
+            String glsl = GlslPrep.wrapClipPosition(prepped.source(), job.flipY(), shadowWriter);
             try (ShaderCompiler compiler = new ShaderCompiler()) {
                 ShaderCompiler.Output result = compiler.compile(
                         job.label(), glsl, job.vertex(), job.defines(), backend, 20100);
@@ -481,6 +495,27 @@ public final class Prewarm {
 
     private static int alignUp(int v, int a) {
         return (v + a - 1) / a * a;
+    }
+
+    /**
+     * True when this asset is a pack's shadow-map writer, i.e. its
+     * {@code shadow.vsh}.
+     *
+     * <p>Matched on the extension-less stem, which is what {@link PackSource} hands
+     * out: {@link PackSource#entries} strips the suffix, so the asset for
+     * {@code world0/shadow.vsh} is {@code "shadow"} and {@link PackSource#load}
+     * re-appends {@code .vsh}. Matching on {@code "shadow.vsh"} here would silently
+     * never fire.
+     *
+     * <p>Deliberately exact rather than a prefix test: {@code shadowcomp} starts
+     * with {@code shadow} and that entry point reads the map rather than writing
+     * it, so a prefix match would apply the depth transform to a fullscreen pass.
+     */
+    private static boolean isShadowWriter(String asset) {
+        if (asset == null) return false;
+        int slash = asset.lastIndexOf('/');
+        String base = slash < 0 ? asset : asset.substring(slash + 1);
+        return base.equals("shadow");
     }
 
     private static void addJob(Map<String, Job> jobs, String asset, boolean vertex, List<String> defines) {

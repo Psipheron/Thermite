@@ -38,6 +38,26 @@ public final class Presenter {
     private static int layout = -1;
     private static boolean failed;
 
+    /**
+     * Sampler uniform handle for {@code s_texColor}, or 0xffff.
+     *
+     * <p>bgfx does not bind textures by stage number: {@code bgfx_set_texture}
+     * takes the handle of a {@code Sampler}-typed uniform whose <em>name</em>
+     * matches the shader's texture argument, created with
+     * {@code bgfx_create_uniform}. Without it the stage stays unbound and the
+     * fragment shader samples nothing — which is exactly the "texture sampling
+     * fails inside bgfx" this class recorded for two revisions, while the truth
+     * was that no sampler uniform was ever created here.
+     */
+    private static int sampler = 0xffff;
+
+    /** Filtering/wrap for the present blit: clamp, no mips, linear on both axes. */
+    private static final int SAMPLER_FLAGS =
+            0x00000002   // BGFX_SAMPLER_U_CLAMP
+            | 0x00000008 // BGFX_SAMPLER_V_CLAMP
+            | 0x00000020 // BGFX_SAMPLER_MIN_LINEAR
+            | 0x00000080; // BGFX_SAMPLER_MAG_LINEAR
+
     private Presenter() {}
 
     public static boolean isReady() {
@@ -91,7 +111,20 @@ public final class Presenter {
             program = p;
             // submit() needs a layout in scope even with no vertex stream bound.
             layout = BgfxNative.createEmptyVertexLayout();
-            LOG.info("present program ready (program={})", program);
+
+            // The sampler uniform is what makes the bind possible at all; see the
+            // field comment. Created after the program purely so a failure here is
+            // reported alongside a known-good program handle.
+            sampler = BgfxNative.createUniform("s_texColor",
+                    BgfxShaderBlob.UNIFORM_TYPE_SAMPLER, 1);
+            if (sampler == 0xffff) {
+                LOG.error("bgfx_create_uniform(Sampler) rejected 's_texColor'; "
+                        + "the present blit will clear only");
+                program = -1;
+                return;
+            }
+            LOG.info("present program ready (program={} sampler=0x{})",
+                    program, Integer.toHexString(sampler));
         } catch (RuntimeException e) {
             failed = true;
             LOG.error("could not build the present program; frames will clear only", e);
@@ -107,19 +140,35 @@ public final class Presenter {
         ensureProgram();
         if (program < 0) return;
 
-        // Without a source texture still clear the view, otherwise the previous
-        // frame stays on screen and the window looks frozen.
+        // Opaque black, i.e. 0xRRGGBBAA. The alpha matters: the swapchain is an
+        // RGBA CAMetalLayer and macOS composites it, so a clear with alpha 0 shows
+        // as white or black depending on the desktop behind it.
         BgfxNative.setViewRect(view, 0, 0, width, height);
         BgfxNative.setViewClear(view, BgfxNative.CLEAR_COLOR | BgfxNative.CLEAR_DEPTH,
-                0xff000000, 1.0f, 0);
+                0x000000ff, 1.0f, 0);
         BgfxNative.setViewFrameBuffer(view, BgfxNative.backbufferHandle());
 
-        if (texture == 0) return;
+        if (texture == 0) {
+            // A clear-only frame still has to execute the clear, and bgfx skips a
+            // view that was never marked used. This is the path a menu takes when
+            // no world drew: without the touch the backbuffer would keep whatever
+            // the swapchain last held.
+            BgfxNative.touch(view);
+            return;
+        }
 
         if (DRAW_ENABLED) {
+            // Must precede the submit: bgfx snapshots the bindings into the draw
+            // record, and a texture set afterwards applies to the next draw.
+            BgfxNative.setTexture(0, sampler, texture, SAMPLER_FLAGS);
             BgfxNative.setVertexCount(3);
             BgfxNative.setState(STATE_OPAQUE, 0);
-            BgfxNative.submit(view, program, 0, 0);
+            // DISCARD_ALL (0xff) after the submit, for the same reason
+            // BgfxRenderPass does it: without DISCARD_STATE the sampler uniform
+            // installed by setTexture stays set, and next frame's setTexture for
+            // the same sampler trips bgfx's "uniform already set for this draw"
+            // assert.
+            BgfxNative.submit(view, program, 0, 0xff);
         }
     }
 

@@ -165,6 +165,60 @@ class GlslPrepImportTest {
         assertEquals(1, countOccurrences(out, "void main()"), "got:\n" + out);
     }
 
+    /**
+     * The shadow writer needs both corrections at once: it renders into a sampled
+     * depth target, so its mirrored variant needs the clip-Y negation as well as
+     * the viewport depth transform. Applying two wrappers in sequence would rename
+     * the first wrapper along with the original main and emit two
+     * {@code thermite_main} definitions, so the pair has to come out as one wrapper
+     * with two statements.
+     */
+    @Test
+    @DisplayName("wrapClipPosition composes the Y flip and the depth transform")
+    void wrapComposesBothTransforms() {
+        String out = GlslPrep.wrapClipPosition(
+                "void main() { gl_Position = vec4(0.0); }", true, true);
+
+        assertEquals(1, countOccurrences(out, "void thermite_main()"),
+                "exactly one renamed body, got:\n" + out);
+        assertEquals(1, countOccurrences(out, "void main()"),
+                "exactly one wrapper, got:\n" + out);
+        assertTrue(out.contains("gl_Position.z = 0.5 * gl_Position.z + 0.5 * gl_Position.w;"),
+                "the depth transform must be present, got:\n" + out);
+        assertTrue(out.contains("gl_Position.y = -gl_Position.y;"),
+                "the Y negation must be present, got:\n" + out);
+    }
+
+    /** Each flag alone must produce only its own statement. */
+    @Test
+    @DisplayName("wrapClipPosition applies only the flags it is given")
+    void wrapAppliesOnlyRequestedTransforms() {
+        String depthOnly = GlslPrep.wrapClipPosition("void main() {}", false, true);
+        assertTrue(depthOnly.contains("gl_Position.z = 0.5"), "got:\n" + depthOnly);
+        assertFalse(depthOnly.contains("gl_Position.y = -"), "got:\n" + depthOnly);
+
+        String yOnly = GlslPrep.wrapClipPosition("void main() {}", true, false);
+        assertTrue(yOnly.contains("gl_Position.y = -"), "got:\n" + yOnly);
+        assertFalse(yOnly.contains("gl_Position.z = 0.5"), "got:\n" + yOnly);
+
+        String neither = GlslPrep.wrapClipPosition("void main() {}", false, false);
+        assertEquals("void main() {}", neither,
+                "no flags must leave the source untouched, got:\n" + neither);
+    }
+
+    /**
+     * Wrapping twice must not emit a second {@code thermite_main}. The prewarm
+     * only wraps once per artifact today, but a silent double-wrap is an
+     * uncompilable shader whose error names the wrapper rather than the caller.
+     */
+    @Test
+    @DisplayName("wrapClipPosition is idempotent")
+    void wrapIsIdempotent() {
+        String once = GlslPrep.wrapClipPosition("void main() {}", false, true);
+        String twice = GlslPrep.wrapClipPosition(once, false, true);
+        assertEquals(once, twice, "a second wrap must be a no-op, got:\n" + twice);
+    }
+
     private static int countOccurrences(String haystack, String needle) {
         int n = 0;
         for (int i = haystack.indexOf(needle); i >= 0; i = haystack.indexOf(needle, i + 1)) {

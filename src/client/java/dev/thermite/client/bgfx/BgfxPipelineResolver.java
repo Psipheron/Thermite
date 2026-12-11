@@ -62,7 +62,7 @@ public final class BgfxPipelineResolver {
      * artifacts from before the drift mask this for as long as they exist;
      * a clean rebuild surfaces it.
      */
-    private static final int CACHE_FORMAT = 15;
+    private static final int CACHE_FORMAT = 16;
 
     /**
      * Sidecar kind for a GLSL integer {@code _mtl_u} member (e.g. terrain's
@@ -118,13 +118,13 @@ public final class BgfxPipelineResolver {
             Map<String, List<UniformSlot>> uniformBlocks) {
 
         /** Texture stage for a sampler name, or -1 when the shader has none. */
-        int samplerStage(String name) {
+        public int samplerStage(String name) {
             Integer s = samplerStages.get(name);
             return s == null ? -1 : s;
         }
 
         /** bgfx sampler uniform handle for a name, or 0xffff when absent. */
-        int samplerHandle(String name) {
+        public int samplerHandle(String name) {
             Integer h = samplerHandles.get(name);
             return h == null ? 0xffff : h;
         }
@@ -164,7 +164,7 @@ public final class BgfxPipelineResolver {
          * always reads a full Vec4's worth — that is the std140 layout every
          * member occupies regardless of its declared width.
          */
-        int bytes() {
+        public int bytes() {
             return switch (kind) {
                 case 1 -> 64; // Mat4
                 case 2 -> 48; // Mat3 (three 16-byte columns in a std140 block)
@@ -173,7 +173,7 @@ public final class BgfxPipelineResolver {
         }
 
         /** True for a member bgfx cannot take a handle for; it is never set. */
-        boolean unbindable() {
+        public boolean unbindable() {
             return handle == 0;
         }
 
@@ -191,7 +191,7 @@ public final class BgfxPipelineResolver {
          * than it allocated. See {@code PackProgramLoader.build}.
          * Integer-as-Vec4 ({@code KIND_INT_AS_VEC4}) is also written as one vec4.
          */
-        int setUniformNum() {
+        public int setUniformNum() {
             return kind == 2 ? 3 : 1;
         }
     }

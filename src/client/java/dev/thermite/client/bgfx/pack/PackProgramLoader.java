@@ -41,7 +41,7 @@ public final class PackProgramLoader {
      * to find it. A mismatch is not an error — it is a miss for every pack program,
      * which renders as "the pack does nothing".
      */
-    private static final int CACHE_FORMAT = 15;
+    private static final int CACHE_FORMAT = 16;
 
     private PackProgramLoader() {}
 
@@ -269,11 +269,31 @@ public final class PackProgramLoader {
      */
     public static BgfxPipelineResolver.Program build(int program, String entry,
                                                      RenderPipeline pipeline) {
-        byte[] vsSource = load(artifactStem(entry, true, false));
+        return build(program, entry, pipeline, false);
+    }
+
+    /**
+     * As {@link #build(int, String, RenderPipeline)}, for a clip-Y-negated vertex
+     * variant.
+     *
+     * <p>The flag has to be threaded through rather than assumed: this method reads
+     * the same artifacts {@link #create} loaded, so a caller that created the
+     * flipped program and a builder that checked the unflipped one would disagree
+     * about which files exist. The two sidecars describe identical uniforms today —
+     * the member table is derived from the same source and the sampler table from
+     * the shared fragment stage — so the only observable difference is the
+     * existence check, and that is exactly the failure it should report.
+     *
+     * @param flipY true when {@code program} was created from the flipped variant
+     */
+    public static BgfxPipelineResolver.Program build(int program, String entry,
+                                                     RenderPipeline pipeline,
+                                                     boolean flipY) {
+        byte[] vsSource = load(artifactStem(entry, true, flipY));
         byte[] fsSource = load(artifactStem(entry, false, false));
         if (vsSource == null || fsSource == null) return BgfxPipelineResolver.emptyProgram();
 
-        Layout layout = readLayout(entry, false);
+        Layout layout = readLayout(entry, flipY);
         Map<String, Integer> samplerStages = readSamplerStages(entry);
 
         // The samplers must be declared identically on both stages or bgfx rejects
@@ -329,6 +349,70 @@ public final class PackProgramLoader {
 
         return new BgfxPipelineResolver.Program(
                 program, -1, slots, 0, vbLayout.names().isEmpty() ? List.of() : vbLayout.names(),
+                vbLayout, samplerStages, samplerHandles, Map.of());
+    }
+
+    /**
+     * Builds a pack program for an entry that has no vanilla pipeline behind it.
+     *
+     * <p>Same as {@link #build(int, String, RenderPipeline)} except for the vertex
+     * layout. That overload describes the pipeline's own format, which a substituted
+     * gbuffer stage must match because it draws vanilla's vertices. A composite pass
+     * draws its <em>own</em> fullscreen triangle instead, so the layout has to be
+     * stated here — and it has to be the one the prewarm compiled the shader for,
+     * because bgfx resolves attribute offsets by accumulating the declared sizes in
+     * order.
+     *
+     * <p>The two attributes are the whole contract: {@code a_position} (float3) at 0
+     * and {@code a_texcoord0} (float2) at 12, stride 20. A pack composite vertex
+     * stage uses both — {@code ftransform()} for the position and
+     * {@code gl_MultiTexCoord0} for the screen UV — so a program built against any
+     * other layout reads the UV out of the position's z.
+     */
+    public static BgfxPipelineResolver.Program buildFullscreen(int program, String entry) {
+        byte[] vsSource = load(artifactStem(entry, true, false));
+        byte[] fsSource = load(artifactStem(entry, false, false));
+        if (vsSource == null || fsSource == null) return BgfxPipelineResolver.emptyProgram();
+
+        Layout layout = readLayout(entry, false);
+        Map<String, Integer> samplerStages = readSamplerStages(entry);
+
+        Map<String, Integer> samplerHandles = new LinkedHashMap<>();
+        for (String name : samplerStages.keySet()) {
+            int h = BgfxNative.createUniform(name, BgfxShaderBlob.UNIFORM_TYPE_SAMPLER, 1);
+            if (h != 0xffff) samplerHandles.put(name, h);
+            else LOG.error("pack '{}': bgfx_create_uniform(Sampler) rejected '{}'", entry, name);
+        }
+
+        Map<String, BgfxPipelineResolver.UniformSlot> slots = new LinkedHashMap<>();
+        for (var e : layout.members().entrySet()) {
+            Member m = e.getValue();
+            // 3 for a mat3: see the note in build() about the native heap overflow
+            // that a count of 1 causes when setUniformNum() then writes 3 units.
+            int count = m.kind() == 2 ? 3 : 1;
+            int handle = BgfxNative.createUniform(e.getKey(), bgfxType(m.kind()), count);
+            if (handle == 0xffff) {
+                LOG.error("pack '{}': bgfx_create_uniform rejected member '{}'", entry, e.getKey());
+                continue;
+            }
+            slots.put(e.getKey(), new BgfxPipelineResolver.UniformSlot(
+                    handle, m.kind(), m.blockOffset(), "PackUniforms", e.getKey()));
+        }
+
+        // Position then texcoord, stride 20. Must match PackComposite.VERTICES.
+        int[] attribs = {BgfxNative.ATTRIB_POSITION, BgfxNative.ATTRIB_TEXCOORD0};
+        int[] counts = {3, 2};
+        int[] types = {BgfxNative.ATTRIB_TYPE_FLOAT, BgfxNative.ATTRIB_TYPE_FLOAT};
+        VertexLayoutBuilder.VbLayout vbLayout = new VertexLayoutBuilder.VbLayout(
+                attribs, counts, types,
+                new boolean[]{false, false}, new boolean[]{false, false},
+                List.of("a_position", "a_texcoord0"),
+                new int[]{0, 12}, new int[]{12, 8},
+                new int[]{0, 12},
+                20, 20);
+
+        return new BgfxPipelineResolver.Program(
+                program, -1, slots, 0, List.of("a_position", "a_texcoord0"),
                 vbLayout, samplerStages, samplerHandles, Map.of());
     }
 

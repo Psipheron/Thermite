@@ -417,9 +417,30 @@ tasks.matching { it.name == 'runClient' }.configureEach {
 	if (project.hasProperty("packDump")) jvmArgs "-Dthermite.packDump=true"
 	if (project.hasProperty("noRgss")) jvmArgs "-Dthermite.noRgss=true"
 	if (project.hasProperty("noPack")) jvmArgs "-Dthermite.noPack=true"
+	// Shader packs are off in the config by default (they are experimental), so a
+	// pack build has to opt in explicitly. -PwithPack both bundles the artifacts
+	// and turns substitution on here; one flag, because bundling artifacts whose
+	// every pipeline is then skipped is never what was meant.
+	if (project.hasProperty("withPack")) jvmArgs "-Dthermite.shaders=true"
+	// Skips the pack's deferred/composite chain so the raw gbuffer is presented.
+	// A/B diagnostic: the difference is only visible by looking.
+	if (project.hasProperty("noChain")) jvmArgs "-Dthermite.noChain=true"
 	if (project.hasProperty('captureBackbuffer')) jvmArgs "-Dthermite.captureBackbuffer=true"
+	if (project.hasProperty('drawProfile')) jvmArgs "-Dthermite.drawProfile=true"
 	if (project.hasProperty('blocksDump')) jvmArgs "-Dthermite.blocksDump=${project.property('blocksDump')}"
 	if (project.hasProperty('lightmapDump')) jvmArgs "-Dthermite.lightmapDump=${project.property('lightmapDump')}"
+	// Shadow map colour0 readback, e.g. -PshadowDump=200. Answers "did anything
+	// reach the map" separately from "is the lookup coordinate right", which the
+	// finished frame cannot distinguish — see BgfxContext's shadowDump fields.
+	if (project.hasProperty('shadowDump')) jvmArgs "-Dthermite.shadowDump=${project.property('shadowDump')}"
+	// Disables the shadow pass entirely, for A/B: if the rectangle survives with
+	// shadows off, it is not the shadow map producing it.
+	if (project.hasProperty('noShadows')) jvmArgs "-Dthermite.noShadows=true"
+	// Shadow-map ortho box size. Must match the pack's own `shadowDistance`
+	// (Complementary's lib/common.glsl, default 192.0); a mismatch makes the pack's
+	// distortFactor compress lookups relative to a box that does not exist, which
+	// shows up as a large uniformly-shadowed region. See PackShadow.
+	if (project.hasProperty('shadowDistance')) jvmArgs "-Dthermite.shadowDistance=${project.property('shadowDistance')}"
 	if (project.hasProperty('traceFrame')) jvmArgs "-Dthermite.traceFrame=${project.property('traceFrame')}"
 	if (project.hasProperty('textureTrace')) jvmArgs "-Dthermite.textureTrace=true"
 	if (project.hasProperty('clearTrace')) jvmArgs "-Dthermite.clearTrace=true"

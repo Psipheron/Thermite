@@ -103,6 +103,16 @@ public final class BgfxNative {
     public static final int RES_OFF_HEIGHT = 12;
     public static final int RES_OFF_RESET = 16;
     public static final int RES_OFF_NUM_BACK_BUFFERS = 20;
+    /**
+     * {@code bgfx_resolution_t::maxFrameLatency}, a single byte.
+     *
+     * <p>Offset 21 follows {@code numBackBuffers} at 20 and precedes
+     * {@code debugTextScale} at 22, matching {@code bgfx::Resolution}'s member
+     * order (uint32 width, height, reset; uint8 numBackBuffers, maxFrameLatency,
+     * debugTextScale; then padding to 24). Zero means "bgfx's default", which on
+     * the Metal backend is {@code BGFX_CONFIG_MAX_FRAME_LATENCY}.
+     */
+    public static final int RES_OFF_MAX_FRAME_LATENCY = 21;
 
     public static final int PD_OFF_NDT = 0;
     public static final int PD_OFF_NWH = 8;
@@ -136,6 +146,22 @@ public final class BgfxNative {
 
     /** {@code BGFX_TEXTURE_FORMAT_D32F}. */
     public static final int TEXTURE_FORMAT_D32F = 102;
+
+    /**
+     * {@code BGFX_TEXTURE_FORMAT_COUNT} — one past the last format.
+     *
+     * <p>Not a format: it is the sentinel {@code bgfx_reset} and the texture-creation
+     * calls read as "keep whatever is already in force". Counted from the enum in
+     * {@code bgfx/c99/bgfx.h}, where the last entry is {@code D0S8} (104), so the
+     * count is 105. Confirmed at runtime against the two anchors that already exist
+     * here: {@code R8 == 44} and {@code RGBA8 == 74} both land where that ordering
+     * puts them.
+     *
+     * <p>Load-bearing for {@link #reset}: passing anything else there is read as a
+     * colour format, and the small integers a "latency" would take are the block-
+     * compressed formats BC2/BC3/BC4.
+     */
+    public static final int TEXTURE_FORMAT_COUNT = 105;
 
     public static final int CAPS_OFF_RENDERER_TYPE = 0;
     /** {@code homogeneousDepth}: NDC depth is [-1,1] when true, [0,1] when false. */
@@ -220,6 +246,35 @@ public final class BgfxNative {
     public static final int STATS_OFF_NUM_DYNAMIC_VERTEX_BUFFERS = 102;
     public static final int STATS_OFF_NUM_FRAME_BUFFERS = 104;
     public static final int STATS_OFF_NUM_VERTEX_LAYOUTS = 106;
+
+    /**
+     * Frame timing, in {@code int64_t}s at the head of {@code Stats}.
+     *
+     * <p>These are the fields that separate "the CPU is spending the frame issuing
+     * draws" from "the GPU is spending it filling pixels" — the two have completely
+     * different fixes, and a frame rate that changes with view direction can be
+     * either. Every offset below is verified by compiling {@code offsetof} against
+     * the pinned header rather than by counting; the struct opens with eight
+     * consecutive {@code int64_t}s and getting one wrong reads a plausible-looking
+     * number from the neighbouring field.
+     *
+     * <p>Units differ per field and must be divided by the matching frequency:
+     * {@code cpuTimerFreq} for the CPU pair, {@code gpuTimerFreq} for the GPU pair.
+     * They are <em>not</em> nanoseconds: Metal's GPU timer runs at the timestamp
+     * period the device reports, which is not the CPU clock.
+     */
+    public static final int STATS_OFF_CPU_TIME_FRAME = 0;
+    /** Render thread's draw-submission window: begin..end. */
+    public static final int STATS_OFF_CPU_TIME_BEGIN = 8;
+    public static final int STATS_OFF_CPU_TIME_END = 16;
+    public static final int STATS_OFF_CPU_TIMER_FREQ = 24;
+    /** GPU frame: begin..end, at {@link #STATS_OFF_GPU_TIMER_FREQ}. */
+    public static final int STATS_OFF_GPU_TIME_BEGIN = 32;
+    public static final int STATS_OFF_GPU_TIME_END = 40;
+    public static final int STATS_OFF_GPU_TIMER_FREQ = 48;
+    /** Time the game thread spent blocked on the render backend / submit thread. */
+    public static final int STATS_OFF_WAIT_RENDER = 56;
+    public static final int STATS_OFF_WAIT_SUBMIT = 64;
 
     /**
      * {@code bgfx::kInvalidHandle} — {@code UINT16_MAX}.
@@ -531,8 +586,29 @@ public final class BgfxNative {
 
     private static MethodHandle initShutdown() { return shutdown$; }
 
-    public static void reset(int w, int h, int flags, int maxFrameLatency) {
-        inv(reset$, w, h, flags, maxFrameLatency);
+    /**
+     * Resizes the back-buffer / swapchain.
+     *
+     * <p><b>The fourth argument is a texture format, not a frame latency.</b> That
+     * is the single easiest way to corrupt this call: the parameter is named
+     * {@code maxFrameLatency} in this class only because the thing this method most
+     * often wants to change alongside the flags <em>is</em> the latency, and
+     * {@code Context::reset} does not touch it. The C signature is
+     * {@code bgfx_reset(width, height, flags, format)}; passing a small latency
+     * number here instead of {@link #TEXTURE_FORMAT_COUNT} makes bgfx treat it as
+     * the back-buffer colour format (1 = BC2, 2 = BC3, 3 = BC4), which then fails
+     * the "format can be used for back buffer" assertion or allocates a
+     * compressed-colour swapchain. {@link #TEXTURE_FORMAT_COUNT} means "keep the
+     * format already in force".
+     *
+     * <p>Frame latency is <b>not</b> settable through this call.
+     * {@code Context::reset} writes only width, height, format and reset flags to
+     * {@code m_init.resolution}; the backend reads {@code maxFrameLatency} from
+     * that struct, so the value can only be changed by re-initialising bgfx. See
+     * {@code BgfxContext#setFrameLatency}.
+     */
+    public static void reset(int w, int h, int flags) {
+        inv(reset$, w, h, flags, TEXTURE_FORMAT_COUNT);
     }
 
     public static int frame(boolean capture) {
@@ -929,6 +1005,32 @@ public final class BgfxNative {
 
             return (int) createFrameBufferFromAttachment$.invokeExact(
                     count, attachments.address(), false);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * A frame buffer with a depth attachment and <b>no</b> colour attachment.
+     *
+     * <p>{@link #createFrameBufferMrt} refuses this case — a shadow map is written
+     * by depth alone and the pack samples it as a comparison texture, so there is
+     * no colour output to attach and no shader ever binds {@code [[color(0)]]}.
+     * bgfx accepts a one-attachment frame buffer whose only entry is a depth
+     * texture; it classifies attachments purely by format, so nothing about the
+     * call needs the colour slot to exist.
+     *
+     * @param depth the depth texture handle; must have {@link #TEXTURE_RT}
+     * @return the frame buffer handle, or 0xffff on failure
+     */
+    public static int createFrameBufferDepthOnly(int depth) {
+        if (depth == 0xffff) return 0xffff;
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment attachments = arena.allocate(ATTACHMENT_SIZE, ATTACHMENT_SIZE);
+            attachments.fill((byte) 0);
+            writeAttachment(attachments, 0, depth, 0);
+            return (int) createFrameBufferFromAttachment$.invokeExact(
+                    1, attachments.address(), false);
         } catch (Throwable t) {
             throw rethrow(t);
         }
@@ -1378,15 +1480,91 @@ public final class BgfxNative {
      */
     public static int[] poolStats() {
         try {
-            long stats = (long) getStats$.invokeExact();
-            if (stats == 0) return new int[]{0, 0, 0, 0};
+            return poolStats((long) getStats$.invokeExact());
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** {@link #poolStats()} over an already-fetched {@link #stats()} pointer. */
+    public static int[] poolStats(long stats) {
+        if (stats == 0) return new int[]{0, 0, 0, 0};
+        MemorySegment st = MemorySegment.ofAddress(stats).reinterpret(STATS_SIZE);
+        return new int[]{
+                st.get(ValueLayout.JAVA_SHORT, STATS_OFF_NUM_DYNAMIC_INDEX_BUFFERS) & 0xffff,
+                st.get(ValueLayout.JAVA_SHORT, STATS_OFF_NUM_DYNAMIC_VERTEX_BUFFERS) & 0xffff,
+                st.get(ValueLayout.JAVA_SHORT, STATS_OFF_NUM_FRAME_BUFFERS) & 0xffff,
+                st.get(ValueLayout.JAVA_SHORT, STATS_OFF_NUM_VERTEX_LAYOUTS) & 0xffff,
+        };
+    }
+
+    /**
+     * Frame timings from {@code bgfx_get_stats}, in milliseconds.
+     *
+     * <p>Returns {@code {cpuFrame, cpuSubmit, gpuFrame, waitRender, waitSubmit}}.
+     * These answer a question no frame-rate number can: whether a slow frame is the
+     * CPU issuing work or the GPU executing it. Both are milliseconds — the two raw
+     * pairs are in different ticks, so each is divided by its own frequency here
+     * rather than by a shared constant.
+     *
+     * <ul>
+     *   <li>{@code cpuFrame} — wall time between two {@code bgfx_frame} calls, i.e.
+     *       the whole frame as bgfx sees it.</li>
+     *   <li>{@code cpuSubmit} — the render thread's draw-submission window
+     *       ({@code cpuTimeBegin..cpuTimeEnd}). <b>This is the number that falls
+     *       when draw calls are batched.</b></li>
+     *   <li>{@code gpuFrame} — GPU execution time. Unmoved by batching; this is the
+     *       fill-rate / overdraw figure.</li>
+     *   <li>{@code waitRender}, {@code waitSubmit} — the game thread blocked on the
+     *       backend. High values mean the GPU is the limit and the CPU is idling
+     *       waiting for it.</li>
+     * </ul>
+     *
+     * <p>An all-zero result is normal on a frame where bgfx has no timing yet (the
+     * GPU timer reports one frame behind). Frequencies of 0 are treated as
+     * "unavailable" rather than divided by.
+     */
+    public static double[] frameTimingsMs() {
+        try {
+            return frameTimingsMs((long) getStats$.invokeExact());
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * {@link #frameTimingsMs()} over an already-fetched {@link #stats()} pointer.
+     *
+     * <p>{@code bgfx_get_stats} is a per-frame pointer, so a caller that needs both
+     * the counters and the timings should fetch it once. Two calls would be two
+     * downcalls per frame for the same struct, and — if the frame boundary fell
+     * between them — two different frames' numbers in one log line.
+     */
+    public static double[] frameTimingsMs(long stats) {
+        try {
+            if (stats == 0) return new double[]{0, 0, 0, 0, 0};
             MemorySegment st = MemorySegment.ofAddress(stats).reinterpret(STATS_SIZE);
-            return new int[]{
-                    st.get(ValueLayout.JAVA_SHORT, STATS_OFF_NUM_DYNAMIC_INDEX_BUFFERS) & 0xffff,
-                    st.get(ValueLayout.JAVA_SHORT, STATS_OFF_NUM_DYNAMIC_VERTEX_BUFFERS) & 0xffff,
-                    st.get(ValueLayout.JAVA_SHORT, STATS_OFF_NUM_FRAME_BUFFERS) & 0xffff,
-                    st.get(ValueLayout.JAVA_SHORT, STATS_OFF_NUM_VERTEX_LAYOUTS) & 0xffff,
-            };
+
+            long cpuFreq = st.get(ValueLayout.JAVA_LONG, STATS_OFF_CPU_TIMER_FREQ);
+            long cpuBegin = st.get(ValueLayout.JAVA_LONG, STATS_OFF_CPU_TIME_BEGIN);
+            long cpuEnd = st.get(ValueLayout.JAVA_LONG, STATS_OFF_CPU_TIME_END);
+            long gpuFreq = st.get(ValueLayout.JAVA_LONG, STATS_OFF_GPU_TIMER_FREQ);
+            long gpuBegin = st.get(ValueLayout.JAVA_LONG, STATS_OFF_GPU_TIME_BEGIN);
+            long gpuEnd = st.get(ValueLayout.JAVA_LONG, STATS_OFF_GPU_TIME_END);
+
+            double cpuFrame = cpuFreq > 0
+                    ? 1000.0 * st.get(ValueLayout.JAVA_LONG, STATS_OFF_CPU_TIME_FRAME) / cpuFreq
+                    : 0.0;
+            double cpuSubmit = cpuFreq > 0 ? 1000.0 * (cpuEnd - cpuBegin) / cpuFreq : 0.0;
+            double gpuFrame = gpuFreq > 0 ? 1000.0 * (gpuEnd - gpuBegin) / gpuFreq : 0.0;
+            // These two are already in CPU ticks.
+            double waitRender = cpuFreq > 0
+                    ? 1000.0 * st.get(ValueLayout.JAVA_LONG, STATS_OFF_WAIT_RENDER) / cpuFreq
+                    : 0.0;
+            double waitSubmit = cpuFreq > 0
+                    ? 1000.0 * st.get(ValueLayout.JAVA_LONG, STATS_OFF_WAIT_SUBMIT) / cpuFreq
+                    : 0.0;
+            return new double[]{cpuFrame, cpuSubmit, gpuFrame, waitRender, waitSubmit};
         } catch (Throwable t) {
             throw rethrow(t);
         }

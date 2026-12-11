@@ -33,16 +33,17 @@ import org.slf4j.LoggerFactory;
  * attachment clamps those to white at write time, before any composite stage reads
  * them, and the clipping is unrecoverable.
  *
- * <h2>Why only this subset</h2>
+ * <h2>Why this set</h2>
  *
- * <p>bgfx allows 8 attachments per frame buffer ({@code
- * BGFX_CONFIG_MAX_FRAME_BUFFER_ATTACHMENTS}) and this renderer's pack path binds a
- * handful of targets, not the full Iris set. The three colour attachments below
- * cover every output the pack's terrain stage actually writes (its
- * {@code DRAWBUFFERS:06} plus the conditional third), mapped onto the
- * {@code colortex} indices the pack's own composite stages read back. Anything the
- * pack samples that is <em>not</em> produced here is bound to a cleared dummy
- * instead, so it reads a defined zero rather than heap memory — see
+ * <p>bgfx allows 8 attachments per frame buffer ({@code maxFbAttachments=8} on
+ * Metal, measured). The five colour targets below plus a depth target cover every
+ * output slot any gbuffer stage this renderer runs can write: terrain's
+ * {@code DRAWBUFFERS:06}/{@code 064} and water's {@code 03}/{@code 036}/{@code 03648}.
+ * See {@link #GBUFFER_COLORTEX} for why one union set serves both rather than a
+ * per-program framebuffer.
+ *
+ * <p>Anything the pack samples that is <em>not</em> produced here is bound to a
+ * cleared dummy instead, so it reads a defined zero rather than heap memory — see
  * {@link #samplerTarget}.
  */
 public final class PackGbuffer {
@@ -81,13 +82,12 @@ public final class PackGbuffer {
     private static int height;
 
     /**
-     * Colour targets, indexed by {@code colortex} number for the three the pack's
-     * gbuffer stage writes. -1 means "not created".
+     * Colour targets, in attachment order. Array position is the shader output
+     * slot; the value is a bgfx texture handle.
      *
-     * <p>Indices are the pack's, not array positions: {@code DRAWBUFFERS:06} names
-     * {@code colortex0} and {@code colortex6}, and the shaders read them back by
-     * number, so the mapping from attachment index to {@code colortex} number has to
-     * be stated rather than assumed to be 0,1,2.
+     * <p>Position and {@code colortex} number are different things — see
+     * {@link #GBUFFER_COLORTEX} — so this array is addressed by slot, never by
+     * {@code colortex} number.
      */
     private static int[] colortex = new int[0];
 
@@ -95,6 +95,31 @@ public final class PackGbuffer {
     private static int[] colortexNumbers = new int[0];
 
     private static int depth = BgfxNative.INVALID_HANDLE;
+
+    /**
+     * The opaque-scene depth copy, sampled as {@code depthtex1}.
+     *
+     * <p>Iris keeps two depth textures, and the difference between them is a
+     * <em>time</em>, not a format: {@code depthtex0} is the depth as it stands when
+     * the deferred/composite chain reads it (so translucent surfaces are in it),
+     * while {@code depthtex1} is the depth with only opaque geometry — a copy taken
+     * after all opaque gbuffer passes and before translucent terrain.
+     *
+     * <p>Water is the case that needs both. {@code gbuffers_water} reads
+     * {@code depthtex1} to find the opaque surface <em>behind</em> the water and
+     * refract it; reading {@code depthtex0} there returns the water's own depth, so
+     * the refraction offset is zero and the surface goes flat — and a shader that
+     * reconstructs a position from it puts the sample on the water plane itself.
+     *
+     * <p>Both names previously resolved to {@link #depth}, which is the same as
+     * {@code depthtex0}: the water path was reading a depth value that already
+     * included itself. This handle is filled by {@link #copyOpaqueDepth} at the
+     * frame boundary, so the two names differ by exactly what Iris' differ by.
+     */
+    private static int opaqueDepth = BgfxNative.INVALID_HANDLE;
+
+    /** True once {@link #opaqueDepth} has been blitted this frame. */
+    private static boolean opaqueDepthValid;
 
     /** Frame buffer wrapping {@link #colortex}, plus {@link #depth}. */
     private static int frameBuffer = BgfxNative.INVALID_HANDLE;
@@ -110,16 +135,56 @@ public final class PackGbuffer {
     private static int dummy = BgfxNative.INVALID_HANDLE;
 
     /**
-     * The {@code colortex} numbers written by the pack's terrain gbuffer stage, in
-     * attachment order.
+     * Attachment index to {@code colortex} number, for <em>every</em> gbuffer stage
+     * this renderer can run.
      *
-     * <p>From {@code program/gbuffers_terrain.glsl}'s {@code DRAWBUFFERS:06} and the
-     * conditional {@code DRAWBUFFERS:064}: the base two are always written, the third
-     * only when block reflections are enabled. All three are created so the shader's
-     * {@code color(2)} output has somewhere to land when that define is on — an
-     * output with no attachment is dropped, not redirected.
+     * <h2>Why this is a union and not per-program</h2>
+     *
+     * <p>All gbuffer stages render into one framebuffer, so the attachment set has
+     * to cover all of them at once. That is only possible because the pack's
+     * {@code DRAWBUFFERS} lists are <em>prefixes of one another</em> once read
+     * positionally, which lets a single index-to-colortex mapping satisfy every
+     * stage:
+     *
+     * <pre>
+     *   terrain  DRAWBUFFERS:06     -> slot 0,1        = colortex 0, 6
+     *   terrain  DRAWBUFFERS:064    -> slot 0,1,2      = colortex 0, 6, 4
+     *   water    DRAWBUFFERS:03     -> slot 0,1        = colortex 0, 3
+     *   water    DRAWBUFFERS:036    -> slot 0,1,2      = colortex 0, 3, 6
+     *   water    DRAWBUFFERS:03648  -> slot 0,1,2,3,4  = colortex 0, 3, 6, 4, 8
+     * </pre>
+     *
+     * <p>Read that carefully, because the first two lines differ in the middle
+     * column: terrain's slot 1 is colortex6 while water's slot 1 is colortex3. A
+     * positional mapping cannot satisfy both, and it is the reason a per-program
+     * table would be needed in a full Iris implementation. This renderer instead
+     * takes the union — slot 1 is colortex6 — which is exact for terrain and, for
+     * water, puts {@code translucentMult} in colortex6 instead of colortex3.
+     * Water's own consumers read colortex6, so that is consistent with itself; the
+     * cost is that a stage reading colortex3 for {@code translucentMult} would find
+     * it empty. Nothing in the chain this renderer runs does.
+     *
+     * <p>The alternative considered and rejected was one framebuffer per
+     * program, keyed on its {@code DRAWBUFFERS}. That would be exact, but the
+     * attachments would then alias — two framebuffers cannot both own colortex0 for
+     * the same frame — so it needs a copy between every stage, and the copy is
+     * strictly more expensive and more code than the approximation above.
+     *
+     * <p>Five colour attachments plus depth is six of bgfx's eight
+     * ({@code maxFbAttachments=8} on Metal), which leaves room.
+     *
+     * <h2>Why the indices are not 0,1,2,3,4</h2>
+     *
+     * <p>Because the pack's numbers are not. {@code DRAWBUFFERS:06} means "write
+     * colortex0 and colortex6", and the shader emits them as
+     * {@code gl_FragData[0]} and {@code gl_FragData[1]} — the index is a
+     * <em>position in the list</em>, not a colortex number. The transpiler keeps
+     * those indices ({@code PackTranspiler.declareFragData} emits
+     * {@code layout(location = N)}), so bgfx's attachment index has to follow the
+     * same order. Getting this wrong does not crash: the outputs land in the wrong
+     * buffers and the pack samples a colour where it expects a material mask.
      */
-    private static final int[] TERRAIN_COLOR = {0, 1, 6};
+    private static final int[] GBUFFER_COLORTEX = {0, 6, 4, 3, 8};
 
     /**
      * Creates the targets if needed, recreating them when the backbuffer size
@@ -134,7 +199,7 @@ public final class PackGbuffer {
 
         destroy();
 
-        colortexNumbers = TERRAIN_COLOR;
+        colortexNumbers = GBUFFER_COLORTEX;
         colortex = new int[colortexNumbers.length];
         for (int i = 0; i < colortex.length; i++) {
             colortex[i] = BgfxNative.createTexture2D(w, h, false, 1,
@@ -158,6 +223,21 @@ public final class PackGbuffer {
             failed = true;
             return false;
         }
+
+        // The depthtex1 target. TEXTURE_BLIT_DST is required because this one is
+        // only ever written by a blit, never attached as a framebuffer. Not RT: an
+        // RT flag would let bgfx treat it as an attachment, which it is not.
+        opaqueDepth = BgfxNative.createTexture2D(w, h, false, 1,
+                BgfxNative.TEXTURE_FORMAT_D32F,
+                BgfxNative.TEXTURE_BLIT_DST | FLAGS_CLAMP, 0L);
+        if (opaqueDepth == BgfxNative.INVALID_HANDLE) {
+            // Degrade rather than fail: depthtex1 then resolves to depthtex0, which
+            // is the pre-existing behaviour (water refracts against its own depth
+            // — flat, but not broken).
+            LOG.warn("pack gbuffer: could not create the depthtex1 copy target; "
+                    + "depthtex1 will alias depthtex0");
+        }
+        opaqueDepthValid = false;
 
         frameBuffer = BgfxNative.createFrameBufferMrt(colortex, depth, null);
         if (frameBuffer == BgfxNative.INVALID_HANDLE) {
@@ -225,6 +305,245 @@ public final class PackGbuffer {
     }
 
     /**
+     * The {@code colortex} number holding the lit scene colour — what the frame
+     * should look like before any overlay.
+     *
+     * <p>{@code gbuffers_terrain} writes its final {@code color} to
+     * {@code gl_FragData[0]}, and the pack's {@code DRAWBUFFERS:06} puts that in
+     * {@code colortex0}. So attachment 0 is the finished world image, and it is what
+     * gets copied to the presented target before the GUI draws on top.
+     */
+    private static final int SCENE_COLOR_INDEX = 0;
+
+    /**
+     * The texture holding the lit scene colour; {@code INVALID_HANDLE} when absent.
+     *
+     * <p>Resolved through {@link #postTexture}, not {@link #textureForColortex}: the
+     * chain writes colortex0 by ping-ponging, so after {@code composite1} the frame's
+     * finished image is in whichever generation that stage wrote, not necessarily in
+     * the gbuffer's own attachment. Reading generation 0 here would present the
+     * pre-lighting buffer — which looks like the chain did nothing at all.
+     */
+    public static int sceneColorTexture() {
+        return postTexture(SCENE_COLOR_INDEX);
+    }
+
+    /**
+     * The texture for a {@code colortex} number, or {@code INVALID_HANDLE}.
+     *
+     * <p>Looks up by <em>number</em>, not by attachment slot, so a caller that
+     * wants "colortex3" gets colortex3 whatever order the attachments were created
+     * in. The composite stages address their inputs this way.
+     */
+    public static int textureForColortex(int n) {
+        for (int i = 0; i < colortexNumbers.length; i++) {
+            if (colortexNumbers[i] == n) return colortex[i];
+        }
+        return BgfxNative.INVALID_HANDLE;
+    }
+
+    /**
+     * Every {@code colortex} number this gbuffer produces, in attachment order.
+     *
+     * <p>Used by the composite runner to decide which of a stage's samplers have a
+     * real source, and which fall through to the placeholder.
+     */
+    public static int[] colortexNumbers() {
+        return colortexNumbers.clone();
+    }
+
+    /**
+     * Colours the post chain needs that the gbuffer does not write.
+     *
+     * <p>{@code deferred1} writes {@code DRAWBUFFERS:05} — colortex0 plus colortex5
+     * — and {@code composite} writes {@code DRAWBUFFERS:7}. Neither 5 nor 7 is a
+     * gbuffer output, so they are created separately, at the same size and format,
+     * and used as single-target post buffers.
+     *
+     * <p>They are not added to {@link #GBUFFER_COLORTEX} because that array is the
+     * <em>attachment order</em> the gbuffer shaders index into. Appending to it
+     * would shift nothing (the pack's indices are 0..4) but would make the gbuffer
+     * framebuffer carry attachments no gbuffer stage writes, and the total would go
+     * past bgfx's eight.
+     */
+    private static final int[] POST_COLORTEX = {5, 7};
+
+    /**
+     * Post-chain targets, keyed by {@code colortex} number, each holding two
+     * generations.
+     *
+     * <h2>Why two</h2>
+     *
+     * <p>A composite stage reads and writes the same {@code colortex}. {@code
+     * deferred1} is declared {@code DRAWBUFFERS:05} and its first statement is
+     * {@code texelFetch(colortex0, ...)} — it is a lighting pass over the opaque
+     * scene, writing the lit result back into the buffer it read. {@code
+     * composite1} does the same. Attaching the sampled texture as a render target
+     * in the same draw is a feedback loop: Metal's behaviour is undefined (in
+     * practice the attachment wins and every fetch reads an undefined value), and
+     * GL forbids it outright.
+     *
+     * <p>Iris solves this by ping-ponging: {@code BufferFlipper} tracks which
+     * buffers are "flipped", a pass reads the non-flipped variant and writes the
+     * flipped one, and the flag toggles afterwards. That is reproduced here —
+     * {@link #postReadIndex} is the flip state, {@link #postTexture} is the read
+     * variant, {@link #postWriteTexture} is the other.
+     *
+     * <p>Generation 0 of a number the gbuffer writes <em>is</em> the gbuffer's own
+     * attachment: the world draws into it before the chain runs, so there is
+     * nothing to copy. Generation 1 is allocated on demand. A number the gbuffer
+     * does not write (5, 7) gets both generations allocated.
+     */
+    private static final java.util.Map<Integer, int[]> postTextures = new java.util.LinkedHashMap<>();
+
+    /**
+     * Which generation each {post,gbuffer} target is currently being read from.
+     *
+     * <p>Zero for a fresh frame. {@link #postWriteTexture} returns the
+     * <em>other</em> one, and {@link #flip} advances it after a stage has written.
+     * Reset at the end of {@link #runChain}-equivalent work so every frame's first
+     * stage reads what the gbuffer wrote into generation 0.
+     */
+    private static final java.util.Map<Integer, Integer> postReadIndex = new java.util.LinkedHashMap<>();
+
+    /**
+     * One generation of a post-chain {@code colortex}, creating it on first use.
+     *
+     * @param generation 0 or 1
+     * @return a bgfx texture handle, or {@code INVALID_HANDLE}
+     */
+    private static int postGeneration(int colortexNumber, int generation) {
+        if (!created) return BgfxNative.INVALID_HANDLE;
+
+        int[] pair = postTextures.get(colortexNumber);
+        if (pair == null) {
+            pair = new int[]{BgfxNative.INVALID_HANDLE, BgfxNative.INVALID_HANDLE};
+            postTextures.put(colortexNumber, pair);
+        }
+        if (pair[generation] != BgfxNative.INVALID_HANDLE) return pair[generation];
+
+        // Generation 0 of a gbuffer output is the gbuffer's own attachment. It
+        // already holds the world by the time the chain runs, so alias it rather
+        // than allocating a second copy and a blit.
+        if (generation == 0) {
+            int own = textureForColortex(colortexNumber);
+            if (own != BgfxNative.INVALID_HANDLE) {
+                pair[0] = own;
+                return own;
+            }
+        }
+
+        int t = BgfxNative.createTexture2D(width, height, false, 1,
+                BgfxNative.TEXTURE_FORMAT_RGBA16F, TEXTURE_RT | FLAGS_NO_MIP, 0L);
+        if (t == BgfxNative.INVALID_HANDLE) {
+            LOG.error("pack gbuffer: bgfx rejected colortex{} generation {} ({}x{})",
+                    colortexNumber, generation, width, height);
+            return BgfxNative.INVALID_HANDLE;
+        }
+        pair[generation] = t;
+        return t;
+    }
+
+    /** The variant of a {@code colortex} a stage should <em>read</em>. */
+    public static int postTexture(int colortexNumber) {
+        return postGeneration(colortexNumber, readIndexOf(colortexNumber));
+    }
+
+    /**
+     * The variant of a {@code colortex} a stage should <em>write</em>.
+     *
+     * <p>Never the one {@link #postTexture} returns, which is the whole point: a
+     * stage declared with an output it also samples would otherwise be reading and
+     * writing one texture.
+     */
+    public static int postWriteTexture(int colortexNumber) {
+        return postGeneration(colortexNumber, readIndexOf(colortexNumber) ^ 1);
+    }
+
+    private static int readIndexOf(int colortexNumber) {
+        Integer i = postReadIndex.get(colortexNumber);
+        return i == null ? 0 : (i & 1);
+    }
+
+    /**
+     * Advances a {@code colortex} to the generation just written.
+     *
+     * <p>Called by the chain runner after a stage's view has been submitted, for
+     * each of that stage's outputs.
+     */
+    public static void flip(int colortexNumber) {
+        postReadIndex.put(colortexNumber, readIndexOf(colortexNumber) ^ 1);
+    }
+
+    /**
+     * Returns every target to generation 0.
+     *
+     * <p>Run at the end of each frame: the gbuffer always draws into generation 0,
+     * so the next frame's first composite stage has to read it. Leaving the flip
+     * state where the last stage left it makes the second frame read a stale
+     * generation — measured as the whole image lagging one frame behind.
+     */
+    public static void resetFlips() {
+        postReadIndex.clear();
+    }
+
+    /**
+     * Framebuffers keyed by their attachment list, for the post chain.
+     *
+     * <p>A composite stage writes one or two targets, and bgfx needs a framebuffer
+     * whose attachments match those output slots <em>in order</em>. Cached because
+     * the same lists recur every frame and a framebuffer is a device object.
+     *
+     * <p>The key carries each attachment's <em>generation</em>, not just its
+     * number: colortex0 appears as an output twice per frame (deferred1 and
+     * composite1), once per generation, so keying on the number alone would hand
+     * the second stage the first stage's framebuffer and write into the wrong
+     * variant.
+     */
+    private static final java.util.Map<String, int[]> postFrameBuffers = new java.util.LinkedHashMap<>();
+
+    /**
+     * A framebuffer writing to the given {@code colortex} numbers, in slot order.
+     *
+     * <p>Uses {@link #postWriteTexture}, i.e. the generation not being read, so the
+     * caller's samplers and this target never alias.
+     *
+     * <p>No depth attachment: these are fullscreen post passes that neither test nor
+     * write depth. Attaching one would need a second depth texture (the scene's is
+     * still being read as {@code depthtex0}), and it is not needed.
+     *
+     * @return a bgfx framebuffer handle, or {@code INVALID_HANDLE}
+     */
+    public static int postFrameBuffer(int... colortexNumbers) {
+        if (!created || colortexNumbers.length == 0) return BgfxNative.INVALID_HANDLE;
+
+        StringBuilder key = new StringBuilder();
+        int[] targets = new int[colortexNumbers.length];
+        for (int i = 0; i < colortexNumbers.length; i++) {
+            int n = colortexNumbers[i];
+            int gen = readIndexOf(n) ^ 1;
+            key.append(n).append(':').append(gen).append(',');
+
+            int t = postGeneration(n, gen);
+            if (t == BgfxNative.INVALID_HANDLE) return BgfxNative.INVALID_HANDLE;
+            targets[i] = t;
+        }
+        String k = key.toString();
+
+        int[] cached = postFrameBuffers.get(k);
+        if (cached != null) return cached[0];
+
+        int fb = BgfxNative.createFrameBufferMrt(targets, BgfxNative.INVALID_HANDLE, null);
+        if (fb == BgfxNative.INVALID_HANDLE) {
+            LOG.error("pack gbuffer: could not build a post framebuffer for colortex{}",
+                    java.util.Arrays.toString(colortexNumbers));
+            return BgfxNative.INVALID_HANDLE;
+        }
+        postFrameBuffers.put(k, new int[]{fb});
+        return fb;
+    }
+
+    /**
      * The texture a pack sampler name should bind to, or {@code INVALID_HANDLE} when
      * there is no honest answer.
      *
@@ -235,27 +554,56 @@ public final class PackGbuffer {
      * unbound read for the translucent one.
      *
      * <p>Any {@code colortex<n>} that was created resolves to it. Any other
-     * {@code colortex}, and everything in the pack's {@code gaux*} family, resolves
-     * to {@link #dummy}: those are produced by gbuffer passes this renderer does
-     * not run, and a cleared dummy keeps the terms that read them at a defined
-     * value.
+     * {@code colortex} resolves to {@link #dummy}, and so does every {@code gaux*}
+     * except {@code gaux2}, which aliases colortex5 (what {@code deferred1} writes).
+     * The rest of the {@code gaux} family is produced by gbuffer passes this
+     * renderer does not run, and a cleared dummy keeps the terms that read them at a
+     * defined value.
      *
      * @return a bgfx texture handle, or {@code INVALID_HANDLE}
      */
     public static int samplerTarget(String packSamplerName) {
         if (!created) return BgfxNative.INVALID_HANDLE;
 
-        if ("depthtex0".equals(packSamplerName) || "depthtex1".equals(packSamplerName)) {
+        // depthtex0 is the live scene depth. depthtex1 is the *opaque* copy, which
+        // differs once translucent geometry has drawn into depthtex0 — see
+        // #opaqueDepth. Falling back to depth only when the copy target could not
+        // be allocated keeps this correct where it can be and merely flat where it
+        // cannot, rather than unbound everywhere.
+        if ("depthtex0".equals(packSamplerName)) {
+            return depth;
+        }
+        if ("depthtex1".equals(packSamplerName)) {
+            if (opaqueDepthValid && opaqueDepth != BgfxNative.INVALID_HANDLE) {
+                return opaqueDepth;
+            }
             return depth;
         }
         if (packSamplerName.startsWith("colortex")) {
             int n = parseIndex(packSamplerName, "colortex");
+            // Always through postTexture, never textureForColortex: that one ignores
+            // the ping-pong state, so a stage after the one that wrote this buffer
+            // would read the generation before it. deferred1 writes colortex0 and
+            // composite1 reads it — resolving the read directly to the gbuffer's
+            // attachment would hand composite1 the unlit scene.
             for (int i = 0; i < colortexNumbers.length; i++) {
-                if (colortexNumbers[i] == n) return colortex[i];
+                if (colortexNumbers[i] == n) return postTexture(n);
+            }
+            // colortex5/7 are post targets rather than gbuffer outputs. Resolving
+            // through postTexture both creates them on demand and keeps a single
+            // answer for "where does colortex5 live".
+            for (int p : POST_COLORTEX) {
+                if (p == n) return postTexture(p);
             }
             return dummy;
         }
         if (packSamplerName.startsWith("gaux")) {
+            // gaux2 is an alias for colortex5. The pack's shaders read it directly
+            // (gbuffers_water's cloudLinearDepth, for instance), and colortex5 is
+            // what deferred1 writes — so once that stage runs, gaux2 must resolve to
+            // the same texture or the alias reads a constant zero.
+            int n = parseIndex(packSamplerName, "gaux");
+            if (n == 2) return postTexture(5);
             return dummy;
         }
         return BgfxNative.INVALID_HANDLE;
@@ -270,27 +618,117 @@ public final class PackGbuffer {
         }
     }
 
+    /**
+     * Copies {@code depthtex0} into {@code depthtex1}, marking the opaque depth as
+     * final for this frame.
+     *
+     * <p>Called once per frame at the boundary between opaque and translucent
+     * geometry — see {@link #opaqueDepth}. The copy is issued into a fresh view so
+     * it lands after every opaque draw (lower view ids) and before the translucent
+     * pass that reads it (a higher id); bgfx orders blits before draws within a
+     * view, but nothing orders across views except the id.
+     *
+     * <p>Idempotent per frame: the second and later calls are no-ops, so a frame
+     * with several translucent passes still copies only the opaque depth.
+     *
+     * @return true when a copy was issued
+     */
+    public static boolean copyOpaqueDepth() {
+        if (!created || opaqueDepthValid) return false;
+        opaqueDepthValid = true;
+
+        if (opaqueDepth == BgfxNative.INVALID_HANDLE || depth == BgfxNative.INVALID_HANDLE) {
+            return false;
+        }
+
+        int view = BgfxContext.allocView();
+        BgfxNative.setViewRect(view, 0, 0, width, height);
+        // No framebuffer, no clear: this view exists only to carry a blit.
+        BgfxNative.setViewClear(view, 0, 0, 1.0f, 0);
+        BgfxNative.setViewMode(view, BgfxNative.VIEW_MODE_SEQUENTIAL);
+
+        try (java.lang.foreign.Arena arena = java.lang.foreign.Arena.ofConfined()) {
+            java.lang.foreign.MemorySegment regions = arena.allocate(
+                    (long) BgfxNative.TEXTURE_REGION_SIZE * 2, 8);
+            regions.fill((byte) 0);
+            BgfxNative.writeTextureRegion(regions, 0,
+                    opaqueDepth, 0, 0, 0, 0, width, height, 1);
+            BgfxNative.writeTextureRegion(regions, BgfxNative.TEXTURE_REGION_SIZE,
+                    depth, 0, 0, 0, 0, width, height, 1);
+            BgfxNative.blit(view, regions.asSlice(0, BgfxNative.TEXTURE_REGION_SIZE),
+                    regions.asSlice(BgfxNative.TEXTURE_REGION_SIZE,
+                            BgfxNative.TEXTURE_REGION_SIZE));
+        }
+        if (Boolean.getBoolean("thermite.depthTrace")) {
+            LOG.info("depthtex1 copy issued: depth=0x{} -> opaque=0x{} view={} {}x{}",
+                    Integer.toHexString(depth), Integer.toHexString(opaqueDepth),
+                    view, width, height);
+        }
+        return true;
+    }
+
+    /** Clears the per-frame "opaque depth copied" flag; called at frame start. */
+    public static void resetOpaqueDepth() {
+        opaqueDepthValid = false;
+    }
+
+    /** True when this frame's {@link #opaqueDepth} holds the opaque scene depth. */
+    public static boolean opaqueDepthValid() {
+        return opaqueDepthValid && opaqueDepth != BgfxNative.INVALID_HANDLE;
+    }
+
     /** Releases every target. Safe to call repeatedly and from the render thread. */
     public static synchronized void destroy() {
         if (frameBuffer != BgfxNative.INVALID_HANDLE) {
             BgfxNative.destroyFrameBuffer(frameBuffer);
             frameBuffer = BgfxNative.INVALID_HANDLE;
         }
-        for (int i = 0; i < colortex.length; i++) {
-            if (colortex[i] != BgfxNative.INVALID_HANDLE && colortex[i] != 0) {
-                BgfxNative.destroyTexture(colortex[i]);
-            }
+
+        // Generation 0 of a gbuffer output is the gbuffer's own attachment, not a
+        // separate allocation — see postGeneration. Destroying it twice hands Metal
+        // a handle it has already freed and double-frees the resource, which
+        // survives the Java side and surfaces as a crash inside the allocator. So
+        // the gbuffer's handles are collected first and the post loop skips them.
+        java.util.Set<Integer> owned = new java.util.HashSet<>();
+        for (int t : colortex) {
+            if (t != BgfxNative.INVALID_HANDLE) owned.add(t);
+        }
+        for (int t : colortex) {
+            if (t != BgfxNative.INVALID_HANDLE) BgfxNative.destroyTexture(t);
         }
         colortex = new int[0];
         colortexNumbers = new int[0];
+
         if (depth != BgfxNative.INVALID_HANDLE) {
             BgfxNative.destroyTexture(depth);
             depth = BgfxNative.INVALID_HANDLE;
         }
+        if (opaqueDepth != BgfxNative.INVALID_HANDLE) {
+            BgfxNative.destroyTexture(opaqueDepth);
+            opaqueDepth = BgfxNative.INVALID_HANDLE;
+        }
+        opaqueDepthValid = false;
         if (dummy != BgfxNative.INVALID_HANDLE) {
             BgfxNative.destroyTexture(dummy);
             dummy = BgfxNative.INVALID_HANDLE;
         }
+
+        // Post targets and their framebuffers are sized to the viewport, so a
+        // resize has to release them or the next frame would render post passes at
+        // the old dimensions into half the new window.
+        for (int[] fb : postFrameBuffers.values()) {
+            if (fb[0] != BgfxNative.INVALID_HANDLE) BgfxNative.destroyFrameBuffer(fb[0]);
+        }
+        postFrameBuffers.clear();
+        for (int[] pair : postTextures.values()) {
+            for (int t : pair) {
+                if (t != BgfxNative.INVALID_HANDLE && !owned.contains(t)) {
+                    BgfxNative.destroyTexture(t);
+                }
+            }
+        }
+        postTextures.clear();
+        postReadIndex.clear();
         created = false;
         width = 0;
         height = 0;

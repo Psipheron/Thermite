@@ -59,6 +59,15 @@ public final class BgfxSampler extends GpuSampler {
         // Mip filtering follows the min filter: a nearest-min sampler with mips
         // should also select mip levels pointwise rather than blending them.
         if (minFilter == FilterMode.NEAREST) flags |= MIP_POINT;
+        // A sampler declared without mipmaps must not blend between levels.
+        // Vanilla signals "no mipmaps" through SamplerCache.getSampler(..., false)
+        // as maxLod = 0 (mipmaps=true passes OptionalDouble.empty()). bgfx has no
+        // LOD-clamp field on bgfx_set_texture, so MIP_POINT is the only encoding
+        // available here: it stops the trilinear blend between levels that smears
+        // one level into the next. Without it a no-mip sampler still *selects*
+        // mips on a mipped texture and the result is blur rather than the
+        // crisp level-0 sample the pipeline asked for.
+        if (maxLod.isPresent() && maxLod.getAsDouble() <= 0.0) flags |= MIP_POINT;
         return flags;
     }
 

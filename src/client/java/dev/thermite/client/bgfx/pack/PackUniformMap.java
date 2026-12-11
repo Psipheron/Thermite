@@ -292,6 +292,103 @@ public final class PackUniformMap {
     private static final String TEXTURE_MATRIX_1 = "u_textureMatrix1";
     private static final float LIGHTMAP_SCALE = 1.0f / 256.0f;
 
+    /**
+     * This frame's camera rotation, cached from the last world draw.
+     *
+     * <p>The fullscreen post stages ({@code deferred1}, {@code composite}) are
+     * recorded as their own passes and receive none of the per-chunk blocks, so
+     * {@code gbufferModelView} and its inverse have no local source there. They are
+     * still required: every screen-space reconstruction multiplies by them.
+     * Capturing them from the terrain path is exact — it is the same camera, same
+     * frame — and costs one assignment per world draw.
+     *
+     * <p>Identity until the first world draw of the process, which is the same
+     * degradation terrain had before those members were supplied at all.
+     */
+    private static byte[] frameModelView;
+
+    /**
+     * This frame's fog/sky colour, cached from the last draw that received a
+     * {@code Fog} block.
+     *
+     * <p>Same reason as {@link #frameModelView}: the fullscreen post stages are
+     * handed no {@code Fog} block, but {@code skyColor} is what the pack derives its
+     * entire ambient term from ({@code pow(skyColor, 0.75) * 0.85}). Left at zero
+     * the deferred stage would light every surface with zero ambient, which is
+     * exactly the black-world failure already diagnosed on the terrain path.
+     *
+     * <p>Null until the first draw that supplies fog; members are then left unbound
+     * rather than written as zero.
+     */
+    private static byte[] frameFogColor;
+
+    /**
+     * Members that are constant for a frame and that a fullscreen stage needs.
+     *
+     * <p>A composite stage is handed <em>no</em> vanilla blocks at all, so every
+     * member derived from {@code Globals} or {@code Projection} is missing there.
+     * Several of them are load-bearing in exactly that position:
+     *
+     * <ul>
+     *   <li>{@code viewWidth}/{@code viewHeight} — the deferred stage divides
+     *       {@code gl_FragCoord} by these; zero is the documented Inf/NaN path.</li>
+     *   <li>{@code cameraPosition} and its int/fract split — the lighting stage
+     *       reconstructs a world position from depth and adds this to it. Zero puts
+     *       every shadow lookup, AO sample and block-grid read at the origin.</li>
+     *   <li>{@code near}/{@code far} — the linear-depth reconstruction divides by
+     *       their difference.</li>
+     * </ul>
+     *
+     * <p>All of them are the same numbers the world draw saw, in the same frame, so
+     * caching is exact rather than an approximation. Captured only when the draw
+     * actually supplied a {@code Globals} block, so a draw that cannot produce them
+     * never overwrites the cache with nothing.
+     */
+    private static final java.util.Set<String> FRAME_CONSTANT = java.util.Set.of(
+            "viewWidth", "viewHeight", "near", "far", "aspectRatio",
+            "cameraPosition", "cameraPositionInt", "cameraPositionFract",
+            "atlasSize", "sunAngle", "screenBrightness", "skyColor", "fogColor",
+            // Light positions are view-space and derived from the cached
+            // gbufferModelView, so they are as frame-constant as the rest. A
+            // composite/composite1 stage is handed no blocks at all, and the
+            // god-ray raymarch there uses shadowLightPosition — without this it
+            // would be unbound and the march would start from (0,0,0).
+            "sunPosition", "moonPosition", "shadowLightPosition");
+
+    /** {@link #FRAME_CONSTANT} members as the last world draw produced them. */
+    private static final Map<String, byte[]> frameConstant = new LinkedHashMap<>();
+
+    /**
+     * This frame's day phase, or NaN when there is no level; see
+     * {@link #sunAngleFromLevel}.
+     *
+     * <p>Exposed for the shadow pass, which runs at the frame boundary — before any
+     * world draw has derived {@link #FRAME_CONSTANT} — and still needs the sun angle
+     * to orient the light. One implementation so the shadow matrices and the
+     * {@code sunAngle} uniform can never disagree about what time it is.
+     */
+    public static float sunAngle() {
+        return sunAngleFromLevel();
+    }
+
+    /**
+     * This frame's camera world position as {@code {x, y, z}}, or the origin when
+     * nothing has been derived yet.
+     *
+     * <p>Read from the same {@link #FRAME_CONSTANT} cache the fullscreen stages use,
+     * for the same reason as {@link #sunAngle}: the shadow pass allocates its view
+     * before the first world draw, so it cannot read a {@code Globals} block of its
+     * own. The first frame of a process returns the origin, which puts the shadow
+     * grid snap at {@code (0,0,0)} for one frame — a texel-shifted map, not a
+     * broken one.
+     */
+    public static float[] cameraPosition() {
+        byte[] cached = frameConstant.get("cameraPosition");
+        if (cached == null || cached.length < 12) return new float[]{0.0f, 0.0f, 0.0f};
+        return new float[]{
+                readFloatLE(cached, 0), readFloatLE(cached, 4), readFloatLE(cached, 8)};
+    }
+
     private PackUniformMap() {}
 
     /**
@@ -305,8 +402,54 @@ public final class PackUniformMap {
     public static Map<String, byte[]> expand(
             Map<String, byte[]> supplied,
             Map<String, Map<String, Integer>> blockOffsets) {
+        return expand(supplied, blockOffsets, null);
+    }
+
+    /**
+     * As {@link #expand(Map, Map)}, but for a draw into the shadow map.
+     *
+     * <p>A shadow draw differs from the same geometry's camera draw in exactly two
+     * ways, and both matter:
+     *
+     * <ul>
+     *   <li>{@code u_modelViewProjection} is {@code shadowProjection *
+     *       shadowModelView}, not the camera product. The shadow vertex stage
+     *       reconstructs world space with the two inverses and then projects with
+     *       the two forward matrices, so feeding it the camera matrices makes every
+     *       reconstructed position nonsense — see {@link PackShadowMatrices}.</li>
+     *   <li>The four {@code shadow*} matrices have no vanilla source at all, so
+     *       they are supplied from {@code shadow}.</li>
+     * </ul>
+     *
+     * <p>Everything else — the chunk translation, the texture matrices, the
+     * lightmap scale — is identical, which is why this is a parameter rather than a
+     * second copy of {@code expand}.
+     *
+     * <p><b>Only</b> the shadow draw itself may pass a non-null {@code shadow}.
+     * Every other draw still needs the four {@code shadow*} members bound as data —
+     * the lighting stages turn a world position into a shadow-map coordinate with
+     * them — and those are supplied from {@link PackShadow#matrices()} inside
+     * {@code expand}. Forcing them here as well would make every world draw project
+     * into the sun's ortho box instead of the camera's frustum.
+     */
+    public static Map<String, byte[]> expandForShadow(
+            Map<String, byte[]> supplied,
+            Map<String, Map<String, Integer>> blockOffsets,
+            PackShadowMatrices.Set shadow) {
+        return expand(supplied, blockOffsets, shadow);
+    }
+
+    private static Map<String, byte[]> expand(
+            Map<String, byte[]> supplied,
+            Map<String, Map<String, Integer>> blockOffsets,
+            PackShadowMatrices.Set shadow) {
 
         Map<String, byte[]> out = new LinkedHashMap<>();
+
+        // A fullscreen post stage: no blocks at all. Seed from the frame-constant
+        // members the last world draw derived, so the stage sees the same viewport,
+        // camera position and depth range terrain did. See FRAME_CONSTANT.
+        if (supplied.isEmpty()) out.putAll(frameConstant);
 
         for (Mat4 m : FROM_VANILLA) {
             byte[] block = supplied.get(m.vanillaBlock());
@@ -351,6 +494,261 @@ public final class PackUniformMap {
         // exactly like any other pack member — no bracket-element form is involved.
         out.put(TEXTURE_MATRIX_0, identity4x4());
         out.put(TEXTURE_MATRIX_1, lightmapScale4x4());
+
+        // The four shadow matrices. Vanilla has no shadow mapping, so these have no
+        // source block at all — they are synthesised per frame (see
+        // PackShadowMatrices) and are needed by both the shadow draw itself and
+        // every deferred stage that samples the map.
+        //
+        // The explicit `shadow` parameter is the shadow draw's own projection; the
+        // frame's set is used for the *data* every other draw needs. Falling back to
+        // PackShadow.matrices() rather than skipping the members is what lets a
+        // world stage build a shadow-map coordinate at all: GetShadowPos multiplies
+        // by shadowModelView and shadowProjection, and zero matrices put every
+        // lookup at the texture origin.
+        PackShadowMatrices.Set shadowData = shadow != null ? shadow : PackShadow.matrices();
+        if (shadowData != null) {
+            out.put("shadowModelView", shadowData.modelView());
+            out.put("shadowModelViewInverse", shadowData.modelViewInverse());
+            out.put("shadowProjection", shadowData.projection());
+            out.put("shadowProjectionInverse", shadowData.projectionInverse());
+        }
+
+        // Members the transpiler injects that no block names: see {@link #postStage}.
+        // Filled for every draw, since some are needed by world stages too.
+        postStage(supplied, blockOffsets, out, shadow);
+
+        // Remember the frame-constant members for the fullscreen stages, which are
+        // handed no blocks at all. Only a draw that actually supplied a Globals block
+        // can produce them, so only such a draw updates the cache — otherwise the
+        // GUI passes would clear it. See FRAME_CONSTANT.
+        if (supplied.containsKey(GLOBALS_BLOCK)) {
+            for (String name : FRAME_CONSTANT) {
+                byte[] v = out.get(name);
+                if (v != null) frameConstant.put(name, v);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * The members the transpiler injects that no block vanilla supplies names for.
+     *
+     * <p>Called for <em>every</em> draw, not only fullscreen ones — the name is
+     * historical (this was first written for the deferred chain), and the members
+     * below are needed by world stages too. See {@link #modelViewProjection}.
+     *
+     * <h2>What is <em>not</em> here, and why</h2>
+     *
+     * <p>Measured from the prewarm artifacts: {@code deferred1}'s fragment stage
+     * reads 99 block members, of which <b>94 are the same names terrain reads</b>.
+     * The rest are the transpiler's own injected spellings, listed below. Duplicating
+     * the other 94 here would be two copies of the same derivation drifting apart.
+     *
+     * <h2>Why the shared path also covers a fullscreen draw</h2>
+     *
+     * <p>A fullscreen pass receives no {@code ChunkSection} block, which used to
+     * leave every {@code ModelViewMat}-derived member unbound — including
+     * {@code gbufferModelView}, whose zero value collapses every screen-space
+     * reconstruction to the origin. That gap is closed inside
+     * {@link #gbufferModelView} (camera rotation cached from the world draw) and
+     * {@link #derived} (fog colour cached likewise), so {@code skyColor},
+     * {@code fogColor} and the gbuffer pair are present there without anything
+     * being repeated in this method.
+     *
+     * <h2>Fog</h2>
+     *
+     * <p>{@code u_fogColor}, {@code u_fogDensity}, {@code u_fogStart} and
+     * {@code u_fogScale} are what the {@code gl_Fog} struct became. The transpiler
+     * emits them because the pack mentions {@code gl_Fog} in paths that are live
+     * ({@code mainFog.glsl}'s lava fog, {@code deferred1}'s vertex stage), and SPIRV
+     * reflection reports them even where a branch is compiled out — they are in the
+     * block layout, so they have to be given values.
+     *
+     * <p>Three of the four are <b>derived</b>, not read: vanilla's {@code Fog} block
+     * has no {@code FogStart}, {@code FogScale} or {@code FogDensity} member at all
+     * (its layout is {@code FogColor} plus six range floats). Iris synthesises the
+     * struct from {@code FogEnvironmentalStart/End}, and that is reproduced here —
+     * see the body.
+     */
+    private static void postStage(Map<String, byte[]> supplied,
+                                  Map<String, Map<String, Integer>> blockOffsets,
+                                  Map<String, byte[]> out,
+                                  PackShadowMatrices.Set shadow) {
+        // u_modelViewProjection, which is what ftransform() expands to:
+        //
+        //   gl_Position = u_modelViewProjection * vec4(a_position, 1.0);
+        //
+        // Not identity in general: 26 pack stages declare it and many are ordinary
+        // world stages — gbuffers_entities, gbuffers_hand, gbuffers_textured,
+        // gbuffers_block and shadow all list it. The value therefore comes from
+        // whichever model-view this draw has; see {@link #modelViewProjection}.
+        modelViewProjection(supplied, blockOffsets, out, shadow);
+
+        // The gl_Fog members, from vanilla's Fog block. Absent when the pass gets no
+        // Fog block, which leaves them zero — the same degradation as before.
+        byte[] fog = supplied.get(FOG_BLOCK);
+        Map<String, Integer> fogAt = blockOffsets.get(FOG_BLOCK);
+        if (fog == null || fogAt == null) return;
+
+        Integer colourAt = fogAt.get(FOG_COLOUR);
+        if (colourAt != null && colourAt + 16 <= fog.length) {
+            // u_fogColor is a vec4 (the transpiler declares it that way), unlike the
+            // pack's own vec3 fogColor, so the whole padded std140 vec4 is copied.
+            byte[] colour = new byte[16];
+            System.arraycopy(fog, colourAt, colour, 0, 16);
+            out.put("u_fogColor", colour);
+        }
+
+        // Density/start/scale, which Iris derives from the same block rather than
+        // reading directly. Its definition of the gl_Fog struct is:
+        //
+        //   iris_FogParameters(iris_FogColor, iris_FogDensity, iris_FogStart,
+        //                      iris_FogEnd, 1.0 / (iris_FogEnd - iris_FogStart))
+        //     start   = FogEnvironmentalStart
+        //     scale   = 1 / (FogEnvironmentalEnd - FogEnvironmentalStart)
+        //     density = 0
+        //
+        // (CommonTransformer.java, "must be defined and valid in all shader passes,
+        // including composite passes"). Vanilla's Fog block has no member named
+        // FogStart/FogScale/FogDensity at all — see fog.glsl's own layout — so a
+        // lookup by those names finds nothing and this is the only correct source.
+        Integer envStart = fogAt.get("FogEnvironmentalStart");
+        Integer envEnd = fogAt.get("FogEnvironmentalEnd");
+        if (envStart != null && envEnd != null
+                && envStart + 4 <= fog.length && envEnd + 4 <= fog.length) {
+            float start = readFloatLE(fog, envStart);
+            float end = readFloatLE(fog, envEnd);
+            out.put("u_fogStart", scalar(start));
+            // Guarded: two equal ends would divide by zero, and a stage that
+            // multiplies by an infinite scale writes an infinite fog factor,
+            // which propagates as NaN through the rest of the colour.
+            float span = end - start;
+            out.put("u_fogScale", scalar(span != 0.0f ? 1.0f / span : 0.0f));
+        }
+        // Iris hardcodes density to 0; write it rather than leaving whatever the
+        // constant buffer held from a previous program.
+        out.put("u_fogDensity", scalar(0.0f));
+    }
+
+    /**
+     * {@code u_modelViewProjection}, which is what {@code ftransform()} became.
+     *
+     * <p>Built as {@code ProjMat * ModelViewMat}, matching the fixed-function
+     * pipeline {@code ftransform()} reproduces. The model-view is taken from
+     * whichever block this draw supplies — {@code ChunkSection} for terrain,
+     * {@code DynamicTransforms} for everything else — and the projection from
+     * {@code Projection}.
+     *
+     * <p>When the draw has <b>no</b> model-view it is a fullscreen post stage, and
+     * the value is the identity. That is what {@link PackComposite}'s vertices
+     * assume: they are supplied already in clip space ({@code -1..3}), so a position
+     * needs no transform to land where it belongs. Iris arrives at the same effect a
+     * different way — {@code CompositeTransformer} sets {@code gl_ModelViewMatrix}
+     * to the identity and {@code gl_ProjectionMatrix} to a fixed quad matrix that
+     * maps {@code [0,1]} onto {@code [-1,1]}, whose product is a scale-and-bias;
+     * here the bias is folded into the vertex data instead, so the matrix is a plain
+     * identity.
+     *
+     * <p>This must be written, not left unbound. An unbound member holds zero, and a
+     * zero matrix projects every vertex to the origin — the triangle collapses to
+     * nothing and the pass emits an empty image rather than a wrong one. That was
+     * inert while no composite pass existed; it is not any more.
+     *
+     * <p>For a shadow draw the product is the shadow pair instead. The branch is
+     * first because a shadow draw carries a {@code ChunkSection} block like any
+     * other terrain draw, so there is nothing in the block set that distinguishes
+     * it — only the caller knows which view it is recording into.
+     */
+    private static void modelViewProjection(Map<String, byte[]> supplied,
+                                            Map<String, Map<String, Integer>> blockOffsets,
+                                            Map<String, byte[]> out,
+                                            PackShadowMatrices.Set shadow) {
+        // A shadow draw projects with the shadow pair, never the camera pair: the
+        // pack's shadow vertex stage undoes the camera transform explicitly and
+        // then applies its own. Checked first because a shadow draw *does* carry a
+        // ChunkSection block, so the branches below would otherwise silently build
+        // the camera product.
+        if (shadow != null) {
+            out.put("u_modelViewProjection", shadow.modelViewProjection());
+            return;
+        }
+
+        byte[] view = modelViewRaw(supplied, blockOffsets);
+        if (view == null) {
+            // Fullscreen post stage: positions are already in clip space.
+            out.put("u_modelViewProjection", identity4x4());
+            return;
+        }
+
+        byte[] projBlock = supplied.get("Projection");
+        Map<String, Integer> projAt = blockOffsets.get("Projection");
+        if (projBlock == null || projAt == null) {
+            out.put("u_modelViewProjection", view);
+            return;
+        }
+        Integer at = projAt.get("ProjMat");
+        if (at == null || at + 64 > projBlock.length) {
+            out.put("u_modelViewProjection", view);
+            return;
+        }
+
+        byte[] proj = new byte[64];
+        System.arraycopy(projBlock, at, proj, 0, 64);
+        out.put("u_modelViewProjection", multiply4x4(proj, view));
+    }
+
+    /**
+     * This draw's model-view, from whichever block supplies one.
+     *
+     * <p>{@code ChunkSection.ModelViewMat} for terrain, {@code
+     * DynamicTransforms.ModelViewMat} for everything else — the same split vanilla
+     * itself makes, since a chunk draw carries its own section origin while an
+     * entity or particle draw carries a model transform.
+     *
+     * <p>Deliberately <em>not</em> {@link #modelViewFor}: that one folds the chunk
+     * translation in, which is right for the pack's own {@code
+     * gbufferModelViewInverse * u_thermiteModelView * v} path but wrong here.
+     * {@code ftransform()} is the vanilla fixed-function product, and vanilla's
+     * chunk vertex stage applies the offset to the <em>vertex</em> rather than the
+     * matrix when it wants a world position. Adding it here would double it.
+     */
+    private static byte[] modelViewRaw(Map<String, byte[]> supplied,
+                                       Map<String, Map<String, Integer>> blockOffsets) {
+        for (String[] pair : new String[][]{
+                {CHUNK_SECTION_BLOCK, "ModelViewMat"},
+                {"DynamicTransforms", "ModelViewMat"}}) {
+            byte[] block = supplied.get(pair[0]);
+            Map<String, Integer> at = blockOffsets.get(pair[0]);
+            if (block == null || at == null) continue;
+            Integer off = at.get(pair[1]);
+            if (off == null || off + 64 > block.length) continue;
+            byte[] mv = new byte[64];
+            System.arraycopy(block, off, mv, 0, 64);
+            return mv;
+        }
+        return null;
+    }
+
+    /**
+     * {@code a * b} for column-major 4x4 matrices, i.e. the matrix whose columns are
+     * {@code a} applied to each column of {@code b}.
+     *
+     * <p>Written out for the same reason as {@link #invert4x4}: it is the only
+     * multiply in the renderer. Column-major indexing is {@code m[col * 4 + row]},
+     * and {@code out[c][r] = sum_k a[k][r] * b[c][k]}.
+     */
+    private static byte[] multiply4x4(byte[] a, byte[] b) {
+        byte[] out = new byte[64];
+        for (int col = 0; col < 4; col++) {
+            for (int row = 0; row < 4; row++) {
+                float sum = 0.0f;
+                for (int k = 0; k < 4; k++) {
+                    sum += readFloatLE(a, k * 16 + row * 4) * readFloatLE(b, col * 16 + k * 4);
+                }
+                writeFloat(out, col * 16 + row * 4, sum);
+            }
+        }
         return out;
     }
 
@@ -389,9 +787,16 @@ public final class PackUniformMap {
                                          Map<String, byte[]> out) {
         byte[] chunk = supplied.get(CHUNK_SECTION_BLOCK);
         Map<String, Integer> chunkAt = blockOffsets.get(CHUNK_SECTION_BLOCK);
-        if (chunk == null || chunkAt == null) return;
-        Integer mvAt = chunkAt.get("ModelViewMat");
-        if (mvAt == null || mvAt + 64 > chunk.length) return;
+        Integer mvAt = chunkAt == null ? null : chunkAt.get("ModelViewMat");
+        if (chunk == null || chunkAt == null || mvAt == null || mvAt + 64 > chunk.length) {
+            // No chunk draw: this is a fullscreen stage. Reuse the rotation the
+            // last world draw cached — same camera, same frame. Without this the
+            // members would be left at their zero default here, and a zero
+            // gbufferModelView collapses every screen-space reconstruction in a
+            // post stage to the origin.
+            cachedModelView(out);
+            return;
+        }
 
         byte[] view = identity4x4();
         byte[] inverse = identity4x4();
@@ -403,6 +808,37 @@ public final class PackUniformMap {
                 writeFloat(view, col * 16 + row * 4, v);
                 // Transpose: the same value at the swapped position.
                 writeFloat(inverse, row * 16 + col * 4, v);
+            }
+        }
+        out.put(GBUFFER_MODEL_VIEW, view);
+        out.put(GBUFFER_MODEL_VIEW_INVERSE, inverse);
+
+        // Remember this frame's camera rotation. The fullscreen post stages run
+        // after the world and are handed no ChunkSection block at all, so without
+        // this cache they would bind gbufferModelView as zero and every
+        // screen-space reconstruction in them would collapse. See {@link #postStage}.
+        frameModelView = view;
+    }
+
+    /**
+     * Supplies {@link #GBUFFER_MODEL_VIEW} and its inverse from the cache, for a
+     * draw that is not a chunk draw.
+     *
+     * <p>The inverse is the transpose, recomputed rather than cached: it is nine
+     * float swaps and keeping a second buffer in sync is a failure mode with no
+     * upside. When nothing has been cached yet (a post stage before the first world
+     * draw — only the first frame of a process) the members are left unbound
+     * rather than written as zero, because a zero matrix is worse than an absent
+     * one: absent keeps the previous value, zero actively collapses every
+     * reconstruction.
+     */
+    private static void cachedModelView(Map<String, byte[]> out) {
+        byte[] view = frameModelView;
+        if (view == null) return;
+        byte[] inverse = identity4x4();
+        for (int col = 0; col < 3; col++) {
+            for (int row = 0; row < 3; row++) {
+                writeFloat(inverse, row * 16 + col * 4, readFloatLE(view, col * 16 + row * 4));
             }
         }
         out.put(GBUFFER_MODEL_VIEW, view);
@@ -725,10 +1161,12 @@ public final class PackUniformMap {
      *
      * <p>These were chosen by binding them one at a time and looking, which is why
      * the set is small: each entry below is one the pack's terrain stages read
-     * directly. Members that are read but have no derivation (the shadow matrices,
-     * {@code eyeBrightness}, the time counters) are deliberately absent — binding a
+     * directly. Members that are read but have no derivation from these blocks
+     * ({@code eyeBrightness}, the time counters) are deliberately absent — binding a
      * guess is worse than binding nothing, because a wrong camera position sends
-     * every world-space lighting lookup somewhere plausible instead of nowhere.
+     * every world-space lighting lookup somewhere plausible instead of nowhere. The
+     * shadow matrices are not in this category: they are synthesised per frame in
+     * {@link #expand}, not derived from a block.
      */
     private static void derived(Map<String, byte[]> supplied,
                                 Map<String, Map<String, Integer>> blockOffsets,
@@ -862,6 +1300,55 @@ public final class PackUniformMap {
         float sunAngle = sunAngleFromLevel();
         if (!Float.isNaN(sunAngle)) {
             out.put("sunAngle", scalar(sunAngle));
+            // The light positions, which Iris declares as `uniform vec3` and every
+            // pack that reads them expects in *view* space.
+            //
+            // Two details decide whether these are usable, and both are easy to get
+            // wrong in a way that produces a plausible-looking but useless value:
+            //
+            //  1. `w = 0`. gbufferModelView carries the camera rotation only; the
+            //     translation lives in gbufferModelViewInverse. Multiplying
+            //     `vec4(dir * 100.0, 0.0)` therefore rotates the direction and
+            //     leaves it a direction. With `w = 1` the vector would pick up the
+            //     view-space origin and the god-ray raymarch would start at the
+            //     camera's own position instead of at the sun.
+            //  2. The direction has to come from the same angle the pack uses.
+            //     Complementary's GetSunVector() is
+            //     `normalize(gbufferModelView * vec4(-sin(a), cos(a)*ROT, 0) * 2000)`
+            //     with `a = fract(timeAngle - 0.25) * 2pi`; using a different
+            //     convention (vanilla's own celestial angle, say) puts the sun
+            //     somewhere the shader's sun disc is not.
+            //
+            // Bliss declares sunPosition/shadowLightPosition and divides by its
+            // norm, so a zero vector there is a NaN, not a harmless default. Derived
+            // from sunAngle rather than read from a block because vanilla has no
+            // block member holding it.
+            double ang = -(double) sunAngle * 2.0 * Math.PI;
+            float dx = (float) -Math.sin(ang);
+            float dy = (float) Math.cos(ang);
+            float dz = 0.0f;
+
+            // Rotate the world direction into view space by the cached model-view.
+            // Its upper-left 3x3 is a rotation (no scale), so the transpose is the
+            // world->view transform and no inverse is needed.
+            float vx = dx, vy = dy, vz = dz;
+            byte[] mv = frameModelView;
+            if (mv != null && mv.length >= 48) {
+                // Column-major: row i of the 3x3 is (mv[i], mv[16+i], mv[32+i]).
+                vx = readFloatLE(mv, 0) * dx + readFloatLE(mv, 16) * dy + readFloatLE(mv, 32) * dz;
+                vy = readFloatLE(mv, 4) * dx + readFloatLE(mv, 20) * dy + readFloatLE(mv, 36) * dz;
+                vz = readFloatLE(mv, 8) * dx + readFloatLE(mv, 24) * dy + readFloatLE(mv, 40) * dz;
+            }
+            // 100 is Iris's own magnitude; the shaders normalise, but a length of 0
+            // would still be a division by zero, so the scale is not cosmetic.
+            out.put("sunPosition", vec3Scaled(vx, vy, vz, 100.0f));
+            out.put("moonPosition", vec3Scaled(-vx, -vy, -vz, 100.0f));
+            // shadowLightPosition is the sun by day and the moon by night, which is
+            // the same switch the pack makes with `sunAngle < 0.5`.
+            boolean day = sunAngle < 0.5f;
+            out.put("shadowLightPosition", day
+                    ? vec3Scaled(vx, vy, vz, 100.0f)
+                    : vec3Scaled(-vx, -vy, -vz, 100.0f));
         }
 
         // skyColor and fogColor, both from vanilla's Fog.FogColor.
@@ -896,9 +1383,19 @@ public final class PackUniformMap {
                 // Read r/g/b only: std140 pads vec3 to 16 bytes, and the pack
                 // declares these as vec3, so the fourth component is not read.
                 System.arraycopy(fog, at, colour, 0, 12);
+                // Remembered for the fullscreen stages, which get no Fog block at
+                // all but also derive their entire ambient term from this colour.
+                frameFogColor = colour;
                 out.put("skyColor", colour);
                 out.put("fogColor", colour);
             }
+        } else if (frameFogColor != null) {
+            // A fullscreen stage: no Fog block, so reuse the world draw's colour.
+            // Same camera and same frame, so it is the same sky. Leaving these
+            // unbound would zero the pack's whole ambient term — the exact failure
+            // this member was first introduced to fix.
+            out.put("skyColor", frameFogColor);
+            out.put("fogColor", frameFogColor);
         }
 
         // screenBrightness, which the pack turns into `vsBrightness`:
@@ -972,6 +1469,15 @@ public final class PackUniformMap {
     private static byte[] scalar(float v) {
         byte[] b = new byte[16];
         writeFloat(b, 0, v);
+        return b;
+    }
+
+    /** A vec3 scaled by {@code s}, in a std140-style 16-byte slot. */
+    private static byte[] vec3Scaled(float x, float y, float z, float s) {
+        byte[] b = new byte[16];
+        writeFloat(b, 0, x * s);
+        writeFloat(b, 4, y * s);
+        writeFloat(b, 8, z * s);
         return b;
     }
 

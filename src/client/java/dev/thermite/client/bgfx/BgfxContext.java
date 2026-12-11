@@ -1,9 +1,14 @@
 package dev.thermite.client.bgfx;
 
 import dev.thermite.client.bgfx.ffm.BgfxNative;
+import dev.thermite.client.bgfx.pack.PackComposite;
 import dev.thermite.client.bgfx.pack.PackGbuffer;
 import dev.thermite.client.bgfx.pack.PackPipelineMap;
+import dev.thermite.client.bgfx.pack.PackShadow;
+import dev.thermite.client.bgfx.pack.PackUniformMap;
+import dev.thermite.client.bgfx.present.Presenter;
 import dev.thermite.client.bgfx.shader.BgfxShaderBlob;
+import dev.thermite.client.config.ThermiteConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -45,26 +50,314 @@ public final class BgfxContext {
      * and offscreen passes take 0, 1, 2... in submission order. Using 0 for the
      * backbuffer, as before, meant an offscreen pass either ran after it (sampling
      * stale content) or, worse, shared its view and drew onto the backbuffer.
+     *
+     * <p>This is the <b>overlay</b> phase: GUI and anything else vanilla expects on
+     * top of the finished world. See {@link #VIEW_PRESENT} for the phase beneath it.
      */
     public static final int VIEW_MAIN = 255;
+
+    /**
+     * View that copies the finished world image onto the backbuffer.
+     *
+     * <p>Only used when a shader pack is active, and it exists because a pack's
+     * world rendering cannot write the presented target directly.
+     *
+     * <p>With a pack, the world draws into {@code PackGbuffer} rather than the
+     * swapchain (its outputs are several attachments, and its {@code colortex0} is
+     * the lit colour the pack's own composite stages read). Something therefore has
+     * to copy that colour onto the presented target <em>after</em> the world and
+     * <em>before</em> the GUI, which vanilla never needed and so has no view for.
+     *
+     * <p>The ordering is what makes this work: bgfx runs views in ascending id, so
+     * the copy here lands after every gbuffer pass (ids below this) and before the
+     * overlay phase at {@link #VIEW_MAIN}. The copy also owns the backbuffer's
+     * colour clear; see {@code BgfxRenderPass.close()}, because a clear in the
+     * overlay phase would erase this.
+     */
+    public static final int VIEW_PRESENT = 254;
 
     /**
      * View used only for GPU texture-to-texture blits.
      *
      * <p>bgfx orders blits before draws <em>within a view</em>, and executes views
      * in id order, so a copy must be issued on a view that runs before any pass
-     * that samples its destination. It is placed just below the backbuffer and
-     * above every ordinary offscreen pass (which take 0..253), so a same-frame
-     * copy runs after the passes that produced its source and before the frame is
-     * presented.
+     * that samples its destination. It sits just below {@link #VIEW_PRESENT} and
+     * above every ordinary offscreen pass (which take 0..252), so a same-frame
+     * copy runs after the passes that produced its source.
      */
-    public static final int BLIT_VIEW = 254;
+    public static final int BLIT_VIEW = 253;
 
     /**
-     * Next offscreen view id to hand out this frame. Reset to 0 at each frame
-     * boundary by {@link #frame()}; a frame uses 0..253 for offscreen passes, 254
-     * for texture blits, and 255 for the backbuffer.
+     * True once the frame has drawn its first overlay pass (the GUI).
+     *
+     * <p>With a pack active, the world must render into {@code PackGbuffer} rather
+     * than the presented target, and the finished {@code colortex0} is copied onto
+     * the backbuffer afterwards. That needs a boundary between "world" and
+     * "overlay", and vanilla already has one: the first pass whose label begins
+     * {@code GUI } is the HUD, and everything recorded before it belongs to the
+     * world (sky, terrain, entities, particles, clouds).
+     *
+     * <p>Deriving the boundary from vanilla's own pass labels rather than from a
+     * per-pipeline allow-list matters because the world set is large and changes
+     * between versions, while "the GUI comes last" is structural.
      */
+    private static boolean overlayPhase;
+
+    /** True when a pack is drawing the world into {@code PackGbuffer} instead. */
+    public static boolean packWorldTarget() {
+        return packWorldActive;
+    }
+
+    /**
+     * Set once at startup from whether a pack is present and its targets exist.
+     *
+     * <p>Deliberately decided once rather than per pass: a mid-frame change of which
+     * target the world writes to would leave the backbuffer holding half a world.
+     */
+    private static boolean packWorldActive;
+
+    /** True while the overlay phase is running; see {@link #overlayPhase}. */
+    public static boolean isOverlayPhase() {
+        return overlayPhase;
+    }
+
+    /**
+     * Enters the overlay phase, once per frame.
+     *
+     * <p>Called by the first overlay pass. The presentation copy is issued here
+     * because this is the last moment at which the world image is complete and the
+     * backbuffer is still untouched.
+     */
+    public static void beginOverlayPhase() {
+        if (overlayPhase) return;
+        overlayPhase = true;
+        if (!packWorldActive) return;
+
+        // Run the pack's deferred/composite chain, if it has one.
+        //
+        // This is the only point at which it can run: the world has finished
+        // drawing into the gbuffer (so colortex0..N hold this frame's attachments)
+        // and the present copy below has not been issued yet (so nothing has been
+        // read out of colortex0). Views allocated here get ids above every world
+        // pass's and below VIEW_PRESENT's, which is exactly the ordering required —
+        // the chain consumes the gbuffer and writes colortex0, then the present
+        // copy reads colortex0.
+        //
+        // Skipped when no world drew: the gbuffer holds the previous frame, and
+        // running the chain over it would light a stale image with stale depth.
+        if (worldDrawn) PackComposite.runChain();
+
+        // Copy the finished world onto the presented target. This runs in
+        // VIEW_PRESENT, whose id sits between the gbuffer passes and VIEW_MAIN, and
+        // it owns the backbuffer's colour clear — see BgfxRenderPass.close(), which
+        // suppresses the overlay phase's clear so it cannot erase this.
+        //
+        // Issued on EVERY frame that has an overlay, including one with no world at
+        // all (the title screen, a loading screen). The blit with a null texture
+        // only clears, and that clear is the backbuffer's only one: suppressing the
+        // overlay's own clear means that without this a menu frame would show
+        // whatever the swapchain last held, including the world from before the
+        // player quit to the menu.
+        int scene = worldDrawn ? PackGbuffer.sceneColorTexture()
+                : BgfxNative.INVALID_HANDLE;
+        if (scene == BgfxNative.INVALID_HANDLE) {
+            Presenter.blit(VIEW_PRESENT, 0, backbufferWidth, backbufferHeight);
+            if (worldDrawn) {
+                // A world pass drew but its colour target is missing; the frame will
+                // show the overlay over black. Report once rather than per frame.
+                if (PRESENT_WARNED.compareAndSet(false, true)) {
+                    LOG.error("pack world is active but colortex0 does not exist; "
+                            + "the backbuffer will show only the overlay");
+                }
+            }
+            return;
+        }
+        Presenter.blit(VIEW_PRESENT, scene, backbufferWidth, backbufferHeight);
+    }
+
+    /** True once the missing-scene-texture error has been reported. */
+    private static final java.util.concurrent.atomic.AtomicBoolean PRESENT_WARNED =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /** True once this frame's first world pass has cleared the gbuffer. */
+    private static boolean gbufferCleared;
+
+    /**
+     * View that carries this frame's frame-level colour clear onto the gbuffer.
+     *
+     * <p>Allocated on first use, which is at the top of the frame: vanilla issues its
+     * clear before recording any pass, so the id sits below every world pass's and
+     * the clear runs first — the ordering the world depends on, since every pass
+     * composites over what the clear left behind.
+     *
+     * <p>One view per frame because bgfx holds exactly one clear per view and
+     * evaluates it at frame time, so the last value written to it wins. Vanilla
+     * re-clears colour occasionally (a dimension change, or the GUI beginning) and
+     * relies on the newest call being the one that takes effect; rewriting this
+     * view reproduces that, where allocating a view per call would replay every
+     * clear in order and let an early one erase a later one's target state.
+     *
+     * <p>Depth-only clears do <b>not</b> come here — see {@link #routeClearToGbuffer}.
+     */
+    private static int gbufferClearView = -1;
+
+    /** Flags currently set on {@link #gbufferClearView}. */
+    private static int gbufferClearFlags;
+
+    /** Colour and depth for {@link #gbufferClearView}, last write wins. */
+    private static int gbufferClearColour = 0x000000ff;
+    private static float gbufferClearDepth = 1.0f;
+
+    /**
+     * True once a world pass has submitted draws into the gbuffer this frame.
+     *
+     * <p>Distinguishes "the world rendered and colortex0 holds this frame's image"
+     * from "no world pass ran at all", which is every menu, the title screen and
+     * the loading screen. Without it the presentation copy would blit whatever
+     * colortex0 still held — the last frame of the world the player quit from —
+     * behind the main menu, and the overlay's own clear is suppressed exactly when
+     * a present happens, so nothing would cover it.
+     */
+    private static boolean worldDrawn;
+
+    /** True when the world has submitted draws this frame; see {@link #worldDrawn}. */
+    public static void noteWorldDraw() {
+        worldDrawn = true;
+    }
+
+    /** True when colortex0 holds this frame's world image. */
+    public static boolean worldDrawnThisFrame() {
+        return worldDrawn;
+    }
+
+    /**
+     * Claims the gbuffer's clear for this frame, once.
+     *
+     * <p>The world's clear has to land on the gbuffer, not on the presented target:
+     * the presented target is written by the copy at the phase boundary, which
+     * happens strictly later, so a clear aimed there would erase the world it was
+     * meant to precede. Vanilla issues its clear through the {@code clear*} helpers
+     * below rather than through the pass, so the pass cannot simply carry it.
+     *
+     * @return true when the caller should clear, i.e. on the first world pass
+     */
+    static boolean claimGbufferClear() {
+        if (gbufferCleared) return false;
+        gbufferCleared = true;
+        return true;
+    }
+
+    /**
+     * Puts back the frame-level clear ownership; called at the frame boundary.
+     *
+     * <p>Resets the view id too, not just the flag: the next frame's clear must be
+     * allocated a fresh id so it still lands below that frame's world passes. The
+     * view id is not reusable across frames because the ids are relative to each
+     * frame's own ascending allocation.
+     */
+    static void resetGbufferClear() {
+        gbufferCleared = false;
+        gbufferClearView = -1;
+        gbufferClearFlags = 0;
+        gbufferClearColour = 0x000000ff;
+        gbufferClearDepth = 1.0f;
+    }
+
+    /**
+     * True when a frame-level clear of the presented target must be suppressed.
+     *
+     * <p>With a pack, the presented target is written exactly once per frame by the
+     * copy at the overlay boundary. Any clear that reaches {@code VIEW_MAIN} lands
+     * after that copy, because {@code VIEW_MAIN} runs last, and would wipe the
+     * frame.
+     *
+     * <p><b>Not</b> a licence to drop the clear. Vanilla's world clear is the only
+     * clear the gbuffer gets, so dropping it makes every frame composite over the
+     * previous one — measured as particles and sky smearing into a solid mass that
+     * never clears. The clear is <em>redirected</em> to the gbuffer instead; see
+     * {@link #routeClearToGbuffer}.
+     */
+    static boolean suppressBackbufferClear() {
+        return packWorldActive;
+    }
+
+    /**
+     * Issues vanilla's frame-level clear against {@code PackGbuffer}.
+     *
+     * <p>The clear cannot go through the world passes: vanilla issues it through
+     * {@code CommandEncoder.clear*}, before any pass is recorded, and a bgfx clear
+     * belongs to a <em>view</em>. So it gets a view of its own, allocated now —
+     * {@link #allocView()} hands out ascending ids and this runs before the first
+     * world pass, so that view is guaranteed to execute first, which is exactly the
+     * ordering the clear needs.
+     *
+     * <p>A colour clear is claimed through {@link #claimGbufferClear()}, so a frame
+     * whose world passes also declare clears still clears colour once. A depth-only
+     * clear is never claimed: it cannot erase colour, and vanilla uses it mid-frame
+     * to reset depth after the sky so the sky does not occlude the terrain. That
+     * one gets a view of its own, allocated at the point of the call, because it has
+     * to run <em>after</em> the passes recorded so far rather than before them.
+     *
+     * @return true when the clear was issued here, false when it was dropped
+     */
+    private static boolean routeClearToGbuffer(int flags, int bgfxColour, float depth) {
+        if (!PackGbuffer.isReady()) return false;
+        // Past the overlay boundary the gbuffer already holds the frame's finished
+        // world, and the copy that put it on the presented target has been issued.
+        // A clear landing here would erase the world behind the GUI, so these are
+        // dropped rather than redirected. Vanilla clears the main target again when
+        // it begins its GUI phase — on a pack that clear is not wanted.
+        if (overlayPhase) return false;
+
+        if ((flags & BgfxNative.CLEAR_COLOR) == 0) {
+            // Depth-only. Not folded into the colour clear's view: this one is
+            // issued mid-frame to reset depth <em>after</em> the sky has drawn, so
+            // the sky does not occlude the terrain that follows. Sharing the
+            // frame-start view would apply it before the sky instead. Allocating a
+            // view here gives it a higher id than every pass recorded so far, which
+            // is exactly "runs after what has already been drawn".
+            int view = allocView();
+            configureClearView(view);
+            BgfxNative.setViewClear(view, BgfxNative.CLEAR_DEPTH, 0, depth, 0);
+            return true;
+        }
+
+        if (!claimGbufferClear()) {
+            // Colour was already cleared this frame. Re-clearing would blank the
+            // world drawn since; vanilla's one frame-level clear is what the
+            // gbuffer needs, so later colour clears are dropped.
+            return true;
+        }
+        // Frame-level colour clear. One view, allocated on first use: vanilla
+        // issues this before recording any pass, so the id is below every world
+        // pass's and the clear runs first. bgfx holds one clear per view and
+        // evaluates it at frame time, so re-clearing on this same view keeps
+        // "last write wins" — the semantics a GL clear at that point produces.
+        if (gbufferClearView < 0) gbufferClearView = allocView();
+        gbufferClearFlags |= BgfxNative.CLEAR_COLOR | BgfxNative.CLEAR_DEPTH;
+        gbufferClearColour = bgfxColour;
+        gbufferClearDepth = depth;
+        configureClearView(gbufferClearView);
+        BgfxNative.setViewClear(gbufferClearView, gbufferClearFlags,
+                gbufferClearColour, gbufferClearDepth, 0);
+        return true;
+    }
+
+    /**
+     * Points a clear-only view at the gbuffer and marks it used.
+     *
+     * <p>bgfx skips a view that was never marked used, and an unexecuted clear
+     * leaves the target holding the previous frame's image — the exact failure the
+     * whole redirect exists to prevent.
+     */
+    private static void configureClearView(int view) {
+        BgfxNative.setViewFrameBuffer(view, PackGbuffer.frameBuffer());
+        BgfxNative.setViewRect(view, 0, 0, PackGbuffer.width(), PackGbuffer.height());
+        BgfxNative.setViewMode(view, BgfxNative.VIEW_MODE_SEQUENTIAL);
+        BgfxNative.touch(view);
+    }
+
+    /** Next offscreen view id to hand out this frame. Reset at each frame boundary. */
     private static int nextOffscreenView;
 
     /**
@@ -116,6 +409,47 @@ public final class BgfxContext {
     private static int backbufferWidth;
     private static int backbufferHeight;
     private static String rendererName = "none";
+
+    /**
+     * The {@code BGFX_RESET_*} flags bgfx currently holds.
+     *
+     * <p>Kept so a resize or a settings change re-applies exactly the flags in
+     * force rather than a hardcoded set. It has to be one bit, {@code RESET_VSYNC},
+     * that differs between the two configurations, and getting it wrong is not
+     * visible as an error: the Metal backend reads it in
+     * {@code SwapChainMtl::resize} and applies it to
+     * {@code CAMetalLayer.displaySyncEnabled}, so a stale bit means the swapchain
+     * keeps presenting at the old rate — exactly the "vsync is off in the menu but
+     * the frame rate is still 60" symptom.
+     */
+    private static int resetFlags = BgfxNative.RESET_VSYNC;
+
+    /** bgfx's {@code Resolution::maxFrameLatency} in force; see {@link #resetFlags}. */
+    private static int maxFrameLatency = 2;
+
+    /**
+     * {@code RESET_VSYNC} or nothing, from a vsync preference.
+     *
+     * <p>Deliberately not a general flags builder: {@code RESET_CAPTURE} must never
+     * appear here (it blanks the window on Metal; see {@link #init}), so the only
+     * decision this makes is whether to include the vsync bit.
+     */
+    private static int resetFlagsFor(boolean vsync) {
+        return vsync ? BgfxNative.RESET_VSYNC : 0;
+    }
+
+    /**
+     * Clamps frame latency to the range the Metal backend will honour.
+     *
+     * <p>Read from {@code SwapChainMtl::resize}, which does
+     * {@code setMaximumDrawableCount(bx::clamp(maxFrameLatency != 0 ? maxFrameLatency
+     * : BGFX_CONFIG_MAX_FRAME_LATENCY, 2, 3))}. The lower bound is <b>2</b>: a
+     * configured 1 is silently promoted, so clamping to 1 here would let the log
+     * report a value the backend never used.
+     */
+    private static int clampLatency(int value) {
+        return Math.max(2, Math.min(3, value));
+    }
 
     /** Captured by {@code WindowMixin} as soon as GLFW hands us a window. */
     private static long windowHandle;
@@ -194,17 +528,35 @@ public final class BgfxContext {
         MemorySegment res = init.asSlice(BgfxNative.INIT_OFF_RESOLUTION, BgfxNative.RESOLUTION_SIZE);
         res.set(ValueLayout.JAVA_INT, BgfxNative.RES_OFF_WIDTH, backbufferWidth);
         res.set(ValueLayout.JAVA_INT, BgfxNative.RES_OFF_HEIGHT, backbufferHeight);
-        // VSync only. Do NOT add RESET_CAPTURE here. In the Metal backend that
-        // flag allocates a persistent off-screen capture target and diverts every
-        // frame's colour attachment into it (renderer_mtl.cpp, setFrameBuffer:
+        // VSync is configurable, and on Metal it is the ONLY thing that caps the
+        // frame rate: the backend forwards this bit straight to
+        // `CAMetalLayer.setDisplaySyncEnabled` (renderer_mtl.cpp, ~4973 in
+        // SwapChainMtl::resize), so with it cleared `nextDrawable` stops waiting for
+        // the display and the frame rate is bounded only by the GPU and by
+        // maxFrameLatency below.
+        //
+        // Do NOT add RESET_CAPTURE here. In the Metal backend that flag allocates a
+        // persistent off-screen capture target and diverts every frame's colour
+        // attachment into it (renderer_mtl.cpp, setFrameBuffer:
         // `m_screenshotTarget != NULL ? m_screenshotTarget : currentDrawableTexture()`),
         // so `nextDrawable()` is never called, `m_drawableTexture` stays null, and
         // flip() returns early because `needPresent` is false. The result is a
         // black window with successful submits and no crash. RESET_CAPTURE is for
         // video capture via CallbackI::captureFrame; screenshots do not need it —
         // bgfx allocates a screenshot target on demand for one frame.
-        res.set(ValueLayout.JAVA_INT, BgfxNative.RES_OFF_RESET, BgfxNative.RESET_VSYNC);
+        resetFlags = resetFlagsFor(ThermiteConfig.vsync());
+        res.set(ValueLayout.JAVA_INT, BgfxNative.RES_OFF_RESET, resetFlags);
         res.set(ValueLayout.JAVA_BYTE, BgfxNative.RES_OFF_NUM_BACK_BUFFERS, (byte) 1);
+        // How many frames may be in flight before bgfx_frame blocks. 0 would mean
+        // "bgfx's default", which on Metal is BGFX_CONFIG_MAX_FRAME_LATENCY; it is
+        // set explicitly so the value in the config is the one in effect.
+        //
+        // This is the one place the value can be set: Context::reset never writes
+        // maxFrameLatency (see BgfxContext.applyVideoSettings), so a change in the
+        // settings screen takes effect at the next start, not immediately.
+        maxFrameLatency = clampLatency(ThermiteConfig.maxFrameLatency());
+        res.set(ValueLayout.JAVA_BYTE, BgfxNative.RES_OFF_MAX_FRAME_LATENCY,
+                (byte) maxFrameLatency);
 
         // Always on: bgfx's trace output is the only diagnostic when it rejects a
         // shader chunk, and a silent 0xffff is otherwise unattributable.
@@ -244,7 +596,13 @@ public final class BgfxContext {
         // created" reads as unbound, which is exactly the state this exists to
         // remove. A build with no pack never calls this and allocates nothing.
         if (PackPipelineMap.isAvailable()) {
-            PackGbuffer.ensure(backbufferWidth, backbufferHeight);
+            // The world can only move offscreen if its targets actually exist; a
+            // failure here falls back to drawing the world straight to the
+            // backbuffer, which is the vanilla path and still a picture.
+            packWorldActive = PackGbuffer.ensure(backbufferWidth, backbufferHeight);
+            LOG.info("pack world target: {} ({})",
+                    packWorldActive ? "offscreen gbuffer" : "backbuffer (vanilla path)",
+                    PackGbuffer.describe());
         }
     }
 
@@ -274,9 +632,14 @@ public final class BgfxContext {
 
         backbufferWidth = w;
         backbufferHeight = h;
-        // Mirror init(): VSync only, never RESET_CAPTURE. See init() for why that
-        // flag blanks the window on Metal.
-        BgfxNative.reset(w, h, BgfxNative.RESET_VSYNC, 0);
+        // Reset with the flags in force, NOT a hardcoded RESET_VSYNC.
+        //
+        // This is the path F11 fullscreen takes, and it is where the "vsync off
+        // but still locked to 60" bug lived: Metal's SwapChainMtl::resize reads
+        // these flags and applies them to CAMetalLayer.displaySyncEnabled, so
+        // re-applying RESET_VSYNC here silently turned vsync back on for every
+        // subsequent frame. RESET_CAPTURE still never appears; see init().
+        issueReset(w, h);
         BgfxNative.setViewRect(VIEW_MAIN, 0, 0, w, h);
         // The pack's targets are sized to the viewport, so they are rebound to the
         // new size here. bgfx_create_frame_buffer rejects attachments that disagree
@@ -286,7 +649,93 @@ public final class BgfxContext {
             PackGbuffer.resetFailure();
             PackGbuffer.ensure(w, h);
         }
-        LOG.info("bgfx reset to {}x{}", w, h);
+        LOG.info("bgfx reset to {}x{} (reset=0x{} maxFrameLatency={})",
+                w, h, Integer.toHexString(resetFlags), maxFrameLatency);
+    }
+
+    /**
+     * Re-applies vsync from the config to the live swapchain.
+     *
+     * <p>Called by the video settings screen after a change. Vsync can only take
+     * effect through {@code bgfx_reset} — Metal reads the flag in
+     * {@code SwapChainMtl::resize} and there is no separate setter — so this issues
+     * one reset at the current size with the new flags.
+     *
+     * <p><b>Frame latency is deliberately not touched here.</b> It is not a
+     * {@code bgfx_reset} parameter: that call's fourth argument is a
+     * <em>texture format</em>, and {@code Context::reset} never writes
+     * {@code maxFrameLatency} back into {@code m_init.resolution} (only
+     * {@code init} does, via {@code bgfx.cpp}'s {@code _init.resolution.maxFrameLatency}
+     * copy). Passing a latency number here was the bug this replaces: 1, 2 and 3
+     * are {@code BC2}, {@code BC3} and {@code BC4}, i.e. a compressed-colour
+     * swapchain. The latency setting is therefore applied at the next start; see
+     * {@link ThermiteConfig#maxFrameLatency()}.
+     *
+     * <p>Safe to call at any point between frames. It is <em>not</em> safe in the
+     * middle of one: {@code Context::reset} clears every view's framebuffer binding
+     * ({@code m_view[ii].setFrameBuffer(BGFX_INVALID_HANDLE)}), so a reset after a
+     * pass has been configured would send that pass to the backbuffer. Vanilla
+     * processes screen input before it renders, so a button callback — which is
+     * where this is called from — is always between frames.
+     */
+    public static void applyVideoSettings() {
+        if (!initialised) return;
+        int wanted = resetFlagsFor(ThermiteConfig.vsync());
+        if (wanted == resetFlags) {
+            // bgfx's reset is not free and it early-outs on an identical request
+            // anyway; skipping it here keeps the log honest about what changed.
+            return;
+        }
+        resetFlags = wanted;
+        issueReset(backbufferWidth, backbufferHeight);
+        LOG.info("applied vsync={} (reset=0x{})", ThermiteConfig.vsync(),
+                Integer.toHexString(resetFlags));
+    }
+
+    /**
+     * Issues {@code bgfx_reset} at the given size with the flags in force.
+     *
+     * <p>The one place a reset is issued, so the texture-format argument is stated
+     * once: {@link BgfxNative#reset} passes {@code TextureFormat::Count}, meaning
+     * "keep the format already in force". See
+     * {@link BgfxNative#reset} for why anything else is a colour format rather than
+     * a frame latency.
+     *
+     * <p>Must not be called while a frame is being recorded; see
+     * {@link #applyVideoSettings}.
+     */
+    private static void issueReset(int w, int h) {
+        BgfxNative.reset(w, h, resetFlags);
+    }
+
+    /** True when the swapchain is currently presenting with vsync; for the UI. */
+    public static boolean vsyncActive() {
+        return (resetFlags & BgfxNative.RESET_VSYNC) != 0;
+    }
+
+    /** Frame latency bgfx is using; for the UI. */
+    public static int frameLatencyActive() {
+        return maxFrameLatency;
+    }
+
+    /**
+     * Checks the window's framebuffer size and resizes bgfx if it changed.
+     *
+     * <p>Exists because nothing else does: vanilla reports a resize through
+     * {@code Window}, but the bgfx swapchain is not connected to that, so before
+     * this an F11 fullscreen switch left the swapchain at the old size and the
+     * world was drawn stretched into a corner (or the frame rate looked capped,
+     * because the resize path that would have re-applied the flags never ran).
+     * Called once per frame from {@link #frame()}, where a single GLFW query is
+     * negligible.
+     */
+    public static void pollWindowSize() {
+        if (!initialised || windowHandle == 0L) return;
+        int[] fbw = new int[1];
+        int[] fbh = new int[1];
+        org.lwjgl.glfw.GLFW.glfwGetFramebufferSize(windowHandle, fbw, fbh);
+        if (fbw[0] <= 0 || fbh[0] <= 0) return;
+        resize(fbw[0], fbh[0]);
     }
 
     /**
@@ -355,6 +804,11 @@ public final class BgfxContext {
     public static void clearTo(int argb) {
         if (!initialised) return;
         pendingClearColour = toBgfxRgba(argb);
+        if (routeClearToGbuffer(BgfxNative.CLEAR_COLOR | BgfxNative.CLEAR_DEPTH,
+                pendingClearColour, 1.0f)) {
+            return;
+        }
+        if (suppressBackbufferClear()) return;
         BgfxNative.setViewRect(VIEW_MAIN, 0, 0, backbufferWidth, backbufferHeight);
         BgfxNative.setViewClear(VIEW_MAIN,
                 BgfxNative.CLEAR_COLOR | BgfxNative.CLEAR_DEPTH, pendingClearColour, 1.0f, 0);
@@ -373,6 +827,11 @@ public final class BgfxContext {
     public static void clearColorAndDepth(int argb, float depth) {
         if (!initialised) return;
         pendingClearColour = toBgfxRgba(argb);
+        if (routeClearToGbuffer(BgfxNative.CLEAR_COLOR | BgfxNative.CLEAR_DEPTH,
+                pendingClearColour, depth)) {
+            return;
+        }
+        if (suppressBackbufferClear()) return;
         BgfxNative.setViewRect(VIEW_MAIN, 0, 0, backbufferWidth, backbufferHeight);
         BgfxNative.setViewClear(VIEW_MAIN,
                 BgfxNative.CLEAR_COLOR | BgfxNative.CLEAR_DEPTH, pendingClearColour, depth, 0);
@@ -390,6 +849,12 @@ public final class BgfxContext {
      */
     public static void clearDepthOnly(float depth) {
         if (!initialised) return;
+        // Depth-only, so it never claims the colour clear: vanilla uses this
+        // mid-frame to reset depth before the sky, and routing it to the gbuffer
+        // gives the sky the far plane it expects. The presented target has no
+        // depth attachment of its own to clear.
+        if (routeClearToGbuffer(BgfxNative.CLEAR_DEPTH, pendingClearColour, depth)) return;
+        if (suppressBackbufferClear()) return;
         BgfxNative.setViewRect(VIEW_MAIN, 0, 0, backbufferWidth, backbufferHeight);
         BgfxNative.setViewClear(VIEW_MAIN,
                 BgfxNative.CLEAR_COLOR | BgfxNative.CLEAR_DEPTH,
@@ -406,6 +871,7 @@ public final class BgfxContext {
      */
     public static void clear(int flags, int argb, float depth) {
         if (!initialised) return;
+        if (suppressBackbufferClear()) return;
         BgfxNative.setViewRect(VIEW_MAIN, 0, 0, backbufferWidth, backbufferHeight);
         BgfxNative.setViewClear(VIEW_MAIN, flags, toBgfxRgba(argb), depth, 0);
     }
@@ -474,6 +940,36 @@ public final class BgfxContext {
     private static boolean blocksDumpStarted;
     private static boolean blocksDumpDone;
 
+    /**
+     * Shadow-map dump state.
+     *
+     * <p>Independent of the chains above because it answers a question none of them
+     * can: whether anything was ever written into the shadow map. "A shadow covers
+     * everything" has two causes that need opposite fixes — the map is empty (no
+     * caster reached it, so every sample compares against the cleared 1.0 and reads
+     * ... whatever) or the map has content but the lookup coordinate is wrong. Only
+     * a readback separates them.
+     *
+     * <p>Dumps {@code shadowcolor0} rather than the depth attachment: bgfx's
+     * read-back path blits through an RGBA8 staging texture, and a D32F source
+     * cannot be blitted into it. The colour attachment holds the same draws'
+     * coverage, so "is the map non-empty" is answered equally well — where the
+     * depth target is the one that is empty, this reads black everywhere.
+     */
+    private static boolean shadowDumpStarted;
+    private static boolean shadowDumpDone;
+
+    /**
+     * The previous frame's shadow tally, captured before {@link PackShadow#beginFrame}
+     * resets it; see {@link #frame()}.
+     *
+     * <p>Same reasoning as {@link #peakViewsLastFrame}, and the same bug was
+     * measured: reporting the live counter from the periodic log always printed
+     * zero, which reads as "the map is never written" when in fact it is.
+     */
+    private static int shadowDrawsLastFrame;
+    private static boolean shadowDrewLastFrame;
+
     /** Lightmap dump state, independent of the chains above. */
     private static boolean lightmapDumpStarted;
     private static boolean lightmapDumpDone;
@@ -501,6 +997,29 @@ public final class BgfxContext {
     private static int lastItemsClears = -1;
 
     /**
+     * Worst-case frame timings since the last report, in milliseconds.
+     *
+     * <p>Accumulated every frame rather than sampled once per report interval. The
+     * report runs every 300 frames, so a single reading describes whichever frame
+     * the counter happened to stop on: a scene that alternates between 280 and
+     * 70 fps reports one or the other, and there is no way to tell which from the
+     * log. Averages are worse — they hide the low end, which is the number a player
+     * actually feels. The maximum over the window is what makes a dip visible.
+     */
+    private static double winCpuFrameMax;
+    private static double winCpuSubmitMax;
+    private static double winGpuFrameMax;
+    private static int winNumDrawMax;
+
+    /** Resets the window aggregates; called each time they are reported. */
+    private static void resetWindowMaxima() {
+        winCpuFrameMax = 0;
+        winCpuSubmitMax = 0;
+        winGpuFrameMax = 0;
+        winNumDrawMax = 0;
+    }
+
+    /**
      * Presents. Exactly once per game frame, on the render thread.
      *
      * <p>All drawing now arrives through {@link BgfxRenderPass}, which forwards
@@ -514,6 +1033,12 @@ public final class BgfxContext {
      */
     public static void frame() {
         if (!initialised) return;
+
+        // Pick up a framebuffer-size change (F11 fullscreen, a window drag) before
+        // anything is drawn. Nothing else reports it: vanilla's resize goes through
+        // Window, and the bgfx swapchain is not wired to that.
+        pollWindowSize();
+        sampleFps();
 
         // bgfx's built-in callback writes Targa and appends ".tga" itself, so the
         // path passed here must carry no suffix.
@@ -731,6 +1256,54 @@ public final class BgfxContext {
             }
         }
 
+        // Shadow-map dump. Gated on its own property; see the field note for what
+        // question it answers and why the colour attachment is the one dumped.
+        long shadowDumpFrame = Long.getLong("thermite.shadowDump", -1);
+        if (shadowDumpFrame >= 0) {
+            if (shadowDumpStarted) {
+                int r = BgfxNative.pollTextureDump();
+                if (r != 0) {
+                    LOG.info("shadow map dump {} (drawsLastFrame={})",
+                            r > 0 ? "written to shadow-color0.tga"
+                                  : "FAILED (read never completed)",
+                            shadowDrawsLastFrame);
+                    shadowDumpStarted = false;
+                    shadowDumpDone = true;
+                }
+            } else if (!shadowDumpDone && framesPresented >= shadowDumpFrame) {
+                int h = PackShadow.colourTexture(0);
+                if (h == 0 || h == BgfxNative.INVALID_HANDLE) {
+                    if (!shadowDumpDone) {
+                        LOG.warn("shadow map dump skipped: no colour attachment "
+                                + "(shadows off, map failed to create)");
+                        shadowDumpDone = true;
+                    }
+                } else {
+                    shadowDumpStarted = BgfxNative.beginTextureDump(
+                            h, 2048, 2048, BLIT_VIEW,
+                            java.nio.file.Path.of(System.getProperty("user.dir"),
+                                    "shadow-color0"));
+                    LOG.info("shadow map dump started={} at frame {} (handle=0x{} drawsLastFrame={})",
+                            shadowDumpStarted, framesPresented,
+                            Integer.toHexString(h), shadowDrawsLastFrame);
+                }
+            }
+        }
+
+        // A frame that records world passes but never records a "GUI " pass (the
+        // debug HUD disabled, a screenshot-only frame, or a dimension transition)
+        // never calls beginOverlayPhase, so the chain and the present copy both
+        // still have to happen here.
+        //
+        // This runs BEFORE the view-id reset below. allocView() hands out ascending
+        // ids from a per-frame counter, and by this point the world's passes have
+        // consumed 0..N; resetting first would hand the chain id 0 and make it
+        // collide with a world pass's view, so at frame time only one of the two
+        // would survive.
+        if (BgfxContext.packWorldTarget() && !BgfxContext.isOverlayPhase() && worldDrawn) {
+            PackComposite.runChain();
+        }
+
         // Reset offscreen view allocation for the next frame. Done before the
         // actual frame() so passes recorded after this point (none — frame() is
         // the last call of the game frame) start fresh next time.
@@ -740,6 +1313,55 @@ public final class BgfxContext {
         peakViewsLastFrame = peakViews;
         nextOffscreenView = 0;
         peakViews = 0;
+
+        // Start next frame's shadow pass, which has to claim view id 0.
+        //
+        // The id is what makes the whole approach work: bgfx runs views in ascending
+        // order, and a draw is recorded into a view at submit time, so giving the
+        // shadow pass the lowest id and submitting each caster inline (while its
+        // world pass is recorded) means the map is complete before any gbuffer pass
+        // samples it — with no draw recording or replay. Doing this after the reset
+        // above is therefore required, not incidental: before it, the shadow view
+        // would be numbered from the previous frame's counter and would run after
+        // the gbuffer.
+        //
+        // Only when a pack's world target is active. Without one there are no
+        // gbuffer passes, nothing samples shadowtex, and allocating a view plus two
+        // 2048² colour targets and a 16 MiB depth map would be pure cost.
+        //
+        // Snapshot the previous frame's shadow tally BEFORE beginFrame() clears it.
+        // beginFrame() runs at the end of the frame (it must, to claim view 0 for
+        // the next one) and resets the counters there, so the periodic log below —
+        // also at the end of the frame, but after this point — read 0 on every
+        // frame regardless of what the map received. That is the same trap this
+        // file documents for peakViews, and it cost a run: "draws=0" looked like
+        // proof the map was empty while the readback held 129k written texels.
+        shadowDrawsLastFrame = PackShadow.drawCount();
+        shadowDrewLastFrame = PackShadow.drewAnything();
+
+        if (packWorldTarget()) {
+            float[] camera = PackUniformMap.cameraPosition();
+            // NaN when there is no level: the matrices are only used to place
+            // geometry, and a NaN sun angle would make every shadow coordinate NaN,
+            // which reads as "everything shadowed". Zero is a valid midnight-ish
+            // orientation that draws a plausible (wrong) map instead.
+            float sunAngle = PackUniformMap.sunAngle();
+            if (Float.isNaN(sunAngle)) sunAngle = 0.0f;
+            PackShadow.beginFrame(sunAngle, camera[0], camera[1], camera[2]);
+        }
+        // New frame: the world draws first again, and the overlay phase has not
+        // begun. Doing this here rather than at the first world pass keeps the two
+        // in step even on a frame that records no world pass at all (a menu, or the
+        // title screen), where a stale `true` would suppress the presented clear.
+        //
+        // Captured before the reset because the fallback below needs it: it decides
+        // whether there is a world image to copy. Reading the field after the reset
+        // always reported false, so that path cleared instead of presenting — a
+        // frame that records world passes but no "GUI " label came out black.
+        boolean worldDrewThisFrame = worldDrawn;
+        overlayPhase = false;
+        resetGbufferClear();
+        worldDrawn = false;
 
         // Report and reset the per-frame item-atlas fill tally. This is what found
         // the icon bug: the atlas held 138,513 non-black pixels at one sample and
@@ -771,6 +1393,35 @@ public final class BgfxContext {
             }
         }
 
+        // Fallback for a frame that records no overlay pass at all — no "GUI "
+        // label ever arrives, so beginOverlayPhase() never ran and the presented
+        // target was never written. Vanilla's own clears are suppressed while a
+        // pack is active, so without this the frame would present whatever the
+        // swapchain last held. The copy is a black clear when there is no world,
+        // which is the right background for whatever the frame does show.
+        if (BgfxContext.packWorldTarget() && !BgfxContext.isOverlayPhase()) {
+            int scene = worldDrewThisFrame
+                    ? PackGbuffer.sceneColorTexture()
+                    : BgfxNative.INVALID_HANDLE;
+            Presenter.blit(BgfxContext.VIEW_PRESENT,
+                    scene == BgfxNative.INVALID_HANDLE ? 0 : scene,
+                    backbufferWidth, backbufferHeight);
+        }
+
+        // Return the post chain's ping-pong state to generation 0.
+        //
+        // The gbuffer always draws into generation 0, so the next frame's first
+        // composite stage has to read it. Left where the last stage put it, the next
+        // frame would sample the generation before the one the gbuffer just wrote —
+        // measured as the whole image lagging a frame. Safe here even though the
+        // present blit above has only just been issued: bgfx recorded the texture
+        // handle into the blit command at that call, so changing which handle
+        // postTexture() returns afterwards does not affect it.
+        PackGbuffer.resetFlips();
+        // depthtex1's copy is issued once per frame, at the opaque/translucent
+        // boundary. Clearing the latch here makes the next frame take its own.
+        PackGbuffer.resetOpaqueDepth();
+
         BgfxNative.frame(false);
         framesPresented++;
 
@@ -783,27 +1434,83 @@ public final class BgfxContext {
                     BgfxTexture.mainColorHandle());
         }
 
+        // Accumulate the frame's timings BEFORE deciding whether to report. The
+        // report block is gated on `framesPresented % 300`, so putting this inside it
+        // would sample once per 300 frames instead of every frame — which is exactly
+        // the flaw being fixed.
+        //
+        // One bgfx_get_stats call for both the timings and the counters: the pointer
+        // is per-frame, and two calls could straddle a frame boundary.
+        long stats = BgfxNative.stats();
+        double[] timing = BgfxNative.frameTimingsMs(stats);
+        if (timing[0] > winCpuFrameMax) winCpuFrameMax = timing[0];
+        if (timing[1] > winCpuSubmitMax) winCpuSubmitMax = timing[1];
+        if (timing[2] > winGpuFrameMax) winGpuFrameMax = timing[2];
+        int numDraw = 0;
+        int numPrims = 0;
+        int drawCallsPeak = 0;
+        if (stats != 0) {
+            MemorySegment st = MemorySegment.ofAddress(stats)
+                    .reinterpret(BgfxNative.STATS_SIZE);
+            numDraw = st.get(ValueLayout.JAVA_INT, BgfxNative.STATS_OFF_NUM_DRAW);
+            drawCallsPeak = st.get(ValueLayout.JAVA_INT,
+                    BgfxNative.STATS_OFF_NUM_DRAW_CALLS_PEAK);
+            // numPrims is per-topology (tri list, tri strip, line list, line
+            // strip, point list). Sum them: reading only [0] reports 0 for a
+            // frame whose geometry was submitted as strips.
+            for (int i = 0; i < BgfxNative.STATS_NUM_PRIMS_LEN; i++) {
+                numPrims += st.get(ValueLayout.JAVA_INT,
+                        BgfxNative.STATS_OFF_NUM_PRIMS + i * 4);
+            }
+        }
+        // The draw count is accumulated per frame for the same reason as the
+        // timings: a bad frame's draw count is what matters, not the count on
+        // whichever frame the report interval happens to end at.
+        if (numDraw > winNumDrawMax) winNumDrawMax = numDraw;
+
         if (framesPresented % 300 == 0) {
-            // numDraw/numPrims are the backend's own counts: if draws were issued
-            // they appear here, and if the count is 0 the submit path is the
-            // problem rather than the shaders.
-            long stats = BgfxNative.stats();
-            int numDraw = 0;
-            int numPrims = 0;
-            int drawCallsPeak = 0;
-            if (stats != 0) {
-                MemorySegment st = MemorySegment.ofAddress(stats)
-                        .reinterpret(BgfxNative.STATS_SIZE);
-                numDraw = st.get(ValueLayout.JAVA_INT, BgfxNative.STATS_OFF_NUM_DRAW);
-                drawCallsPeak = st.get(ValueLayout.JAVA_INT,
-                        BgfxNative.STATS_OFF_NUM_DRAW_CALLS_PEAK);
-                // numPrims is per-topology (tri list, tri strip, line list, line
-                // strip, point list). Sum them: reading only [0] reports 0 for a
-                // frame whose geometry was submitted as strips.
-                for (int i = 0; i < BgfxNative.STATS_NUM_PRIMS_LEN; i++) {
-                    numPrims += st.get(ValueLayout.JAVA_INT,
-                            BgfxNative.STATS_OFF_NUM_PRIMS + i * 4);
-                }
+            // Frame timing, to separate "CPU is issuing draws" from "GPU is filling
+            // pixels". A frame rate that changes with view direction can be either,
+            // and the two have completely different fixes, so it is measured rather
+            // than assumed. cpuSubmit is the render thread's submission window and
+            // is what batching would lower; gpuFrame is not.
+            double[] t = timing;
+            // Window aggregates, not a single instant. A once-per-300-frames sample
+            // lands on whatever frame the counter happens to stop at, so a scene that
+            // swings between 280 and 70 fps reports whichever of the two that frame
+            // was — and averaging hides the low end entirely, which is the number
+            // that hurts. The extremes over the window are what make a dip visible.
+            LOG.info("timing: cpuFrame={}ms cpuSubmit={}ms gpuFrame={}ms waitRender={}ms "
+                            + "waitSubmit={}ms | window worst cpuFrame={}ms cpuSubmit={}ms "
+                            + "gpuFrame={}ms numDrawMax={}",
+                    String.format("%.2f", t[0]), String.format("%.2f", t[1]),
+                    String.format("%.2f", t[2]), String.format("%.2f", t[3]),
+                    String.format("%.2f", t[4]),
+                    String.format("%.2f", winCpuFrameMax),
+                    String.format("%.2f", winCpuSubmitMax),
+                    String.format("%.2f", winGpuFrameMax),
+                    winNumDrawMax);
+            resetWindowMaxima();
+            if (BgfxRenderPass.DRAW_PROFILE) {
+                long calls = Math.max(1, BgfxRenderPass.profCalls);
+                LOG.info("drawProfile: calls={} bindVert={}us bindIdx={}us state+uniforms={}us "
+                                + "submit={}us shadow={}us | perDraw: bindVert={}ns bindIdx={}ns "
+                                + "state={}ns submit={}ns shadow={}ns",
+                        BgfxRenderPass.profCalls,
+                        BgfxRenderPass.profBindVertex / 1000,
+                        BgfxRenderPass.profBindIndex / 1000,
+                        BgfxRenderPass.profState / 1000,
+                        BgfxRenderPass.profSubmit / 1000,
+                        BgfxRenderPass.profShadow / 1000,
+                        BgfxRenderPass.profBindVertex / calls,
+                        BgfxRenderPass.profBindIndex / calls,
+                        BgfxRenderPass.profState / calls,
+                        BgfxRenderPass.profSubmit / calls,
+                        BgfxRenderPass.profShadow / calls);
+                BgfxRenderPass.profBindVertex = BgfxRenderPass.profBindIndex = 0;
+                BgfxRenderPass.profState = BgfxRenderPass.profSubmit = 0;
+                BgfxRenderPass.profShadow = 0;
+                BgfxRenderPass.profCalls = 0;
             }
             // Pipelines with no bgfx program account for most "the screen is
             // blank" reports, and a per-draw warning would drown the log, so the
@@ -817,8 +1524,9 @@ public final class BgfxContext {
                     // Live dynamic-buffer pool occupancy. Exhaustion is silent
                     // otherwise: bgfx returns an invalid handle and the draw reads a
                     // stale stream, which presents as broken geometry rather than as
-                    // an error. Caps are 4096 per pool.
-                    java.util.Arrays.toString(BgfxNative.poolStats()),
+                    // an error. Caps are 4096 per pool. Read from the same stats
+                    // pointer the counters above came from.
+                    java.util.Arrays.toString(BgfxNative.poolStats(stats)),
                     arenaSummary());
             // Buffer churn: created minus closed is the number of BgfxBuffer
             // instances that still hold arena memory. If this climbs while the
@@ -829,6 +1537,16 @@ public final class BgfxContext {
                     BgfxBuffer.CREATED.get(), BgfxBuffer.CLOSED.get(),
                     BgfxBuffer.CREATED.get() - BgfxBuffer.CLOSED.get(),
                     peakViewsLastFrame, BLIT_VIEW);
+            // Shadow pass state. Read from the snapshot taken before beginFrame()
+            // reset the counters; see shadowDrawsLastFrame. `draws=0` with a map
+            // present means no caster reached it, which reads as "everything lit"
+            // and is a different bug from a wrong lookup coordinate.
+            if (packWorldTarget()) {
+                float[] cam = PackUniformMap.cameraPosition();
+                LOG.info("shadow: {} drewLastFrame={} drawsLastFrame={} cam=({}, {}, {}) sun={}",
+                        PackShadow.describe(), shadowDrewLastFrame, shadowDrawsLastFrame,
+                        cam[0], cam[1], cam[2], PackUniformMap.sunAngle());
+            }
             for (String p : skipped) {
                 LOG.info("  skipped (no bgfx program): {}", p);
             }
@@ -910,11 +1628,56 @@ public final class BgfxContext {
 
     public static long framesPresented() { return framesPresented; }
 
+    // ------------------------------------------------------------------ fps
+
+    /** Timestamp of the last FPS sample, in {@link System#nanoTime()} units. */
+    private static long fpsSampleAt;
+
+    /** Frames counted since {@link #fpsSampleAt}. */
+    private static int fpsFrames;
+
+    /** Smoothed frames-per-second, updated once per second. */
+    private static double fps;
+
+    /**
+     * Updates the FPS estimate about once a second.
+     *
+     * <p>Averaged over a full second rather than per frame: an instantaneous
+     * 1/dt reading is noisy enough to be unreadable at 500 FPS, where each frame
+     * is 2 ms and a scheduler hiccup swings the number by hundreds. One second is
+     * slow enough to be stable and fast enough to see a VSync toggle take effect.
+     */
+    private static void sampleFps() {
+        long now = System.nanoTime();
+        if (fpsSampleAt == 0L) {
+            fpsSampleAt = now;
+            return;
+        }
+        fpsFrames++;
+        long elapsed = now - fpsSampleAt;
+        if (elapsed < 1_000_000_000L) return;
+        fps = fpsFrames * 1_000_000_000.0 / elapsed;
+        fpsFrames = 0;
+        fpsSampleAt = now;
+    }
+
+    /** Smoothed frames per second, or 0 before the first sample. */
+    public static double fps() {
+        return fps;
+    }
+
+    /** True once an FPS sample has been taken. */
+    public static boolean hasFps() {
+        return fps > 0.0;
+    }
+
     public static void shutdown() {
         if (!initialised) return;
         initialised = false;
         // Before bgfx_shutdown: destroying a frame buffer after the device is gone
         // hands a dead context an index it no longer owns.
+        PackComposite.destroy();
+        PackShadow.destroy();
         PackGbuffer.destroy();
         BgfxNative.shutdown();
         if (initArena != null) {

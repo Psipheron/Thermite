@@ -374,6 +374,88 @@ public final class GlslPrep {
      * the original entry point: the body is renamed and the wrapper runs after it.
      */
     static String flipClipY(String src) {
+        return wrapClipPosition(src, true, false);
+    }
+
+    /**
+     * Applies GL's viewport depth transform to a shadow-map writer's clip position.
+     *
+     * <h2>Why this cannot be done with a matrix</h2>
+     *
+     * <p>A pack's shadow depth maths is written against OpenGL's rasteriser, which
+     * converts clip-space {@code z} to window depth {@code 0.5*z + 0.5} before the
+     * depth test. Complementary's two halves depend on that conversion and do not
+     * perform it themselves:
+     *
+     * <ul>
+     *   <li>the writer ({@code program/shadow.glsl}) ends with
+     *       {@code gl_Position.z = gl_Position.z * 0.2;}</li>
+     *   <li>the reader ({@code GetShadowPos}) ends with
+     *       {@code shadowPos.z *= 0.2; return shadowPos * 0.5 + float3(0.5);}</li>
+     * </ul>
+     *
+     * <p>Substituting {@code z_win = 0.5*z + 0.5} on the write side makes both
+     * equal {@code 0.1*z + 0.5}, so they agree — but only on GL. Metal performs no
+     * such transform ({@code homogeneousDepth=false} describes its NDC range, not
+     * a viewport behaviour), so the map is written at {@code 0.2*z} while the
+     * lighting stages query {@code 0.1*z + 0.5}. The two are never equal:
+     * {@code 0.2z < 0.1z + 0.5} for every {@code z < 5}, so <b>every</b> fragment
+     * compares as "behind the stored depth" and the whole world is shadowed. That
+     * is the measured symptom — one oversized shadow covering everything, which
+     * dithers and shifts as the camera moves because it is a depth comparison
+     * failing uniformly rather than any geometry being wrong.
+     *
+     * <p>A matrix cannot express the difference, because both sides read the
+     * <em>same</em> {@code shadowProjection} uniform: any change made to it moves
+     * the query along with the write. The transform has to be applied to the
+     * writer's {@code gl_Position} alone, after the pack has computed it, which is
+     * what this wrapper does. The camera path emulates the same conversion at the
+     * matrix level ({@code BgfxRenderPass.adjustProjection}) because there the
+     * vertex stage does not invert the projection afterwards; the shadow stage
+     * does, so the matrix route is unavailable here.
+     *
+     * <p>Only {@code z} is touched. {@code x}/{@code y} are already correct:
+     * Metal and GL agree that clip-space {@code [-1,1]} maps to the full viewport
+     * there, and the pack's own {@code *0.5 + 0.5} on the read side is the
+     * corresponding UV conversion, which it does perform itself.
+     *
+     * @param src the vertex stage, before preprocessor evaluation
+     */
+    static String flipShadowDepthRange(String src) {
+        return wrapClipPosition(src, false, true);
+    }
+
+    /**
+     * Applies every clip-position transform a stage needs, in one wrapper.
+     *
+     * <p>{@link #flipClipY} and {@link #flipShadowDepthRange} each append a wrapper
+     * that renames the original {@code main}. Composing them by calling both would
+     * rename the first wrapper along with the original and emit two functions
+     * called {@code thermite_main}, so the pair has to be expressed as one wrapper
+     * with two statements. That is what this does, and it is the entry point
+     * {@code Prewarm} uses.
+     *
+     * <p>Both transforms are genuinely needed together on exactly one stage: a
+     * pack's {@code shadow.vsh} is the shadow-map writer <em>and</em> renders into
+     * a sampled texture, so it needs the depth range <em>and</em>, for the mirrored
+     * variant, the clip-Y negation. See the two single-purpose methods for what
+     * each one corrects.
+     *
+     * <p>Order matters. The Y negation commutes with the depth transform — they
+     * touch different components — so either order is correct; the depth term is
+     * written first to mirror the order the pack itself computes
+     * ({@code gl_Position} then its own {@code z *= 0.2}).
+     *
+     * @param src         the vertex stage, before preprocessor evaluation
+     * @param negateY     apply {@link #flipClipY}'s correction
+     * @param viewportDepth apply {@link #flipShadowDepthRange}'s correction
+     */
+    static String wrapClipPosition(String src, boolean negateY, boolean viewportDepth) {
+        if (!negateY && !viewportDepth) return src;
+        // Idempotent, so a stage that already carries a wrapper is left alone
+        // rather than being wrapped twice into an uncompilable double main.
+        if (src.contains("void thermite_main()")) return src;
+
         // Rename *every* entry point, not just the first.
         //
         // A pack's program file is two shaders in one: `#ifdef FRAGMENT_SHADER`
@@ -386,13 +468,24 @@ public final class GlslPrep {
         // Renaming all of them is safe: whichever survives gets the wrapper, and
         // the other is discarded with its branch.
         Matcher m = Pattern.compile("\\bvoid\\s+main\\s*\\(\\s*(?:void\\s*)?\\)").matcher(src);
-        String sb = m.replaceAll("void thermite_main()");
-        // gl_Position is a vertex-stage builtin; negating y after the original
-        // main has assigned it flips the whole draw without reordering anything.
-        return sb + "\nvoid main() {\n"
-                + "    thermite_main();\n"
-                + "    gl_Position.y = -gl_Position.y;\n"
-                + "}\n";
+        String body = m.replaceAll("void thermite_main()");
+
+        StringBuilder wrapper = new StringBuilder("\nvoid main() {\n    thermite_main();\n");
+        if (viewportDepth) {
+            // 0.5*z + 0.5*w in clip space, i.e. the window-depth transform
+            // expressed so it survives the perspective divide. Uses
+            // gl_Position.w, which the shadow projection sets to 1 (it is
+            // orthographic), but writing it in terms of w keeps this correct if
+            // the pack ever uses a perspective shadow matrix.
+            wrapper.append("    gl_Position.z = 0.5 * gl_Position.z + 0.5 * gl_Position.w;\n");
+        }
+        if (negateY) {
+            // gl_Position is a vertex-stage builtin; negating y after the original
+            // main has assigned it flips the whole draw without reordering anything.
+            wrapper.append("    gl_Position.y = -gl_Position.y;\n");
+        }
+        wrapper.append("}\n");
+        return body + wrapper;
     }
 
     /**

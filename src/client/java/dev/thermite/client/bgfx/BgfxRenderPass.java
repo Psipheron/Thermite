@@ -11,6 +11,8 @@ import dev.thermite.client.bgfx.ffm.BgfxNative;
 import dev.thermite.client.bgfx.pack.PackGbuffer;
 import dev.thermite.client.bgfx.pack.PackPipelineMap;
 import dev.thermite.client.bgfx.pack.PackProgramLoader;
+import dev.thermite.client.bgfx.pack.PackShadow;
+import dev.thermite.client.bgfx.pack.PackShadowMatrices;
 import dev.thermite.client.bgfx.pack.PackUniformMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -133,6 +135,27 @@ public final class BgfxRenderPass implements RenderPass {
     private BgfxPipelineResolver.Program vanillaForPack;
 
     /**
+     * The pack entry this pass's program was substituted for, or null.
+     *
+     * <p>Needed to decide whether the geometry casts a shadow: the entry name is
+     * the one thing every draw in a substituted pass already carries, and the
+     * pack's own naming separates the cases ({@code gbuffers_water} versus
+     * {@code gbuffers_entities}). See {@link PackShadow#casts}.
+     */
+    private String packEntry;
+
+    /**
+     * The pipeline most recently passed to {@link #setPipeline}.
+     *
+     * <p>Kept because a shadow draw needs the <em>same</em> pipeline the camera draw
+     * came from: {@link PackProgramLoader#build} derives the vertex layout from it,
+     * and the shadow program has to describe the stream that is actually bound.
+     * Null before the first {@code setPipeline} of the pass, which
+     * {@link #submitShadow} treats as "nothing to shadow yet".
+     */
+    private RenderPipeline currentPipeline;
+
+    /**
      * True when this pass renders into a sampled texture rather than the
      * backbuffer.
      *
@@ -148,6 +171,16 @@ public final class BgfxRenderPass implements RenderPass {
      * down.
      */
     private final boolean flippedTarget;
+
+    /**
+     * True when this pass renders into {@code PackGbuffer} rather than the backbuffer.
+     *
+     * <p>Used only to report that the world drew this frame — see
+     * {@link BgfxContext#noteWorldDraw()}. The presentation copy is conditional on
+     * it, because a menu frame has an overlay but no world, and copying colortex0
+     * then would show the last world the player saw.
+     */
+    private final boolean packGbufferTarget;
 
     /**
      * Uniform blocks set since the last draw, keyed by block name.
@@ -176,9 +209,51 @@ public final class BgfxRenderPass implements RenderPass {
     /** Accumulated state mask from the current pipeline, for {@code bgfx_set_state}. */
     private long state;
 
+    /**
+     * The primitive mode of the current pipeline, from {@code getVertexFormatMode()}.
+     *
+     * <p>Kept because {@code BgfxState} cannot act on it alone: bgfx has no quad or
+     * triangle-fan topology, so a <em>non-indexed</em> draw in one of those modes has
+     * to be converted into an index buffer before submission. See {@link #draw}.
+     */
+    private String pipelineMode;
+
+    /** Scratch index buffer for expanded quad/fan draws; see {@link #draw}. */
+    private int expandIndexHandle = BgfxNative.INVALID_HANDLE;
+    private int expandIndexCapacity;
+
+    /** Index lists reused across draws, to keep the per-draw path allocation-free. */
+    private int[] expandedIndices = new int[256];
+
+    /** The {@code name()} of a pipeline's vertex-format mode, or null. */
+    private static String modeNameOf(RenderPipeline pipeline) {
+        Object mode = pipeline.getVertexFormatMode();
+        if (mode == null) return null;
+        return mode instanceof Enum<?> e ? e.name() : String.valueOf(mode);
+    }
+
     /** Draws submitted, and draws dropped for want of a program or a buffer. */
     private int drawsSubmitted;
     private int drawsDropped;
+
+    /**
+     * Optional per-section timing of the draw-submission path.
+     *
+     * <p>Enabled with {@code -Dthermite.drawProfile=true}. The point is to attribute
+     * the render thread's submission window ({@code cpuSubmit} in bgfx's stats)
+     * to a specific loop rather than to guess: a total that is dominated by
+     * {@code bindUniforms} implies re-sending per-draw uniforms is the cost, while a
+     * total dominated by {@code submit} implies the FFI boundary itself is.
+     *
+     * <p>{@code nanoTime} per call is itself measurable at ~25 ns, and this runs
+     * thousands of times a frame, so the counters are only touched when the flag is
+     * on. The numbers are therefore valid in absolute terms but should not be
+     * compared against a run without the flag.
+     */
+    static final boolean DRAW_PROFILE = Boolean.getBoolean("thermite.drawProfile");
+
+    static long profBindVertex, profBindIndex, profState, profUniforms, profSubmit, profShadow;
+    static long profCalls;
 
     /** True when this pass sampled the item render target at least once. */
     private boolean sampledItemAtlas;
@@ -246,6 +321,65 @@ public final class BgfxRenderPass implements RenderPass {
         // a no-op and the two paths agree. Everything else needs its own
         // framebuffer so it can be rendered and then sampled.
         boolean isMain = isMainTarget(colorAttachment);
+
+        // Phase boundary. Vanilla records the HUD last and labels it "GUI ...", so
+        // the first such pass is where the world ends. Everything before it is the
+        // world, and with a pack active the world has to go into PackGbuffer: the
+        // presented target is written once, by the copy issued at this boundary.
+        //
+        // Keyed on the label because the alternative — an allow-list of world
+        // pipelines — is both large and version-specific, while "the GUI comes
+        // after the world" is structural.
+        boolean overlay = isMain && safeLabel(label).startsWith("GUI ");
+        if (overlay) {
+            BgfxContext.beginOverlayPhase();
+        }
+
+        // The opaque -> translucent boundary: copy the scene depth into depthtex1
+        // before anything translucent writes its own depth into depthtex0.
+        //
+        // Vanilla records opaque terrain as "Section layers for opaque" and water
+        // as "Section layers for translucent", in that order, so this is where
+        // Iris takes its depth copy too. Keyed on the label because it is the only
+        // structural signal for "translucents start here"; a pipeline allow-list
+        // would have to name every translucent render type and would go stale.
+        //
+        // Ordering is by view id, not by this call: the copy allocates its view
+        // here, which is above every opaque pass already recorded and below this
+        // pass and everything after it.
+        if (!overlay && PackGbuffer.isReady() && safeLabel(label).startsWith("Section layers for translucent")) {
+            PackGbuffer.copyOpaqueDepth();
+        }
+
+        /**
+         * True when this pass's colour output must go to the pack's gbuffer instead
+         * of where vanilla asked for.
+         *
+         * <p>Three conditions, and all are needed. It must be a main-target pass
+         * (vanilla's own render targets such as the lightmap keep their own
+         * framebuffers), the pack world path must be live, and the frame must still
+         * be in its world phase.
+         *
+         * <p>The phase test is {@link BgfxContext#isOverlayPhase()}, not this pass's
+         * own {@code overlay} flag. Those differ for every pass vanilla records
+         * between the two GUI passes — the menu blur's "Blit render target" copies —
+         * which is exactly where the distinction matters. Those blits target
+         * "Main / Color" and carry no "GUI " prefix, so a label test calls them
+         * world passes and redirects them into the gbuffer, where they overwrite
+         * colortex0 with a blurred copy of a target that has nothing in it yet.
+         * Measured: a paused game presented a black world under the pause menu,
+         * because the blur chain ran into the gbuffer before the present copy.
+         *
+         * <p>Redirecting a pass vanilla deliberately aimed at a texture would put
+         * that texture's contents into the gbuffer and leave its sampler reading
+         * nothing, so offscreen passes are excluded too.
+         */
+        boolean packGbufferTarget = !BgfxContext.isOverlayPhase()
+                && isMain
+                && BgfxContext.packWorldTarget()
+                && PackGbuffer.isReady();
+        this.packGbufferTarget = packGbufferTarget;
+
         boolean offscreen = !isMain
                 && colorAttachment != null
                 && colorAttachment.texture() instanceof BgfxTexture t
@@ -278,7 +412,12 @@ public final class BgfxRenderPass implements RenderPass {
         boolean itemAtlas = isItemAtlasTarget();
         this.flippedTarget = offscreen && FLIP_CLIP_Y
                 && !(itemAtlas && DEBUG_NO_FLIP_ITEM_ATLAS);
-        if (offscreen) {
+        if (packGbufferTarget) {
+            this.view = BgfxContext.allocView();
+            this.frameBufferHandle = PackGbuffer.frameBuffer();
+            this.targetWidth = Math.max(1, PackGbuffer.width());
+            this.targetHeight = Math.max(1, PackGbuffer.height());
+        } else if (offscreen) {
             BgfxTexture t = (BgfxTexture) colorAttachment.texture();
             // Vanilla addresses a render target through a GpuTextureView that may
             // select a single mip level: SpriteLoader fills an atlas by rendering one
@@ -326,6 +465,13 @@ public final class BgfxRenderPass implements RenderPass {
                 LOG.warn("pass '{}' asks for a depth clear but supplies no depth "
                         + "attachment; the clear will be ignored", label.get());
             }
+        } else if (overlay && BgfxContext.packWorldTarget()) {
+            // The overlay composites on top of the copy issued at the phase
+            // boundary, so it must use the view that runs *after* it.
+            this.view = BgfxContext.VIEW_MAIN;
+            this.frameBufferHandle = BgfxNative.backbufferHandle();
+            this.targetWidth = BgfxContext.backbufferWidth();
+            this.targetHeight = BgfxContext.backbufferHeight();
         } else {
             this.view = BgfxContext.VIEW_MAIN;
             this.frameBufferHandle = BgfxNative.backbufferHandle();
@@ -595,6 +741,8 @@ public final class BgfxRenderPass implements RenderPass {
 
     @Override
     public void setPipeline(RenderPipeline pipeline) {
+        this.pipelineMode = modeNameOf(pipeline);
+        this.currentPipeline = pipeline;
         // A shader pack substitutes a program for some vanilla pipelines. Resolved
         // first so a mapped pipeline never pays for the vanilla lookup, and so a
         // pack artifact that failed to load falls through to vanilla rather than
@@ -844,6 +992,30 @@ public final class BgfxRenderPass implements RenderPass {
                 if (tracing()) trace.add("drop draw: vertex upload failed");
                 return;
             }
+            // QUADS and TRIANGLE_FAN have no bgfx topology, so a bare vertex range in
+            // one of those modes cannot be expressed: bgfx would read it as a
+            // triangle list, keeping one triangle of a quad and the first triangle
+            // of a fan. Both are converted into an index buffer here instead, which
+            // states the real list triangles and leaves the bound stream untouched.
+            //
+            // Indexed draws never arrive here — vanilla builds their index buffer
+            // with RenderSystem.getSequentialBuffer(mode), which already performs
+            // this expansion. That is why chunk terrain was always correct and a
+            // bare sky fan was not.
+            if (program.vbLayout() != null && pipelineMode != null
+                    && BgfxState.needsExpansion(pipelineMode)) {
+                int n = bindExpandedIndexBuffer(firstVertex, vertexCount);
+                if (n > 0) {
+                    if (vertexBuffer.arenaBacked()) {
+                        vertexBuffer.bindArenaVertex(firstVertex, vertexCount,
+                                program.vbLayout());
+                    } else {
+                        vertexBuffer.bindOwnedVertex(firstVertex, vertexCount);
+                    }
+                    finishExpandedDraw(n, firstVertex, vertexCount);
+                    return;
+                }
+            }
             if (vertexBuffer.arenaBacked()) {
                 vertexBuffer.bindArenaVertex(firstVertex, vertexCount, program.vbLayout());
             } else {
@@ -932,18 +1104,33 @@ public final class BgfxRenderPass implements RenderPass {
     private static final int UNIFORM_DUMP_REPEATS = 4;
 
     private void flushDraw(int indexCount, int firstIndex, int baseVertex) {
+        long t0 = DRAW_PROFILE ? System.nanoTime() : 0L;
         if (!bindVertexBuffer(baseVertex, VERTEX_COUNT_UNBOUNDED)) {
             drawsDropped++;
             if (tracing()) trace.add("drop indexed: no usable vertex stream idx=" + indexCount);
             return;
         }
+        long t1 = DRAW_PROFILE ? System.nanoTime() : 0L;
         if (!bindIndexBuffer(firstIndex, indexCount)) {
             drawsDropped++;
             if (tracing()) trace.add("drop indexed: no usable index buffer idx=" + indexCount);
             return;
         }
+        long t2 = DRAW_PROFILE ? System.nanoTime() : 0L;
         applyStateAndBindings();
+        long t3 = DRAW_PROFILE ? System.nanoTime() : 0L;
         submit();
+        long t4 = DRAW_PROFILE ? System.nanoTime() : 0L;
+        submitShadow(indexCount, firstIndex, baseVertex);
+        if (DRAW_PROFILE) {
+            long t5 = System.nanoTime();
+            profBindVertex += t1 - t0;
+            profBindIndex += t2 - t1;
+            profState += t3 - t2;
+            profSubmit += t4 - t3;
+            profShadow += t5 - t4;
+            profCalls++;
+        }
         drawsSubmitted++;
         if (tracing()) {
             StringBuilder tex = new StringBuilder();
@@ -1002,6 +1189,78 @@ public final class BgfxRenderPass implements RenderPass {
         indexBuffer.uploadIndex(index32);
         if (!indexBuffer.uploaded || !indexBuffer.hasHandle()) return false;
         return indexBuffer.bindIndex(firstIndex, indexCount);
+    }
+
+    /**
+     * Uploads the expanded triangles for a quad or fan draw and binds them.
+     *
+     * <p>Only reached for non-indexed draws in a mode bgfx has no topology for; see
+     * {@link BgfxState#needsExpansion}. The indices are 0-relative to the draw's
+     * first vertex, because the vertex stream is bound at that vertex and bgfx adds
+     * the stream start to every index.
+     *
+     * <p>One scratch buffer per pass, grown on demand: the alternative is a
+     * device buffer per draw, and the sky submits these per frame. 16-bit indices
+     * are always sufficient here — the expansion covers one draw's vertex range, and
+     * vanilla never exceeds 65535 vertices in a single quad or fan.
+     *
+     * @return the number of indices to draw, or 0 when the vertex count cannot form
+     *         a triangle (in which case the caller draws unexpanded, as before)
+     */
+    private int bindExpandedIndexBuffer(int firstVertex, int vertexCount) {
+        int[] indices = BgfxState.expandTopology(pipelineMode, vertexCount);
+        if (indices == null) return 0;
+        if (indices.length > expandedIndices.length) {
+            expandedIndices = new int[Math.max(indices.length, expandedIndices.length * 2)];
+        }
+        System.arraycopy(indices, 0, expandedIndices, 0, indices.length);
+
+        byte[] bytes = new byte[indices.length * 2];
+        for (int i = 0; i < indices.length; i++) {
+            int v = indices[i] & 0xffff;
+            bytes[i * 2] = (byte) v;
+            bytes[i * 2 + 1] = (byte) (v >>> 8);
+        }
+
+        if (expandIndexHandle == BgfxNative.INVALID_HANDLE || expandIndexCapacity < bytes.length) {
+            if (expandIndexHandle != BgfxNative.INVALID_HANDLE) {
+                BgfxNative.destroyDynamicIndexBuffer(expandIndexHandle);
+                expandIndexHandle = BgfxNative.INVALID_HANDLE;
+            }
+            int size = Math.max(bytes.length, 512);
+            byte[] zeroed = new byte[size];
+            int handle = BgfxNative.createDynamicIndexBuffer(zeroed, false, true);
+            if (handle == BgfxNative.INVALID_HANDLE) {
+                // Cannot express the geometry; the caller falls back to the
+                // unexpanded draw, which is the pre-existing behaviour.
+                return 0;
+            }
+            expandIndexHandle = handle;
+            expandIndexCapacity = size;
+        }
+        BgfxNative.updateDynamicIndexBuffer(expandIndexHandle, 0, bytes);
+        BgfxNative.setDynamicIndexBuffer(expandIndexHandle, 0, indices.length);
+        return indices.length;
+    }
+
+    /** Applies state and submits an expanded quad/fan draw, then traces it. */
+    private void finishExpandedDraw(int indexCount, int firstVertex, int vertexCount) {
+        applyStateAndBindings();
+        submit();
+        // Deliberately no shadow draw. Reaching here means a NON-indexed draw in
+        // QUADS or TRIANGLE_FAN, which in vanilla's world pass is the sky, the
+        // celestial bodies and the clouds — none of which casts, and none of which
+        // is in {@link PackShadow#CASTERS}. The geometry also lives in a scratch
+        // index buffer bound through {@code setDynamicIndexBuffer} rather than the
+        // {@link #indexBuffer} field that {@link #submitShadow} re-binds, so there
+        // is nothing here for it to submit even if an entry did cast.
+        drawsSubmitted++;
+        if (tracing()) {
+            trace.add("drawExpanded mode=" + pipelineMode + " idx=" + indexCount
+                    + " first=" + firstVertex + " count=" + vertexCount
+                    + " prog=" + program.handle()
+                    + " view=" + view + " fb=0x" + Integer.toHexString(frameBufferHandle));
+        }
     }
 
     /**
@@ -1102,7 +1361,125 @@ public final class BgfxRenderPass implements RenderPass {
         warnOnceDepthMissing();
         bindTextures();
         bindUnboundPackSamplers();
+        warnCelestialWithoutTex();
         bindUniforms();
+    }
+
+    /** Celestial passes already warned about having no texture bound. */
+    private static final java.util.Set<String> CELESTIAL_NO_TEX_WARNED =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    /**
+     * Warns when {@code gbuffers_skytextured} runs with its {@code tex} unbound.
+     *
+     * <p>That program has no other way to tell the sun and moon apart. Thermite
+     * defines neither {@code IS_IRIS} nor {@code IS_ANGELICA}, so the
+     * {@code renderStage} branch is compiled out and the fallback runs:
+     *
+     * <pre>
+     *   vec2 tSize = textureSize(tex, 0);
+     *   bool tSizeCheck = abs(tSize.y - 264.0) &lt; 248.5;   // 16..512
+     *   bool isSun  = tSizeCheck &amp;&amp; sunSideCheck;
+     *   bool isMoon = tSizeCheck &amp;&amp; !sunSideCheck;
+     * </pre>
+     *
+     * <p>An unbound sampler reads as zero, so {@code tSize} is {@code (0,0)},
+     * {@code tSizeCheck} is false, and both quads fall through to the
+     * {@code Custom Sky} branch — the sun and moon draw as a second sky rather
+     * than as a disc. The image is still "sky", so nothing looks broken; what is
+     * missing is the sun.
+     *
+     * <p>This is a warning rather than an assertion because it cannot fail at
+     * startup: whether {@code Sampler0} is bound is a property of the draw, and
+     * vanilla's celestial pass does supply it. The interesting case is the one
+     * where it stops being supplied — a vanilla version that renames the sampler,
+     * or a {@link PackPipelineMap#SAMPLER_ALIAS} entry that stops matching.
+     * Reported once per pass so a per-frame warning cannot bury the log.
+     *
+     * <p>Deliberately does <b>not</b> bind a fallback texture. Any stand-in would
+     * have the wrong height, would classify as sky just the same, and would look
+     * like the bind had been handled.
+     */
+    private void warnCelestialWithoutTex() {
+        if (!packOverridden || !"gbuffers_skytextured".equals(packEntry)) return;
+        // `Sampler0` is what vanilla binds and `tex` is the pack's name for it;
+        // bindTextures accepts either, so both are checked here.
+        if (textures.containsKey("Sampler0") || textures.containsKey("tex")) return;
+        if (CELESTIAL_NO_TEX_WARNED.add(safeLabel(label))) {
+            LOG.warn("pass '{}' substitutes gbuffers_skytextured but binds no texture "
+                            + "for its `tex` sampler; it cannot tell sun from moon by texture "
+                            + "height and will draw both as sky. Expected a Sampler0 bind on "
+                            + "pipeline minecraft:pipeline/celestial.",
+                    safeLabel(label));
+        }
+    }
+
+    /**
+     * The texture to bind for a pack {@code shadow*} sampler, or 0 when there is
+     * no map this frame.
+     *
+     * <p>The four names split in two, and the split is the whole reason the map is
+     * an MRT rather than depth-only:
+     *
+     * <ul>
+     *   <li>{@code shadowtex0}/{@code shadowtex1} are the <b>depth</b> attachment,
+     *       sampled with a comparison. {@code shadowtex1} is the same texture as
+     *       {@code shadowtex0} here: the two differ in Iris only because translucent
+     *       geometry is drawn into the second one, and no translucent geometry is
+     *       submitted to the shadow pass yet. That makes them equal for the opaque
+     *       case, which is the case this pass covers, and it is a strict improvement
+     *       on reading a 1x1 placeholder.</li>
+     *   <li>{@code shadowcolor0}/{@code shadowcolor1} are the two <b>colour</b>
+     *       attachments, sampled as ordinary texels. Binding the depth texture to
+     *       one of these — or the reverse — is silent: the shader's declared
+     *       texture type would not match the resource, and Metal validates that
+     *       when bgfx builds the pipeline.</li>
+     * </ul>
+     */
+    private static int shadowSamplerTarget(String name) {
+        return switch (name) {
+            case "shadowtex0", "shadowtex1" -> PackShadow.depthTexture();
+            case "shadowcolor0" -> PackShadow.colourTexture(0);
+            case "shadowcolor1" -> PackShadow.colourTexture(1);
+            // A future entry this renderer has not been taught about: refuse the
+            // bind rather than guess which attachment it meant.
+            default -> 0;
+        };
+    }
+
+    /**
+     * The bind flags for a pack {@code shadow*} sampler.
+     *
+     * <p>Only the depth attachments get {@code COMPARE_LEQUAL}: they are read with
+     * {@code shadow2D}, which is a sampler-comparison op on Metal and requires the
+     * bound texture to be a {@code depth2d<float>} bound with a comparison sampler.
+     * Without the flag the same call returns a raw depth, and {@code GetShadow}
+     * scales the sun by a number unrelated to occlusion — an error that renders
+     * rather than failing.
+     *
+     * <p>The colour attachments must NOT get it. They are read with
+     * {@code texture2D}, and a comparison sampler there is a pipeline mismatch.
+     *
+     * <p>Clamp on both: the map is sampled with explicit sun-space coordinates that
+     * run slightly past the edge for a fragment at the boundary of the shadow
+     * volume, and wrapping would fold the opposite edge's occluder onto it.
+     */
+    private static int shadowSamplerFlags(String name) {
+        // BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP
+        int clamp = (int) (0x00000002L | 0x00000008L);
+        return switch (name) {
+            case "shadowtex0", "shadowtex1" ->
+                // BGFX_SAMPLER_COMPARE_LEQUAL. 0x00020000, not 0x00010000: that
+                // lower bit is COMPARE_LESS, which is a different function and
+                // would make the comparison strict ("is the fragment nearer than
+                // the stored depth" rather than "no farther"), so a surface lying
+                // exactly on its own depth would shadow itself. See
+                // BgfxTexture.SAMPLER_COMPARE_LEQUAL, which states the value once
+                // for the fallback path; it is private there, so it is repeated.
+                    clamp | 0x00020000;
+            case "shadowcolor0", "shadowcolor1" -> clamp;
+            default -> clamp;
+        };
     }
 
     /**
@@ -1113,19 +1490,23 @@ public final class BgfxRenderPass implements RenderPass {
      * families matter and they need different stand-ins:
      *
      * <ul>
-     *   <li><b>{@code shadow*}</b> — this renderer has no shadow pass, so
-     *       {@code shadowtex0}/{@code shadowtex1} are never rendered into. An
-     *       invalid bind reads 0, and Complementary treats 0 as "fully shadowed":
-     *       {@code GetShadow} returns {@code (shadowcol * (1 - shadow0)) + shadow0},
-     *       i.e. 0, and the whole direct-sun term is multiplied by it. What makes
-     *       that a recognisable symptom rather than uniform darkness is the
-     *       distance guard around it — the pack samples the shadow map only while
+     *   <li><b>{@code shadow*}</b> — {@link PackShadow} renders a real map, so these
+     *       resolve to its attachments when the map exists this frame. What the
+     *       fallback is for is the case where it does not: {@code -Dthermite.noShadows},
+     *       a failed creation, or a pass that runs before {@code beginFrame}. An
+     *       invalid bind then reads 0, and Complementary treats 0 as "fully
+     *       shadowed": {@code GetShadow} returns
+     *       {@code (shadowcol * (1 - shadow0)) + shadow0}, i.e. 0, and the whole
+     *       direct-sun term is multiplied by it. What makes that a recognisable
+     *       symptom rather than uniform darkness is the distance guard around it —
+     *       the pack samples the shadow map only while
      *       {@code shadowLength = shadowDistance * 0.9167 - lViewPos > 0}, which
      *       with {@code shadowDistance = 192} stops at 176 blocks. Hence "about 12
      *       chunks around me is dark, past that it is sunny". A 1x1 depth texture
      *       holding 1.0 makes every comparison read "not shadowed", leaving
      *       {@code shadowMult} at 1.0: not a shadow implementation, the absence of
-     *       one made explicit.</li>
+     *       one made explicit — and the right answer for a frame with no map,
+     *       which is still better than reading unbound memory.</li>
      *   <li><b>{@code colortex*}, {@code depthtex*}, {@code gaux*}</b> — the
      *       deferred chain's buffers. {@link PackGbuffer} owns the ones this
      *       renderer actually produces; anything else it cannot source resolves to
@@ -1156,18 +1537,33 @@ public final class BgfxRenderPass implements RenderPass {
             if (sampler == 0xffff || sampler == 0) continue;
 
             if (name.startsWith("shadow")) {
-                int handle = BgfxTexture.shadowFallbackHandle();
+                // The map this renderer actually fills, when there is one. The
+                // depth attachments are sampled with a comparison
+                // ({@code shadow2D}), so the bind flags must include
+                // COMPARE_LEQUAL — and they REPLACE the texture's creation flags
+                // rather than merging, which is why they are stated here rather
+                // than taken from the texture.
+                int handle = shadowSamplerTarget(name);
+                int flags = shadowSamplerFlags(name);
+                // Both 0 and INVALID_HANDLE mean "no map": the accessors in
+                // {@link PackShadow} answer 0 before a frame has begun, and
+                // {@link PackShadowMap} answers 0xffff for a handle it cannot
+                // source. Testing only for 0 would pass 0xffff to bgfx as a
+                // texture handle.
+                if (handle == 0 || handle == BgfxNative.INVALID_HANDLE) {
+                    // No map this frame: fall back to the 1x1 "fully lit"
+                    // texture, which makes the absence explicit rather than
+                    // reading unbound memory as "fully shadowed". See the class
+                    // note above.
+                    handle = BgfxTexture.shadowFallbackHandle();
+                    flags = BgfxTexture.shadowFallbackSamplerFlags();
+                }
                 if (handle == 0) continue;
-                // The flags passed here REPLACE the texture's creation flags rather
-                // than merging, so they must include COMPARE_LEQUAL or the bind is an
-                // ordinary depth texture and `sample_compare` returns a raw depth
-                // instead of an occluded/not-occluded answer. See
-                // BgfxTexture.shadowFallbackSamplerFlags.
-                BgfxNative.setTexture(e.getValue(), sampler, handle,
-                        BgfxTexture.shadowFallbackSamplerFlags());
+                BgfxNative.setTexture(e.getValue(), sampler, handle, flags);
                 if (tracing()) {
-                    trace.add("SHADOW-FALLBACK " + name + " stage=" + e.getValue()
-                            + " tex=0x" + Integer.toHexString(handle));
+                    trace.add("SHADOW-BIND " + name + " stage=" + e.getValue()
+                            + " tex=0x" + Integer.toHexString(handle)
+                            + " flags=0x" + Integer.toHexString(flags));
                 }
                 continue;
             }
@@ -1683,6 +2079,31 @@ public final class BgfxRenderPass implements RenderPass {
      */
     private void bindPackUniforms() {
         if (program.handle() == 0) return;
+        bindPackUniforms(program, null);
+    }
+
+    /**
+     * Binds a pack program's uniforms, translated from the blocks vanilla supplied.
+     *
+     * <p>Vanilla's blocks are keyed by <em>its</em> names ({@code Projection},
+     * {@code ChunkSection}), and the pack's members by entirely different ones
+     * ({@code gbufferModelView}, {@code u_projection}), so nothing matches by name.
+     * {@link PackUniformMap} states the correspondence explicitly; this method
+     * feeds the result to bgfx.
+     *
+     * <p>A member with no value is left alone. It is already zero in the constant
+     * buffer, which for lighting is the "unlit" answer — wrong, but a picture
+     * rather than a black screen.
+     *
+     * @param prog   the program whose uniform slots to fill; {@code program} for
+     *               the camera draw, the shadow program for a shadow draw
+     * @param shadow non-null only for a shadow draw, in which case the projection
+     *               becomes {@code shadowProjection * shadowModelView}; see
+     *               {@link PackUniformMap#expandForShadow}
+     */
+    private void bindPackUniforms(BgfxPipelineResolver.Program prog,
+                                  PackShadowMatrices.Set shadow) {
+        if (prog.handle() == 0) return;
 
         // Vanilla's per-block member offsets. Only available when the vanilla
         // program resolved; without it the matrices cannot be located and the pack
@@ -1696,22 +2117,24 @@ public final class BgfxRenderPass implements RenderPass {
                 }
                 offsets.put(e.getKey(), at);
             }
-        } else if (PACK_NO_VANILLA_LOGGED.add(program.handle())) {
+        } else if (PACK_NO_VANILLA_LOGGED.add(prog.handle())) {
             LOG.warn("pack program 0x{} has no vanilla counterpart for this pipeline, so "
                             + "ModelViewMat/ProjMat cannot be located; drawing with identity "
                             + "matrices and expecting geometry at the origin",
-                    Integer.toHexString(program.handle()));
+                    Integer.toHexString(prog.handle()));
         }
 
-        Map<String, byte[]> values = PackUniformMap.expand(pendingUniformBlocks, offsets);
+        Map<String, byte[]> values = shadow == null
+                ? PackUniformMap.expand(pendingUniformBlocks, offsets)
+                : PackUniformMap.expandForShadow(pendingUniformBlocks, offsets, shadow);
         if (tracing()) {
             trace.add("PACKBLOCKS " + pendingUniformBlocks.keySet()
                     + " expanded=" + values.keySet()
-                    + " slots=" + program.uniformSlots().keySet());
+                    + " slots=" + prog.uniformSlots().keySet());
         }
         MemorySegment seg = uniformScratch();
         for (var e : values.entrySet()) {
-            BgfxPipelineResolver.UniformSlot slot = program.uniformSlots().get(e.getKey());
+            BgfxPipelineResolver.UniformSlot slot = prog.uniformSlots().get(e.getKey());
             if (slot == null || slot.unbindable()) {
                 if (tracing()) trace.add("PACKSKIP " + e.getKey()
                         + (slot == null ? " (no slot)" : " (unbindable)"));
@@ -1732,7 +2155,29 @@ public final class BgfxRenderPass implements RenderPass {
             // Keyed on the member name, not on "is it the first mat4": the block
             // also carries u_thermiteModelView, u_textureMatrix0/1 and the gbuffer
             // matrices, and rescaling any of those would be a silent geometry bug.
-            if (!DEBUG_NO_PROJ_FIX && "u_projection".equals(e.getKey())) {
+            //
+            // u_modelViewProjection is included because it embeds ProjMat:
+            // ftransform() is `ProjMat * ModelViewMat`, and the same depth remap
+            // applies to the product. Rescaling only u_projection would leave any
+            // ftransform()-based stage — the world stages that declare it as well
+            // as the fullscreen ones — writing GL depth into a [0,1] target, which
+            // is the identical clipping failure through a different member.
+            //
+            // EXCEPT on a shadow draw. {@link PackShadowMatrices#build} is already
+            // given `zeroToOne` and emits [0,1] depth itself, so the projection and
+            // the product built from it are native to this backend already.
+            // Remapping them again is a double conversion — z'' = 0.5*z' + 0.5 with
+            // z' already in [0,1] — which squashes the whole shadow volume into the
+            // far half of the depth range. The fragment side compares against the
+            // *un*-remapped `shadowProjection`, so every receiver whose true depth
+            // is below the squash reads as occluded: a shadow over the entire
+            // scene, deepest where the terrain is nearest the light. Measured
+            // exactly that: "a massive shadow and nothing else".
+            boolean shadowOwnsDepth = shadow != null;
+            if (!DEBUG_NO_PROJ_FIX
+                    && !shadowOwnsDepth
+                    && ("u_projection".equals(e.getKey())
+                        || "u_modelViewProjection".equals(e.getKey()))) {
                 // Into a per-pass scratch array, not a fresh allocation: this runs
                 // once per draw. `len` below is already clamped to the source
                 // length, so a short projection (no such case today; the pack
@@ -1779,7 +2224,7 @@ public final class BgfxRenderPass implements RenderPass {
         // draw proceeds with zeros in _mtl_u and nothing in the log says so.
         if (tracing()) {
             StringBuilder missing = new StringBuilder();
-            for (String slotName : program.uniformSlots().keySet()) {
+            for (String slotName : prog.uniformSlots().keySet()) {
                 if (values.containsKey(slotName)) continue;
                 if (missing.length() > 0) missing.append(' ');
                 missing.append(slotName);
@@ -1820,6 +2265,13 @@ public final class BgfxRenderPass implements RenderPass {
      */
     private BgfxPipelineResolver.Program packProgram(RenderPipeline pipeline) {
         String entry = PackPipelineMap.entryFor(String.valueOf(pipeline.getLocation()));
+        // Cleared before the early return, not left to the last substituted
+        // pipeline. This is read per draw by {@link #submitShadow}, and a pass
+        // routinely mixes mapped and unmapped pipelines (a chunk section, then a
+        // vanilla entity pipeline). Leaving the previous entry in place would let
+        // an unmapped draw claim to be a caster and submit its geometry into the
+        // shadow map under a stale entry name.
+        packEntry = entry;
         if (entry == null) return null;
 
         BgfxPipelineResolver.Program pack = PACK_PROGRAMS.get(entry);
@@ -1879,6 +2331,185 @@ public final class BgfxRenderPass implements RenderPass {
         // for this draw call". Every field is re-bound per draw here, so discarding
         // all of it after the submit is exactly right.
         BgfxNative.submit(view, program.handle(), 0, DISCARD_ALL);
+
+        // A draw actually reached the pack's colour target, so this frame has a
+        // world image to present. Recorded here rather than in the constructor
+        // because a pass can be created and end up submitting nothing (a pipeline
+        // that failed to resolve, an empty section), and a present of colortex0 on
+        // such a frame would show the previous frame's world.
+        if (packGbufferTarget) {
+            BgfxContext.noteWorldDraw();
+        }
+    }
+
+    // ---------------------------------------------------------------- shadow pass
+
+    /**
+     * The {@code shadow} program for one caster pipeline, or null when unavailable.
+     *
+     * <p>Keyed on the pipeline rather than on the entry, because the vertex layout
+     * is the pipeline's: {@link PackProgramLoader#build} describes the stream with
+     * {@code pipeline.getVertexFormat()}, and the draw path sizes the upload as
+     * {@code bytes / stride}. Terrain and entities produce <em>different</em>
+     * formats, so a single cached program would compute the wrong vertex count for
+     * whichever family did not build it — silently drawing a fraction of the
+     * geometry, or reading past the end of the buffer.
+     *
+     * <p>The pack's own attribute names ({@code a_position}, {@code a_texcoord0},
+     * {@code a_color0}, …) resolve against that layout, so one artifact serves both
+     * as long as each is built against its own pipeline. A handful of programs for
+     * a frame's worth of casters.
+     *
+     * <p>Loaded with the clip-Y-negated vertex variant ({@code flipY = true}). The
+     * map is a sampled render target, so it needs the same GL storage orientation
+     * every other offscreen pass gets: Metal writes clip {@code y=+1} to storage
+     * row 0, while the pack's shadow sampler derives {@code v} bottom-up
+     * ({@code GetShadowPos} ends with {@code shadowPos * 0.5 + 0.5}). Without the
+     * negation the map is stored mirrored and a shadow appears above the geometry
+     * casting it. {@link #shadowState} swaps the cull bits to match, since the
+     * negation reverses every triangle's winding.
+     */
+    private static BgfxPipelineResolver.Program shadowProgram(RenderPipeline pipeline) {
+        String key = String.valueOf(pipeline.getLocation());
+        BgfxPipelineResolver.Program cached = SHADOW_PROGRAMS.get(key);
+        if (cached != null) return cached.handle() == 0 ? null : cached;
+
+        int handle = PackProgramLoader.create("shadow", true);
+        if (handle == 0) {
+            // Reported by the loader. Latch the miss so this is a null check next
+            // time rather than a resource lookup per draw.
+            SHADOW_PROGRAMS.put(key, PackMISS);
+            return null;
+        }
+        BgfxPipelineResolver.Program built = PackProgramLoader.build(
+                handle, "shadow", pipeline, true);
+        SHADOW_PROGRAMS.put(key, built.handle() == 0 ? PackMISS : built);
+        if (built.handle() != 0) {
+            LOG.info("pack shadow program ready for {}; its draws are also submitted "
+                    + "into the shadow view", key);
+        }
+        return built.handle() == 0 ? null : built;
+    }
+
+    /** Shadow programs, keyed by the caster pipeline's location; see {@link #shadowProgram}. */
+    private static final java.util.Map<String, BgfxPipelineResolver.Program> SHADOW_PROGRAMS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * The fixed-function state a shadow draw is submitted with.
+     *
+     * <p>Not {@link BgfxState#of}, which encodes the caster's blend function: a
+     * shadow draw writes occlusion into an MRT of two colour targets and a depth
+     * buffer, so blending there would composite successive casters into
+     * {@code shadowcolor0} instead of overwriting it. Depth and colour writes are
+     * both on — {@code shadow}'s fragment stage emits the two colour targets that
+     * {@code SampleShadow} multiplies in, so a colour write is not optional.
+     *
+     * <p>The cull bits start from the caster's (the shadow view draws with the
+     * caster's own vertex stream, so its winding is what the cull mode was chosen
+     * for) and are then <b>swapped</b>, because the shadow program is the
+     * clip-Y-negated variant. Negating clip Y mirrors the draw and reverses every
+     * triangle's winding, so the swap is what keeps the faces vanilla calls
+     * front-facing front-facing. Disabling culling instead would "work" for the
+     * depth comparison but would draw the inside of every surface into the map,
+     * which is the shadow of a hollow shell. This is the same swap
+     * {@code applyStateAndBindings} performs for {@code flippedTarget}, and for the
+     * same reason.
+     *
+     * <p>Why the shadow writer needs the flip at all: the map is a sampled render
+     * target whose consumer derives its own {@code v} in GL's bottom-up convention
+     * ({@code GetShadowPos} ends with {@code shadowPos * 0.5 + 0.5}), while Metal
+     * puts clip {@code y=+1} at storage row 0. Without the flip the map is stored
+     * vertically mirrored relative to what the lighting stages query, so a shadow
+     * lands above the geometry that should cast it. See {@link #shadowProgram}.
+     */
+    private static long shadowState(long casterState) {
+        long cull = casterState & (BgfxState.CULL_CW | BgfxState.CULL_CCW);
+        long swapped = 0;
+        if ((cull & BgfxState.CULL_CW) != 0) swapped |= BgfxState.CULL_CCW;
+        if ((cull & BgfxState.CULL_CCW) != 0) swapped |= BgfxState.CULL_CW;
+        return BgfxState.WRITE_RGB | BgfxState.WRITE_A | BgfxState.WRITE_Z
+                | BgfxState.DEPTH_TEST_LEQUAL
+                | swapped;
+    }
+
+    /**
+     * Submits the current indexed geometry a second time into the shadow view.
+     *
+     * <p>Called right after the camera submit, because bgfx records a draw into the
+     * view named at {@code bgfx_submit} and discards all per-draw state afterwards.
+     * The vertex and index streams are therefore re-bound here rather than reused:
+     * {@code DISCARD_ALL} cleared them with everything else.
+     * <p>Indexed only. Every caster vanilla draws — terrain, entities, block models,
+     * the held item — arrives through {@code drawIndexed} or
+     * {@code drawMultipleIndexed}, both of which route through {@link #flushDraw}.
+     * The non-indexed path is the sky, the celestial bodies, the clouds and the
+     * procedural GUI/atlas blits, none of which is in {@link PackShadow#CASTERS};
+     * a vertex-range overload would be unreachable code.
+     *
+     * <p>The shadow view runs first in the frame (it is allocated before any world
+     * pass), so the map is complete by the time the gbuffer passes sample it — with
+     * no draw recording or replay. See {@link PackShadow}.
+     *
+     * @param count      index count
+     * @param first      first index
+     * @param baseVertex base vertex for the index range
+     */
+    private void submitShadow(int count, int first, int baseVertex) {
+        if (!packGbufferTarget) return;
+        // Requires the pack to have actually substituted this pipeline. A mapped
+        // entry whose artifact failed to load still sets {@code packEntry}, but the
+        // camera draw then went out through vanilla's program — and a shadow draw is
+        // a pack-shader draw: its uniforms are expanded from vanilla's blocks by
+        // {@link PackUniformMap}, which needs the offsets of the program this
+        // pipeline really resolved to. Without this guard that would be the previous
+        // pipeline's table. Losing the shadow is the right failure.
+        if (!packOverridden) return;
+        if (packEntry == null || !PackShadow.casts(packEntry)) return;
+        if (PackShadow.view() < 0) return;
+
+        BgfxPipelineResolver.Program shadow = shadowProgram(currentPipeline);
+        if (shadow == null) return;
+
+        // Re-bind the stream: submit() discarded the binding along with the rest of
+        // the per-draw state.
+        if (!bindVertexBuffer(baseVertex, VERTEX_COUNT_UNBOUNDED)) return;
+        if (!bindIndexBuffer(first, count)) return;
+
+        // Occlusion state: writes both colour targets and depth, tests LEQUAL
+        // against the map being built. The cull bits are derived from the caster's
+        // but swapped, because the shadow program is the clip-Y-negated variant;
+        // see {@link #shadowState} for why both halves of that matter.
+        BgfxNative.setState(shadowState(state), 0);
+
+        // The shadow program's samplers. `tex` is the block atlas, which the caster
+        // bound as Sampler0 and bindTextures maps onto it. `gaux4` (colortex5) and
+        // `noisetex` are left unbound: in `shadow`'s fragment stage they are read
+        // only by paths gated on features that are off by default, so an unbound
+        // read costs nothing there — the same trade the gbuffer path already makes.
+        bindShadowTextures(shadow);
+
+        bindPackUniforms(shadow, PackShadow.matrices());
+        BgfxNative.submit(PackShadow.view(), shadow.handle(), 0, DISCARD_ALL);
+        PackShadow.noteDraw();
+    }
+
+    /** Binds the samplers {@code shadow} shares with the pass that is casting. */
+    private void bindShadowTextures(BgfxPipelineResolver.Program shadow) {
+        // Only the atlas is shared, and only under vanilla's Sampler0 name. Looked
+        // up through the same alias table the camera path uses so the two cannot
+        // disagree about which pack sampler means "the block atlas".
+        GpuTextureView atlas = textures.get("Sampler0");
+        if (atlas == null) return;
+        int stage = shadow.samplerStage("tex");
+        if (stage < 0) return;
+        int sampler = shadow.samplerHandle("tex");
+        if (sampler == 0xffff) return;
+        int handle = (atlas instanceof BgfxTextureView v) ? v.textureHandle() : 0;
+        if (handle == 0) return;
+        BgfxTexture tex = atlas.texture() instanceof BgfxTexture bt ? bt : null;
+        BgfxNative.setTexture(stage, sampler, handle,
+                samplerFlags(samplers.get("Sampler0"), tex));
     }
 
     /**
@@ -1919,6 +2550,14 @@ public final class BgfxRenderPass implements RenderPass {
         if (closed) return;
         closed = true;
 
+        // A pass is per-frame, so its expansion scratch buffer is not reusable and
+        // would leak one device index buffer per pass per frame if left behind.
+        if (expandIndexHandle != BgfxNative.INVALID_HANDLE) {
+            BgfxNative.destroyDynamicIndexBuffer(expandIndexHandle);
+            expandIndexHandle = BgfxNative.INVALID_HANDLE;
+            expandIndexCapacity = 0;
+        }
+
         // Tally what reached the item atlas this frame; reported by BgfxContext once
         // per frame. See ITEM_ATLAS_PASSES_THIS_FRAME for why this is the number
         // that matters.
@@ -1942,16 +2581,30 @@ public final class BgfxRenderPass implements RenderPass {
         int clearFlags = 0;
         int colour = 0;
         float depth = 1.0f;
-        if (clearColor.isPresent()) {
+        // With a pack, the world's own clear belongs to the gbuffer, and only the
+        // first world pass of the frame that actually declares one should perform
+        // it. A per-pass re-clear would wipe what the previous world pass (sky,
+        // then terrain, then entities) had already drawn into the same target.
+        //
+        // The claim is taken only when there is a clear to perform. Taking it
+        // eagerly — on the first pack-targeted pass regardless — would let a
+        // clear-less pass (vanilla records several: celestial, clouds, entities)
+        // consume the claim and leave the sky's real clear unapplied, so the
+        // gbuffer would begin the frame holding the previous frame's contents.
+        boolean packTarget = frameBufferHandle == PackGbuffer.frameBuffer()
+                && PackGbuffer.isReady();
+        boolean hasDepth = view == BgfxContext.VIEW_MAIN || depthAttachment != null
+                || packTarget;
+        boolean wantsClear = clearColor.isPresent()
+                || (clearDepth.isPresent() && hasDepth);
+        // Only a pass that actually has something to clear takes the claim; see
+        // above.
+        boolean ownsClear = !(packTarget && wantsClear) || BgfxContext.claimGbufferClear();
+        if (clearColor.isPresent() && ownsClear) {
             clearFlags |= BgfxNative.CLEAR_COLOR;
             colour = clearColor.getAsInt();
         }
-        // A depth clear is only meaningful when the view actually has a depth
-        // target. Requesting one on the backbuffer works because bgfx owns its
-        // depth buffer; requesting one with no depth attachment at all would
-        // silently do nothing, so it is dropped rather than misleading the caller.
-        boolean hasDepth = view == BgfxContext.VIEW_MAIN || depthAttachment != null;
-        if (clearDepth.isPresent() && hasDepth) {
+        if (clearDepth.isPresent() && hasDepth && ownsClear) {
             clearFlags |= BgfxNative.CLEAR_DEPTH;
             depth = (float) clearDepth.getAsDouble();
         }
@@ -1976,13 +2629,27 @@ public final class BgfxRenderPass implements RenderPass {
         BgfxNative.setViewMode(view, BgfxNative.VIEW_MODE_SEQUENTIAL);
 
         boolean main = view == BgfxContext.VIEW_MAIN;
+        // With a pack, the overlay must never clear the presented target. The
+        // world image is copied onto it at the phase boundary (VIEW_PRESENT, an
+        // id below VIEW_MAIN), so a colour clear here — this view runs last —
+        // would erase the world and leave only the GUI. The presented target is
+        // written exactly once per frame, by that copy.
+        boolean packOverlay = main && BgfxContext.packWorldTarget();
+        if (packOverlay) {
+            clearFlags &= ~BgfxNative.CLEAR_COLOR;
+        }
         if (DEBUG_FORCE_CLEAR && main) {
             // Diagnostic: paint the backbuffer opaque white to prove the
             // present/composite path works and to check the output range.
             BgfxNative.setViewClear(view,
                     BgfxNative.CLEAR_COLOR | BgfxNative.CLEAR_DEPTH,
                     rgbaOf(0xFFFFFFFF), 1.0f, 0);
-        } else if (clearFlags != 0 || !main) {
+        } else if (clearFlags != 0 || !main || packOverlay) {
+            // packOverlay is included even when the colour clear has just been
+            // stripped and nothing else remains: VIEW_MAIN's clear is persistent
+            // state, so a view armed with a colour clear in an earlier frame would
+            // still fire here. Clearing to NONE has to be stated, not implied.
+            //
             // The backbuffer must be cleared to an OPAQUE colour. Vanilla clears
             // its Main/Color target to transparent (0x00000000) and fills it with
             // GUI draws that do not write alpha (isWriteAlpha is false for every

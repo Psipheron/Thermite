@@ -66,7 +66,15 @@ public final class BlitShader {
             {
                 BlitOut o;
                 float2 p = float2(float((v << 1) & 2), float(v & 2));
-                o.uv = p;
+                // V is flipped. Metal's texture row 0 is the TOP of an image, and a
+                // render target written without the clip-Y negation (which is how
+                // the pack's gbuffer pass writes colortex0 — see
+                // BgfxRenderPass.flippedTarget) stores the screen's top row there.
+                // Vertex 0 lands at clip (-1,-1), the bottom of the viewport, so an
+                // unflipped uv of (0,0) would sample the image's top row at the
+                // screen's bottom: upside down. Sampling 1-v puts row 0 back at the
+                // top of the window.
+                o.uv = float2(p.x, 1.0 - p.y);
                 o.position = float4(p * 2.0 - 1.0, 0.0, 1.0);
                 return o;
             }
@@ -122,7 +130,15 @@ public final class BlitShader {
             fragment float4 xlatMtlMain(BlitIn in [[stage_in]],
                                         texture2d<float> s_texColor [[texture(0)]],
                                         sampler _mtlsmp_s_texColor [[sampler(0)]])
-            { return s_texColor.sample(_mtlsmp_s_texColor, in.uv); }
+            {
+                float4 c = s_texColor.sample(_mtlsmp_s_texColor, in.uv);
+                // Alpha forced opaque. The source is the pack's colortex0, and a
+                // pack is free to write any alpha there (Complementary uses it as
+                // a mask in some stages). The swapchain is an RGBA CAMetalLayer
+                // that macOS composites, so an alpha of 0 in the world image
+                // presents as a black window regardless of the colour channels.
+                return float4(c.rgb, 1.0);
+            }
             """;
     };
 }
