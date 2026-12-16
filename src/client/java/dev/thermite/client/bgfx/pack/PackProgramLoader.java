@@ -43,6 +43,76 @@ public final class PackProgramLoader {
      */
     private static final int CACHE_FORMAT = 16;
 
+    /**
+     * The DRAWBUFFERS string for a pack entry, or null when none.
+     *
+     * <p>Reads the entry's {@code .drawbin} sidecar if one exists. The string is
+     * the digit sequence from the pack's last {@code /* DRAWBUFFERS:N *\/} comment
+     * after include flattening (see {@code Prewarm.resolvedDrawbuffers}); each
+     * digit is the {@code colortex} number written at that output slot.
+     *
+     * <p>Returned verbatim so the caller can decode per-slot. The default — no
+     * comment, no sidecar, vanilla-style "one attachment, slot 0 is colortex0" —
+     * is the null case. A pack program that declares no DRAWBUFFERS comment writes
+     * exactly one attachment, which is what every entry does on the default
+     * profile.
+     */
+    public static String drawbuffersFor(String entry) {
+        return loadDrawSidecar(artifactStem(entry, false, false));
+    }
+
+    /**
+     * Loads a pack's {@code .drawbin} sidecar, or returns null if absent.
+     *
+     * <p>The sidecar is plain text (the digit string from
+     * {@code Prewarm.resolvedDrawbuffers}), so this is a single UTF-8 read. An
+     * empty file returns null rather than the empty string so the caller can treat
+     * "no comment" and "empty sidecar" identically: both mean the default
+     * single-attachment layout.
+     */
+    private static String loadDrawSidecar(String stem) {
+        String path = PackPipelineMap.RESOURCE_ROOT + stem + ".bin.drawbin";
+        try (InputStream in = PackProgramLoader.class.getResourceAsStream(path)) {
+            if (in == null) return null;
+            String s = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            return s.isEmpty() ? null : s;
+        } catch (IOException e) {
+            LOG.warn("could not read {}", path, e);
+            return null;
+        }
+    }
+
+    /**
+     * The alpha-test reference value for a pack entry, or null when none.
+     *
+     * <p>Reads the entry's {@code .alphabin} sidecar if one exists. The sidecar
+     * carries the float value bgfx's {@code BGFX_STATE_ALPHA_REF} state bit takes,
+     * scaled to the 16-bit field at bits 8..23 of the 64-bit state mask. A null
+     * return means the entry has no alpha-test configuration, which is the normal
+     * case for everything that is not cutout-style.
+     */
+    public static Float alphaRefFor(String entry) {
+        byte[] raw = loadAlphaSidecar(artifactStem(entry, false, false));
+        if (raw == null) return null;
+        // Match the prewarm's renderAlphaBin: 4 bytes of header (compare+pad),
+        // then the f32 ref. The runtime multiplies by 255 to fit the uint16 field.
+        if (raw.length < 8) return null;
+        return java.nio.ByteBuffer.wrap(raw)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                .getFloat(4);
+    }
+
+    /** Loads a pack's {@code .alphabin} sidecar, or returns null if absent. */
+    private static byte[] loadAlphaSidecar(String stem) {
+        String path = PackPipelineMap.RESOURCE_ROOT + stem + ".bin.alphabin";
+        try (InputStream in = PackProgramLoader.class.getResourceAsStream(path)) {
+            return in == null ? null : in.readAllBytes();
+        } catch (IOException e) {
+            LOG.warn("could not read {}", path, e);
+            return null;
+        }
+    }
+
     private PackProgramLoader() {}
 
     /**

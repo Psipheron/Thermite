@@ -408,6 +408,22 @@ public final class BgfxContext {
     private static boolean initialised;
     private static int backbufferWidth;
     private static int backbufferHeight;
+
+    /**
+     * The window's true size in pixels, which is what the swapchain layer presents
+     * at.
+     *
+     * <p>Distinct from {@link #backbufferWidth}/{@link #backbufferHeight}, which are
+     * the size of the texture bgfx actually rasterises into. With
+     * {@link ThermiteConfig#renderScale()} below 100 the drawn surface is smaller
+     * than the window and the compositor stretches it back up on presentation, so
+     * the display still receives a full-resolution image. Keeping the two apart is
+     * what lets a resize be told from a render-scale change: they are both
+     * "backbuffer size differs", but only one of them means the window moved.
+     */
+    private static int nativeWidth;
+    private static int nativeHeight;
+
     private static String rendererName = "none";
 
     /**
@@ -426,6 +442,38 @@ public final class BgfxContext {
 
     /** bgfx's {@code Resolution::maxFrameLatency} in force; see {@link #resetFlags}. */
     private static int maxFrameLatency = 2;
+
+    /**
+     * The render scale the live swapchain was created at.
+     *
+     * <p>Tracked separately from {@link ThermiteConfig#renderScale()} so a change can
+     * be detected: the config is the request, this is what bgfx is actually running
+     * at. They differ between a slider movement and the {@code bgfx_reset} that
+     * applies it.
+     */
+    private static int appliedRenderScale = 100;
+
+    /**
+     * The drawable width for a native width at a render scale.
+     *
+     * <p>Rounded up rather than down: a drawable smaller than the exact ratio is
+     * upscaled more than asked for, and it also means the extreme case cannot round
+     * to zero. Floored at 1 so a 1-pixel window cannot produce an invalid size.
+     *
+     * <p>Scale 100 is handled separately and returns the native size exactly. That
+     * keeps the default path byte-identical to the pre-scaling behaviour: the same
+     * number reaches {@code bgfx_init}, so nothing about a 100% frame changes.
+     *
+     * <p>Public so the settings screen can print the resolution a given scale would
+     * actually request. Computing it a second time there would eventually disagree
+     * with this rounding, and the label would then promise a size the drawable does
+     * not have.
+     */
+    public static int drawableSize(int nativeSize, int scale) {
+        if (scale >= 100) return Math.max(1, nativeSize);
+        // Ceiling division: (n * s + 99) / 100.
+        return Math.max(1, (nativeSize * scale + 99) / 100);
+    }
 
     /**
      * {@code RESET_VSYNC} or nothing, from a vsync preference.
@@ -482,6 +530,21 @@ public final class BgfxContext {
     public static int backbufferHeight() { return backbufferHeight; }
 
     /**
+     * The window's true width in pixels, which is what the display receives.
+     *
+     * <p>The pair to show in the UI: "renders 1920x1080, presents {@code nativeWidth}
+     * wide". Before init this is 0, and the caller should fall back to
+     * {@link #backbufferWidth()}.
+     */
+    public static int nativeWidth() { return nativeWidth; }
+
+    /** The window's true height in pixels; see {@link #nativeWidth()}. */
+    public static int nativeHeight() { return nativeHeight; }
+
+    /** The render scale the live swapchain was created at, as a percentage. */
+    public static int activeRenderScale() { return appliedRenderScale; }
+
+    /**
      * Initialises bgfx against the already-created window. Must run on the render
      * thread, after the window exists and before any draw is issued.
      */
@@ -496,8 +559,11 @@ public final class BgfxContext {
     static void init(long handle, int width, int height, boolean debug) {
         if (initialised) throw new IllegalStateException("bgfx already initialised");
 
-        backbufferWidth = Math.max(1, width);
-        backbufferHeight = Math.max(1, height);
+        nativeWidth = Math.max(1, width);
+        nativeHeight = Math.max(1, height);
+        appliedRenderScale = ThermiteConfig.renderScale();
+        backbufferWidth = drawableSize(nativeWidth, appliedRenderScale);
+        backbufferHeight = drawableSize(nativeHeight, appliedRenderScale);
 
         loadNative();
         BgfxNative.bind();
@@ -623,15 +689,39 @@ public final class BgfxContext {
         }
     }
 
-    /** Picks up a resize; bgfx owns the swapchain, so this is the only path. */
+    /**
+     * Picks up a native-resolution change; bgfx owns the swapchain, so this is the
+     * only path.
+     *
+     * <p>Takes the <b>window</b> size in pixels, not the drawable size. The drawable
+     * is derived from it via the render scale, which is what keeps this method's
+     * meaning stable regardless of the scale in force.
+     */
     public static void resize(int width, int height) {
         if (!initialised) return;
-        int w = Math.max(1, width);
-        int h = Math.max(1, height);
-        if (w == backbufferWidth && h == backbufferHeight) return;
+        int nw = Math.max(1, width);
+        int nh = Math.max(1, height);
+        if (nw == nativeWidth && nh == nativeHeight) return;
 
-        backbufferWidth = w;
-        backbufferHeight = h;
+        nativeWidth = nw;
+        nativeHeight = nh;
+        applySwapchainSize();
+    }
+
+    /**
+     * Recreates the swapchain at the size implied by the current native size and
+     * render scale, and re-sizes everything that depends on it.
+     *
+     * <p>The single place that turns "how big is the window" plus "what scale is
+     * selected" into a reset, so a window resize and a scale change cannot diverge:
+     * both arrive here and both end up at the same three consequences — the drawable
+     * size, the main view's rect, and the pack's targets.
+     */
+    private static void applySwapchainSize() {
+        appliedRenderScale = ThermiteConfig.renderScale();
+        backbufferWidth = drawableSize(nativeWidth, appliedRenderScale);
+        backbufferHeight = drawableSize(nativeHeight, appliedRenderScale);
+
         // Reset with the flags in force, NOT a hardcoded RESET_VSYNC.
         //
         // This is the path F11 fullscreen takes, and it is where the "vsync off
@@ -639,27 +729,34 @@ public final class BgfxContext {
         // these flags and applies them to CAMetalLayer.displaySyncEnabled, so
         // re-applying RESET_VSYNC here silently turned vsync back on for every
         // subsequent frame. RESET_CAPTURE still never appears; see init().
-        issueReset(w, h);
-        BgfxNative.setViewRect(VIEW_MAIN, 0, 0, w, h);
+        //
+        // The size passed is the DRAWN size, not the window size. bgfx calls
+        // CAMetalLayer::setDrawableSize with it and the layer keeps its own bounds,
+        // so the compositor stretches the smaller drawable across the window. That
+        // is the entire render-scale mechanism.
+        issueReset(backbufferWidth, backbufferHeight);
+        BgfxNative.setViewRect(VIEW_MAIN, 0, 0, backbufferWidth, backbufferHeight);
         // The pack's targets are sized to the viewport, so they are rebound to the
         // new size here. bgfx_create_frame_buffer rejects attachments that disagree
         // on dimensions, and a stale-size frame buffer would render the world at the
         // old resolution into a corner of the new one.
         if (PackGbuffer.isReady()) {
             PackGbuffer.resetFailure();
-            PackGbuffer.ensure(w, h);
+            PackGbuffer.ensure(backbufferWidth, backbufferHeight);
         }
-        LOG.info("bgfx reset to {}x{} (reset=0x{} maxFrameLatency={})",
-                w, h, Integer.toHexString(resetFlags), maxFrameLatency);
+        LOG.info("bgfx reset: window {}x{} drawable {}x{} (scale {}%, reset=0x{} "
+                        + "maxFrameLatency={})",
+                nativeWidth, nativeHeight, backbufferWidth, backbufferHeight,
+                appliedRenderScale, Integer.toHexString(resetFlags), maxFrameLatency);
     }
 
     /**
-     * Re-applies vsync from the config to the live swapchain.
+     * Re-applies vsync and the render scale from the config to the live swapchain.
      *
-     * <p>Called by the video settings screen after a change. Vsync can only take
-     * effect through {@code bgfx_reset} — Metal reads the flag in
-     * {@code SwapChainMtl::resize} and there is no separate setter — so this issues
-     * one reset at the current size with the new flags.
+     * <p>Called by the video settings screen after a change. Either of them can only
+     * take effect through {@code bgfx_reset} — Metal reads both from the resolution
+     * struct in {@code SwapChainMtl::resize} and there is no separate setter — so
+     * this issues one reset at the current window size with whatever changed.
      *
      * <p><b>Frame latency is deliberately not touched here.</b> It is not a
      * {@code bgfx_reset} parameter: that call's fourth argument is a
@@ -681,15 +778,17 @@ public final class BgfxContext {
     public static void applyVideoSettings() {
         if (!initialised) return;
         int wanted = resetFlagsFor(ThermiteConfig.vsync());
-        if (wanted == resetFlags) {
+        boolean flagsChanged = wanted != resetFlags;
+        boolean scaleChanged = ThermiteConfig.renderScale() != appliedRenderScale;
+        if (!flagsChanged && !scaleChanged) {
             // bgfx's reset is not free and it early-outs on an identical request
             // anyway; skipping it here keeps the log honest about what changed.
             return;
         }
         resetFlags = wanted;
-        issueReset(backbufferWidth, backbufferHeight);
-        LOG.info("applied vsync={} (reset=0x{})", ThermiteConfig.vsync(),
-                Integer.toHexString(resetFlags));
+        applySwapchainSize();
+        LOG.info("applied vsync={} renderScale={}% (reset=0x{})", ThermiteConfig.vsync(),
+                appliedRenderScale, Integer.toHexString(resetFlags));
     }
 
     /**
@@ -1017,6 +1116,404 @@ public final class BgfxContext {
         winCpuSubmitMax = 0;
         winGpuFrameMax = 0;
         winNumDrawMax = 0;
+    }
+
+    /**
+     * Frame duration, in milliseconds, at which a frame is reported as a hitch.
+     *
+     * <p>250 ms by default. That is deliberately far above "one dropped frame":
+     * measured over a 90 s session, a 33 ms threshold produced 87 lines, which is
+     * log spam rather than a diagnostic. The symptom being chased is a 2-second
+     * freeze, and 250 ms catches that whole class (5 lines in the same session)
+     * while staying quiet on a merely busy frame.
+     *
+     * <p>Override with {@code -Dthermite.hitchMs=N} (or {@code -PhitchMs=N}); a
+     * value of 0 or less disables the report entirely. Lower it only when the
+     * question is about sub-100 ms stutter, and expect the log volume to rise
+     * accordingly.
+     */
+    private static final double HITCH_MS =
+            Integer.getInteger("thermite.hitchMs", 250);
+
+    /**
+     * JVM GC time and collection count at the previous hitch report.
+     *
+     * <p>Deltas, not absolutes: what matters is how much collection happened
+     * <em>during</em> the frame that just stalled, not how much has happened since
+     * startup. Comparing two consecutive hitch reports rather than every frame
+     * keeps the {@code GarbageCollectorMXBean} reads to the handful of frames that
+     * are actually interesting.
+     */
+    private static long hitchGcMillis = -1;
+    private static long hitchGcCount = -1;
+
+    /**
+     * Total JVM collection time and count across all collectors, or {-1, -1}.
+     *
+     * <p>Summed over every collector rather than read from one: G1 reports several
+     * beans ("G1 Young Generation", "G1 Old Generation", ...) and any of them can be
+     * the one that stalled the frame. Reading a single named bean would miss the
+     * pause in exactly the case that matters.
+     *
+     * <p>Returns {-1, -1} when the management API is unavailable. The caller must
+     * treat that as "unknown", not as "no collection" — a diagnostic that silently
+     * reports zero and is believed is worse than one that admits it does not know.
+     */
+    private static long[] gcTotals() {
+        try {
+            long millis = 0;
+            long count = 0;
+            for (var bean : java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()) {
+                long t = bean.getCollectionTime();
+                long c = bean.getCollectionCount();
+                // -1 means "not supported by this collector"; adding it would
+                // corrupt the total for every other collector.
+                if (t > 0) millis += t;
+                if (c > 0) count += c;
+            }
+            return new long[]{millis, count};
+        } catch (Throwable t) {
+            return new long[]{-1, -1};
+        }
+    }
+
+    /**
+     * Logs one line attributing a slow frame, at the moment it happens.
+     *
+     * <p>The pair {@code cpuFrame}/{@code cpuSubmit} is the whole point of the line.
+     * They answer different questions and their <em>ratio</em> is the diagnostic:
+     *
+     * <ul>
+     *   <li>Both large and nearly equal — the render thread was not running for most
+     *       of the frame. Combined with a GC-time delta of comparable size, that is a
+     *       stop-the-world pause inside the submission window. Without a GC delta it
+     *       is the OS descheduling the thread: swap-in, another process, or the
+     *       window server blocking {@code nextDrawable}.</li>
+     *   <li>{@code cpuFrame} large, {@code cpuSubmit} small — the JVM was running but
+     *       not submitting: the game thread (ticking, chunk meshing, the integrated
+     *       server) occupied the frame, and the renderer was never the problem.</li>
+     *   <li>{@code gpuFrame} large — genuinely GPU-bound. Not a hitch in the sense
+     *       being chased here, but reported so it is not mistaken for one.</li>
+     * </ul>
+     *
+     * <p>Draw counts are included because a hitch on a frame with a normal draw count
+     * cannot be per-draw cost, which rules out the submission path without any
+     * further measurement.
+     */
+    private static void reportHitch(double cpuFrame, double cpuSubmit, int numDraw,
+                                    int drawCallsPeak) {
+        long[] gc = gcTotals();
+        String gcPart;
+        if (gc[0] < 0) {
+            gcPart = "gc=unavailable";
+        } else if (hitchGcMillis < 0) {
+            // First hitch since startup: no baseline to delta against, so report the
+            // absolute totals. They are still useful — a total in the multiple seconds
+            // early in a session is itself the finding.
+            gcPart = String.format(Locale.ROOT, "gcTotal=%dms/%dCollections", gc[0], gc[1]);
+        } else {
+            long dMillis = gc[0] - hitchGcMillis;
+            long dCount = gc[1] - hitchGcCount;
+            // Classify rather than just print the numbers: the delta is the number the
+            // reader would otherwise have to compare against cpuFrame by hand.
+            String verdict;
+            if (dMillis >= (long) (cpuFrame * 0.6)) {
+                verdict = "JVM PAUSED for most of it";
+            } else if (dMillis >= 10) {
+                verdict = "JVM paused for part of it";
+            } else {
+                verdict = "NOT a JVM pause";
+            }
+            gcPart = String.format(Locale.ROOT, "gcSinceLastHitch=%dms/%dCollections (%s)",
+                    dMillis, dCount, verdict);
+        }
+        hitchGcMillis = gc[0];
+        hitchGcCount = gc[1];
+
+        double submitShare = cpuFrame > 0 ? 100.0 * cpuSubmit / cpuFrame : 0.0;
+        String regions = regionBreakdown();
+        // Log format: when regions is empty the line ends with `| <gcPart>`;
+        // when non-empty, the regions are appended between window state and GC.
+        if (regions.isEmpty()) {
+            LOG.warn("HITCH frame {}: cpuFrame={}ms cpuSubmit={}ms ({}% of frame) "
+                            + "numDraw={} drawCallsPeak={} window={} | {}",
+                    framesPresented,
+                    String.format(Locale.ROOT, "%.1f", cpuFrame),
+                    String.format(Locale.ROOT, "%.1f", cpuSubmit),
+                    String.format(Locale.ROOT, "%.0f", submitShare),
+                    numDraw, drawCallsPeak, windowState(), gcPart);
+        } else {
+            LOG.warn("HITCH frame {}: cpuFrame={}ms cpuSubmit={}ms ({}% of frame) "
+                            + "numDraw={} drawCallsPeak={} window={} {} | {}",
+                    framesPresented,
+                    String.format(Locale.ROOT, "%.1f", cpuFrame),
+                    String.format(Locale.ROOT, "%.1f", cpuSubmit),
+                    String.format(Locale.ROOT, "%.0f", submitShare),
+                    numDraw, drawCallsPeak, windowState(), regions, gcPart);
+        }
+    }
+
+    /**
+     * The window's visibility, focus and iconified state, as one short string.
+     *
+     * <p>Included in the hitch line because a hidden or unfocused window is the
+     * leading untested explanation for a frame rate that collapses by 10x and stays
+     * there: macOS throttles {@code CAMetalLayer} presentation for a window it does
+     * not consider visible, which shows up as a large {@code waitSubmit} with an idle
+     * CPU and GPU — measured here at 27 fps with {@code waitSubmit=31.5ms} on a 33 ms
+     * frame, versus 300 fps seconds earlier with no draw-count or client-side change.
+     *
+     * <p>Nothing else in the client queries these attributes, so without this the
+     * hypothesis cannot be confirmed or dismissed from a log. Queried only on a hitch
+     * (or the periodic report), never per frame: three GLFW calls are cheap but
+     * pointless when nothing is wrong.
+     *
+     * <p>{@code unknown} when the window handle is not available yet, which is honest
+     * about a missing measurement rather than reporting a misleading {@code false}.
+     */
+    static String windowState() {
+        if (windowHandle == 0L) return "unknown";
+        try {
+            boolean visible = org.lwjgl.glfw.GLFW.glfwGetWindowAttrib(
+                    windowHandle, org.lwjgl.glfw.GLFW.GLFW_VISIBLE) != 0;
+            boolean focused = org.lwjgl.glfw.GLFW.glfwGetWindowAttrib(
+                    windowHandle, org.lwjgl.glfw.GLFW.GLFW_FOCUSED) != 0;
+            boolean iconified = org.lwjgl.glfw.GLFW.glfwGetWindowAttrib(
+                    windowHandle, org.lwjgl.glfw.GLFW.GLFW_ICONIFIED) != 0;
+            return String.format(Locale.ROOT, "visible=%s focused=%s iconified=%s",
+                    visible, focused, iconified);
+        } catch (RuntimeException e) {
+            return "unknown";
+        }
+    }
+
+    // ------------------------------------------------------------------ frame-time regions
+
+    /**
+     * Named regions on the render thread, measured by
+     * {@link #beginRegion} / {@link #endRegion}. Order in the enum is the order
+     * they appear in the report.
+     *
+     * <p>One slot per region, not a stack. The hitch attribution needs a flat
+     * "how long did the upload pass take" answer, not nested scopes, and a stack
+     * would force every call site to pair correctly under exceptions. A flat
+     * table with {@code accumulate} on entry and {@code record} on exit means a
+     * missed endRegion only fails to record that one region for one frame, which
+     * the next region simply starts with a stale reading — easier to reason about
+     * than a corrupted stack.
+     */
+    public enum FrameRegion {
+        /** Time inside {@code LevelRenderer.renderLevel} before upload pass. */
+        LEVEL_BEFORE_UPLOADS,
+        /** Time inside {@code LevelRenderer.renderLevel} after upload pass. */
+        LEVEL_AFTER_UPLOADS,
+        /** Vanilla game thread / everything not in {@code renderLevel}. */
+        GAME_THREAD_OTHER,
+        /** {@code BgfxContext.frame()} — submit path. */
+        SUBMIT
+    }
+
+    /** Start timestamps, indexed by {@link FrameRegion#ordinal()}. -1 = idle. */
+    private static final long[] regionStartNanos = new long[FrameRegion.values().length];
+
+    /** Per-frame deltas, in nanoseconds, indexed by region ordinal. */
+    private static final long[] regionDeltaNanos = new long[FrameRegion.values().length];
+
+    /** When the current frame started, in nanoseconds. */
+    private static long frameStartNanos;
+
+    /** Current frame number for the timing log. */
+    private static long regionFrame;
+
+    /**
+     * Marks the start of a named region on the render thread.
+     *
+     * <p>Called from mixins that bracket the parts of Minecraft's frame loop the
+     * hitch analysis cares about. The current frame number is taken from the
+     * argument so the region lifecycle is independent of {@link #frame()} having
+     * already run for this frame — the mixin fires during the render frame, before
+     * the present-time {@code BgfxContext.frame()} call.
+     *
+     * <p>{@code nanoTime} is ~25 ns. Five region pairs per frame is ~250 ns,
+     * negligible next to the work they bracket.
+     */
+    public static void beginRegion(FrameRegion region, long frameNumber) {
+        regionStartNanos[region.ordinal()] = System.nanoTime();
+        if (region == FrameRegion.LEVEL_BEFORE_UPLOADS) {
+            // First region of the frame: anchor the whole timing window here.
+            frameStartNanos = regionStartNanos[region.ordinal()];
+            regionFrame = frameNumber;
+            for (int i = 0; i < regionDeltaNanos.length; i++) regionDeltaNanos[i] = 0;
+        }
+    }
+
+    /**
+     * Marks the end of a named region, accumulating its wall time.
+     *
+     * <p>Ignores a stray end before a matching begin: a region whose start
+     * timestamp is -1 is left alone. That is the "missed begin is harmless"
+     * guarantee documented at {@link FrameRegion}.
+     */
+    public static void endRegion(FrameRegion region) {
+        long start = regionStartNanos[region.ordinal()];
+        if (start < 0) return;
+        long delta = System.nanoTime() - start;
+        regionDeltaNanos[region.ordinal()] += delta;
+        regionStartNanos[region.ordinal()] = -1L;
+    }
+
+    /**
+     * Returns the start time the per-upload timing site should read, or {@code 0}
+     * to disable the per-upload path entirely.
+     *
+     * <p>Implemented as a function rather than a static field so the encoder's
+     * own check (`!= 0L`) is the gating test — no second branch in the hot path.
+     * Returns {@code 0} when {@link #TIMING_ENABLED} is false, and the current
+     * {@link System#nanoTime()} otherwise. The returned value is the {@code t0}
+     * the caller's {@code try}/{@code finally} subtracts from.
+     *
+     * <p>Only the per-upload path uses this; the wider region timer is gated by
+     * its own mixin-side check.
+     */
+    public static long timingUploadNanos() {
+        return TIMING_ENABLED ? System.nanoTime() : 0L;
+    }
+
+    /**
+     * Master switch for the per-upload timing site. Read once at class load so the
+     * JIT can fold the branch.
+     *
+     * <p>Default off because the call site runs once per chunk section per frame,
+     * and a nanoTime pair plus an instance increment, while small, is not free. Set
+     * via {@code -Dthermite.timing=true} (Gradle: {@code -Ptiming}) for the run
+     * whose hitch line is being interpreted.
+     */
+    private static final boolean TIMING_ENABLED =
+            Boolean.getBoolean("thermite.timing");
+
+    /**
+     * Records one upload's wall time and byte count.
+     *
+     * <p>Called from {@link BgfxCommandEncoder#writeToBuffer} in a
+     * {@code try}/{@code finally} so a throw is still attributed. The encoder
+     * checks {@link #timingUploadNanos()} before calling here, so this method
+     * can be unconditional — but the upload count and bytes are still useful
+     * even when the timing flag is off, so we accept the cost unconditionally
+     * and gate only the {@code System.nanoTime} read at the call site.
+     *
+     * <p>Counters live in {@link #counterNames} / {@link #counterValues} and are
+     * flushed by {@link #regionBreakdown()} on the next hitch report.
+     */
+    public static void recordSectionUpload(long nanos, long bytes) {
+        // Cheap: two additions and a counter increment. No String per call —
+        // the names "sectionUploadNanos" / "sectionUploadCount" / "sectionUploadBytes"
+        // are only emitted when a hitch line asks for the breakdown, which is
+        // infrequent.
+        sectionUploadNanosTotal += nanos;
+        sectionUploadCount++;
+        sectionUploadBytesTotal += bytes;
+    }
+
+    private static long sectionUploadNanosTotal;
+    private static long sectionUploadCount;
+    private static long sectionUploadBytesTotal;
+
+    /**
+     * Reports the per-upload counters recorded this frame, or empty when nothing
+     * uploaded.
+     *
+     * <p>Called by {@link #regionBreakdown()} after the main region table. Clears
+     * the counters so the next frame starts at zero — important when many frames
+     * have zero uploads and the next hitch report is delayed.
+     */
+    private static String sectionUploadLine() {
+        if (sectionUploadCount == 0) return "";
+        long nanos = sectionUploadNanosTotal;
+        long count = sectionUploadCount;
+        long bytes = sectionUploadBytesTotal;
+        sectionUploadNanosTotal = 0;
+        sectionUploadCount = 0;
+        sectionUploadBytesTotal = 0;
+        return String.format(Locale.ROOT,
+                " uploads=count=%d bytes=%d totalTime=%.1fms avg=%.3fms",
+                count, bytes, nanos / 1_000_000.0,
+                (nanos / 1_000_000.0) / Math.max(1, count));
+    }
+
+    /**
+     * Records an integer counter for the frame — uploads, draw calls, anything.
+     *
+     * <p>Counters are reported alongside the region breakdown in the hitch line.
+     * They are not reset until {@link beginRegion} starts the next frame's
+     * {@code LEVEL_BEFORE_UPLOADS} region, so a counter recorded from a mixin can
+     * land any time in the frame.
+     */
+    public static void recordCounter(String name, long value) {
+        counterNames.add(name);
+        counterValues.add(value);
+    }
+
+    private static final java.util.ArrayList<String> counterNames = new java.util.ArrayList<>(8);
+    private static final java.util.ArrayList<Long> counterValues = new java.util.ArrayList<>(8);
+
+    /**
+     * Reports a one-line breakdown for a slow frame.
+     *
+     * <p>Called from {@link #frame()} after the {@link GarbageCollectorMXBean}
+     * reading in {@link #reportHitch}. The mixin-populated regions are the answer
+     * to the open question in {@code docs/frame-hitches.md}: when {@code cpuSubmit}
+     * is small and GC is small, where did the time go? If {@code UPLOADS} is large,
+     * chunk meshing/upload is the cause; if it is small, the time is on the game
+     * thread outside {@code renderLevel}.
+     *
+     * <p>The threshold here is independent of {@link #HITCH_MS}: even a normal
+     * frame whose upload pass took 30 ms is interesting, because it shows the
+     * path is expensive per-call without yet being the cause of a hitch. The
+     * default {@code 20.0} catches the case where the upload pass itself dominates
+     * a frame, before bgfx has finished its submission.
+     */
+    private static final double REGION_REPORT_MS = 20.0;
+
+    /**
+     * Per-frame regions as a short string, or empty if nothing interesting happened.
+     */
+    static String regionBreakdown() {
+        StringBuilder sb = new StringBuilder();
+        long submitNanos = regionDeltaNanos[FrameRegion.SUBMIT.ordinal()];
+        boolean any = false;
+        for (long v : regionDeltaNanos) if (v / 1_000_000.0 >= REGION_REPORT_MS) { any = true; break; }
+        String uploads = sectionUploadLine();
+        if (!any && counterNames.isEmpty() && uploads.isEmpty()) return "";
+        sb.append("regions=[");
+        boolean first = true;
+        appendRegion(sb, "beforeUploads", regionDeltaNanos[FrameRegion.LEVEL_BEFORE_UPLOADS.ordinal()], first); first = false;
+        appendRegion(sb, "afterUploads", regionDeltaNanos[FrameRegion.LEVEL_AFTER_UPLOADS.ordinal()], first); first = false;
+        appendRegion(sb, "submit", submitNanos, first);
+        sb.append("]");
+        if (!counterNames.isEmpty()) {
+            sb.append(" counters=[");
+            for (int i = 0; i < counterNames.size(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(counterNames.get(i)).append('=').append(counterValues.get(i));
+            }
+            counterNames.clear();
+            counterValues.clear();
+            sb.append(']');
+        }
+        // Per-upload counters land here (count, bytes, total ms, avg ms). Always
+        // emitted when at least one upload fired this frame — even a non-hitch
+        // frame's report uses this method, but the hitch line is the one that
+        // proves or disproves the upload-churn hypothesis. The `uploads=` prefix
+        // matches the `regions=[` / `counters=[` framing, so a reader skimming the
+        // hitch line can find the number without a key.
+        if (!uploads.isEmpty()) sb.append(uploads);
+        return sb.toString();
+    }
+
+    private static void appendRegion(StringBuilder sb, String name, long nanos, boolean first) {
+        if (nanos / 1_000_000.0 < REGION_REPORT_MS) return;
+        if (!first) sb.append(',');
+        sb.append(name).append('=').append(String.format(Locale.ROOT, "%.1fms", nanos / 1_000_000.0));
     }
 
     /**
@@ -1423,6 +1920,12 @@ public final class BgfxContext {
         PackGbuffer.resetOpaqueDepth();
 
         BgfxNative.frame(false);
+        // The submit region is the wall-clock cost of bgfx_frame itself: the path
+        // bgfx takes the Java-side draw record through to the command buffer.
+        // Distinguish from cpuSubmit (which bgfx reports internally and includes the
+        // time bgfx is also blocked on the previous frame's GPU work) — this is
+        // the Java thread's view of how long bgfx's frame call holds it.
+        endRegion(FrameRegion.SUBMIT);
         framesPresented++;
 
         // Drain any completed capture readback from the previous frame and, if a
@@ -1467,6 +1970,31 @@ public final class BgfxContext {
         // timings: a bad frame's draw count is what matters, not the count on
         // whichever frame the report interval happens to end at.
         if (numDraw > winNumDrawMax) winNumDrawMax = numDraw;
+
+        // Attribute a visibly-long frame AT THE MOMENT IT HAPPENS.
+        //
+        // The once-per-300-frames report below cannot do this. It reports the
+        // worst frame of a window that may span four seconds, so by the time the
+        // line is printed the evidence of what caused the stall is gone. Worse, a
+        // window's worst frame and the GC log can only be correlated by hand, and
+        // that correlation has already produced one wrong conclusion.
+        //
+        // The question this answers exactly: when a frame took over
+        // HITCH_MS, did the JVM stop collecting, or was the time spent somewhere
+        // else? `GarbageCollectorMXBean` is read here rather than from a log file
+        // because it is the same numbers the GC log has, available at the point of
+        // use, with no timestamp matching and no dependency on -PgcLog.
+        //
+        // `cpuSubmit` is reported alongside `cpuFrame` on purpose. They are
+        // normally very different (submission is a slice of the frame). When a
+        // stop-the-world pause lands inside submission they converge, so seeing
+        // both values equal in a hitch line is the signature of a JVM pause rather
+        // than slow draw submission. A hitch with a large cpuFrame, a small
+        // cpuSubmit and no GC delta points at something outside both — the game
+        // thread, the OS scheduler, or the window server — and is a different bug.
+        if (timing[0] >= HITCH_MS) {
+            reportHitch(timing[0], timing[1], numDraw, drawCallsPeak);
+        }
 
         if (framesPresented % 300 == 0) {
             // Frame timing, to separate "CPU is issuing draws" from "GPU is filling

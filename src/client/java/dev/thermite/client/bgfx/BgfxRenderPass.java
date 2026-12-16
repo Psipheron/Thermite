@@ -145,6 +145,34 @@ public final class BgfxRenderPass implements RenderPass {
     private String packEntry;
 
     /**
+     * Per-pack-entry view + framebuffer, allocated lazily on first sight of the
+     * entry in this pass.
+     *
+     * <p>When {@code packGbufferTarget} is set the constructor picks one view
+     * with the legacy union framebuffer ({@link #view}, {@link #frameBufferHandle}).
+     * That works for entries whose slot-to-colortex mapping matches the union's
+     * ({@code {0, 6, 4, 3, 8}}), but Complementary's water writes slot 1 into
+     * colortex3 and the union puts slot 1 at colortex6 — water's translucent data
+     * then lands in the wrong target and its consumer reads garbage.
+     *
+     * <p>For a pack-substituted draw we therefore switch to a per-entry view
+     * whose framebuffer has the entry's own attachment set. Vanilla draws in the
+     * same pass (an unmapped pipeline called between two pack draws, for
+     * example) keep using the constructor's view — the union framebuffer is
+     * correct for the single-attachment case that vanilla never opts out of.
+     *
+     * <p>Pair value is {@code int[2]}: {bgfxViewId, framebufferHandle}.
+     *
+     * <p>Cleared when the pack-gbuffer textures are recreated
+     * ({@link PackGbuffer#destroy}); the per-entry framebuffers reference those
+     * textures, so a stale entry here would point at freed Metal resources. New
+     * framebuffers are cheap (one {@code bgfx_create_frame_buffer} per new entry)
+     * so no attempt is made to rebuild incrementally.
+     */
+    private final java.util.Map<String, int[]> entryViewByEntry =
+            new java.util.LinkedHashMap<>();
+
+    /**
      * The pipeline most recently passed to {@link #setPipeline}.
      *
      * <p>Kept because a shadow draw needs the <em>same</em> pipeline the camera draw
@@ -181,6 +209,18 @@ public final class BgfxRenderPass implements RenderPass {
      * then would show the last world the player saw.
      */
     private final boolean packGbufferTarget;
+
+    /**
+     * True when this pass's viewport is the render-scaled backbuffer.
+     *
+     * <p>Only such a pass has vanilla's framebuffer-pixel coordinates out of step with
+     * its own viewport: vanilla measures the window, while this pass renders into the
+     * smaller drawable. Every other target — the lightmap, the item atlas, any
+     * offscreen texture — is created at whatever size vanilla asked for, so its
+     * coordinates already match. See the scissor conversion in
+     * {@link #applyStateAndBindings}.
+     */
+    private final boolean scalesWithRenderScale;
 
     /**
      * Uniform blocks set since the last draw, keyed by block name.
@@ -412,6 +452,13 @@ public final class BgfxRenderPass implements RenderPass {
         boolean itemAtlas = isItemAtlasTarget();
         this.flippedTarget = offscreen && FLIP_CLIP_Y
                 && !(itemAtlas && DEBUG_NO_FLIP_ITEM_ATLAS);
+        // Every target that is backbuffer-sized is render-scaled: the presented target
+        // itself and the pack's gbuffer, which is created at the drawable size. An
+        // offscreen target (lightmap, item atlas, post chain) is created at whatever
+        // size vanilla asked for, so its coordinates already agree with its viewport
+        // and must not be touched. See the scissor conversion in
+        // {@code applyStateAndBindings}.
+        this.scalesWithRenderScale = !offscreen;
         if (packGbufferTarget) {
             this.view = BgfxContext.allocView();
             this.frameBufferHandle = PackGbuffer.frameBuffer();
@@ -752,6 +799,23 @@ public final class BgfxRenderPass implements RenderPass {
             program = pack;
             packOverridden = true;
             state = BgfxState.of(pipeline);
+            // A pack program may carry an alpha-test reference value that vanilla
+            // never asks for. The pack's {@code alphaTest.<entry>=GREATER <value>}
+            // line, when present, becomes a bgfx state bit so fragments whose alpha
+            // falls below the value are discarded. Returns 0 for entries the pack did
+            // not configure, so the state mask is byte-for-byte vanilla's in that case.
+            state |= BgfxState.alphaRefBits(
+                    packEntry == null ? null : PackProgramLoader.alphaRefFor(packEntry));
+            // Per-entry view: when this pass is rendering into the pack gbuffer,
+            // every distinct pack entry needs its own view whose framebuffer has
+            // the entry's own attachment set (see {@link #entryViewByEntry}). The
+            // entry's view is created lazily on first sight; subsequent draws in
+            // the same entry reuse it. A pack entry whose framebuffer failed to
+            // build still records its view id so the per-draw path is consistent
+            // (every draw targets the same view, which just has no attachments).
+            if (packGbufferTarget) {
+                entryViewFor(packEntry);
+            }
             return;
         }
         packOverridden = false;
@@ -770,6 +834,87 @@ public final class BgfxRenderPass implements RenderPass {
             return;
         }
         state = BgfxState.of(pipeline);
+    }
+
+    /**
+     * Allocates (lazily) and returns the bgfx view id for a pack entry, building
+     * its dedicated framebuffer on first sight.
+     *
+     * <p>The constructor's {@link #view} carries the union framebuffer, which
+     * works for vanilla draws but routes Complementary's water (slot 1 →
+     * colortex3) into the union's colortex6. Per-entry views solve this by
+     * giving each entry its own framebuffer with the right attachment set.
+     * Vanilla draws in the same pass — any unmapped pipeline called between two
+     * pack draws — keep using the constructor's view, where the union is
+     * correct.
+     *
+     * <p>Why one view <em>per entry</em>, not a mid-pass framebuffer swap on the
+     * constructor's view: bgfx's view state is persistent across submits and is
+     * read by the renderer when the view executes at {@code bgfx_frame}, not at
+     * the moment of {@code bgfx_submit}. A submit only names the view id; the
+     * renderer looks up that view's framebuffer later, so any framebuffer state
+     * set between submits is overwritten by the next set. Two entries with
+     * different attachment sets, interleaved per-draw, need separate views —
+     * one for each framebuffer binding — and submits into those views record
+     * against the right view id.
+     *
+     * <p>{@code entry} null returns the constructor's view id unchanged — the
+     * call site falls through to vanilla's path without an extra branch.
+     *
+     * <p>Lazy because per-entry framebuffers reference the gbuffer textures that
+     * {@link PackGbuffer} destroys on resize or pack reload; rebuilding
+     * incrementally would only matter if a frame's entry set changed mid-frame,
+     * which it cannot.
+     */
+    private int entryViewFor(String entry) {
+        if (entry == null) return view;
+        int[] cached = entryViewByEntry.get(entry);
+        if (cached != null) return cached[0];
+
+        int entryView = BgfxContext.allocView();
+        int entryFb = PackGbuffer.entryFrameBuffer(entry);
+        if (entryFb == BgfxNative.INVALID_HANDLE) {
+            // Malformed sidecar or unallocated colortex. Fall back to the union FB
+            // on the constructor's view so the entry's draws still land in
+            // colortex0..8 rather than being lost.
+            LOG.warn("pack entry '{}' has no per-entry framebuffer; routing "
+                            + "to the union gbuffer (slot 1 will land in colortex6)",
+                    entry);
+            entryView = view;
+            entryFb = PackGbuffer.frameBuffer();
+        } else {
+            // Persistent per-view state. bgfx executes views in ascending id and
+            // reads the framebuffer at that point; setting it here once means
+            // every submit into this view id draws against this framebuffer.
+            //
+            // setViewClear is BGFX_CLEAR_NONE here: the entry's depth attachment
+            // is shared with the union gbuffer (the union FB has depthtex0), and
+            // only the constructor's view (the union pass) performs the actual
+            // depth clear. A per-entry depth clear would clear it twice if more
+            // than one entry touched depth, and stale colour would be cleared by
+            // whichever entry runs first (often gbuffers_skybasic, which only
+            // touches slot 0). The depthtex0 lifecycle is owned by the union
+            // framebuffer; the per-entry colour attachments live in their own
+            // framebuffer and are overwritten by the entry's own draws. Vanilla's
+            // single-attachment passes (sky, celestial) carry no clear anyway.
+            BgfxNative.setViewFrameBuffer(entryView, entryFb);
+            BgfxNative.setViewRect(entryView, 0, 0, targetWidth, targetHeight);
+            BgfxNative.setViewMode(entryView, BgfxNative.VIEW_MODE_SEQUENTIAL);
+            // setViewClear with flags=0 is CLEAR_NONE: bgfx will not clear colour
+            // or depth when this view runs. The depth attachment is shared with
+            // the union gbuffer, and only the constructor's view performs the
+            // depth clear (via claimGbufferClear); per-entry colour attachments
+            // are overwritten by the entry's own draws anyway.
+            BgfxNative.setViewClear(entryView, 0, 0, 1.0f, 0);
+            LOG.info("pack entry framebuffer ready for '{}': DRAWBUFFERS={} "
+                            + "-> view={} fb=0x{}",
+                    entry,
+                    PackProgramLoader.drawbuffersFor(entry),
+                    entryView,
+                    Integer.toHexString(entryFb));
+        }
+        entryViewByEntry.put(entry, new int[]{entryView, entryFb});
+        return entryView;
     }
 
     /**
@@ -1138,12 +1283,18 @@ public final class BgfxRenderPass implements RenderPass {
                 if (tex.length() > 0) tex.append(", ");
                 tex.append(e.getKey()).append('=').append(labelOf(e.getValue()));
             }
+            int submitView = submitView();
             trace.add("drawIndexed idx=" + indexCount + " first=" + firstIndex
                     + " base=" + baseVertex + " prog=" + program.handle()
                     + " tex={" + tex + "}"
                     + " blocks=" + pendingUniformBlocks.keySet()
                     + " state=0x" + Long.toHexString(state)
-                    + " view=" + view + " fb=0x" + Integer.toHexString(frameBufferHandle)
+                    + " view=" + submitView + " fb=0x"
+                    + Integer.toHexString(submitView == view
+                            ? frameBufferHandle
+                            : (entryViewByEntry.containsKey(packEntry)
+                                    ? entryViewByEntry.get(packEntry)[1]
+                                    : frameBufferHandle))
                     + " depth=" + (depthAttachment != null
                             ? depthAttachment.texture().getLabel() : "null")
                     + " scissor=" + (scissorX < 0 ? "off" : scissorX + "," + scissorY
@@ -1336,7 +1487,32 @@ public final class BgfxRenderPass implements RenderPass {
         // coordinates. So vanilla's y is already a top-origin offset there, and
         // applying the mirror would put the clip at the wrong end.
         if (scissorX >= 0 && !DEBUG_NO_SCISSOR) {
-            int top = flippedTarget ? scissorY : targetHeight - scissorY - scissorH;
+            // Vanilla measures in the window's framebuffer pixels; the viewport this
+            // draw goes into is the (possibly smaller) render-scaled drawable. At 100%
+            // these are the same number and the arithmetic below is a no-op; at any
+            // other scale an unscaled scissor would clip the wrong rectangle — the
+            // visible symptom is GUI icons and text cut off toward one corner, with
+            // the offset growing toward the far edge.
+            //
+            // The scale is derived from the pass's own target rather than read from the
+            // config, so a pass that legitimately renders at native size (an offscreen
+            // target that is not the backbuffer) is unaffected.
+            int sx = scissorX;
+            int sy = scissorY;
+            int sw = scissorW;
+            int sh = scissorH;
+            int nativeW = BgfxContext.nativeWidth();
+            int nativeH = BgfxContext.nativeHeight();
+            if (scalesWithRenderScale && nativeW > 0 && targetWidth != nativeW) {
+                sx = scaleCoord(scissorX, targetWidth, nativeW);
+                sy = scaleCoord(scissorY, targetHeight, nativeH);
+                // Width/height are measured as a span, so they scale by the same ratio
+                // but must round to at least one pixel: a 1-pixel scissor that rounds
+                // to zero becomes an empty or full-target clip, both wrong.
+                sw = Math.max(1, scaleCoord(scissorW, targetWidth, nativeW));
+                sh = Math.max(1, scaleCoord(scissorH, targetHeight, nativeH));
+            }
+            int top = flippedTarget ? sy : targetHeight - sy - sh;
             // Diagnostic for the item-atlas fill. Vanilla's scissor is always
             // bottom-left origin (it is passed to glScissor), and the item renderer
             // additionally pre-converts its top-down allocation rect by calling
@@ -1347,15 +1523,15 @@ public final class BgfxRenderPass implements RenderPass {
             // a mismatch between where the scissor lands and where the atlas metadata
             // says the icon is, is invisible in the image and is the whole bug.
             if (DEBUG_ITEMS_TRACE && isItemAtlasTarget()) {
-                recordItemAtlasRow(top, scissorH);
+                recordItemAtlasRow(top, sh);
                 if (ITEMS_SCISSOR_REPORTED.incrementAndGet() <= 4) {
                     LOG.info("item-atlas scissor raw=({},{} {}x{}) flipped={} targetH={} "
                                     + "-> topOriginY={} storageRows=[{},{})",
-                            scissorX, scissorY, scissorW, scissorH, flippedTarget,
-                            targetHeight, top, top, top + scissorH);
+                            sx, sy, sw, sh, flippedTarget,
+                            targetHeight, top, top, top + sh);
                 }
             }
-            BgfxNative.setScissor(scissorX, top, scissorW, scissorH);
+            BgfxNative.setScissor(sx, top, sw, sh);
         }
 
         warnOnceDepthMissing();
@@ -2319,9 +2495,16 @@ public final class BgfxRenderPass implements RenderPass {
         // before the frame ends, which is the only place they need to be set.
         //
         // At 686 draws a frame that was 2058 redundant foreign calls per frame for
-        // state that never changed between them. bgfx snapshots the state into the
-        // draw record at submit, and the view's framebuffer/rect/mode are read when
-        // the view runs, so nothing is lost by hoisting them.
+        // state that never changed between them. bgfx snapshots the per-draw state
+        // (programs, uniforms, vertex/index buffers, scissor) into the draw record
+        // at submit, but the view's framebuffer/rect/mode are read when the view
+        // runs — so nothing is lost by hoisting them.
+        //
+        // Per-entry views are configured exactly the same way: their framebuffer,
+        // rect, mode and clear are set once in {@link #entryViewFor} on first sight
+        // of the entry. {@link #submitView} picks the right view id for each draw
+        // (the constructor's view for vanilla draws in a pack-gbuffer pass, the
+        // entry's own view for pack-substituted draws).
         //
         // BGFX_DISCARD_ALL is load-bearing: bgfx only clears its per-draw uniform
         // set (and bindings, streams) when the submit flags include
@@ -2330,7 +2513,8 @@ public final class BgfxRenderPass implements RenderPass {
         // bgfx_set_texture for the same sampler trips "Uniform X was already set
         // for this draw call". Every field is re-bound per draw here, so discarding
         // all of it after the submit is exactly right.
-        BgfxNative.submit(view, program.handle(), 0, DISCARD_ALL);
+        int submitView = submitView();
+        BgfxNative.submit(submitView, program.handle(), 0, DISCARD_ALL);
 
         // A draw actually reached the pack's colour target, so this frame has a
         // world image to present. Recorded here rather than in the constructor
@@ -2340,6 +2524,24 @@ public final class BgfxRenderPass implements RenderPass {
         if (packGbufferTarget) {
             BgfxContext.noteWorldDraw();
         }
+    }
+
+    /**
+     * The bgfx view id a draw should be submitted against.
+     *
+     * <p>For pack-substituted draws in a pack-gbuffer pass this is the entry's own
+     * view id (allocated in {@link #entryViewFor}), so the renderer reads that
+     * view's framebuffer binding — its own per-entry attachment set — when the
+     * view runs. Vanilla draws in the same pass, and draws in any non-pack pass,
+     * return the constructor's view unchanged, where the union framebuffer is
+     * what they want.
+     */
+    private int submitView() {
+        if (packOverridden && packEntry != null) {
+            int[] entryView = entryViewByEntry.get(packEntry);
+            if (entryView != null) return entryView[0];
+        }
+        return view;
     }
 
     // ---------------------------------------------------------------- shadow pass
@@ -2817,6 +3019,24 @@ public final class BgfxRenderPass implements RenderPass {
         int g = (argb >>> 8) & 0xff;
         int b = argb & 0xff;
         return (r << 24) | (g << 16) | (b << 8) | a;
+    }
+
+    /**
+     * Converts one coordinate from native framebuffer pixels to drawable pixels.
+     *
+     * <p>Rounding is deliberately round-half-up rather than truncating. Truncation
+     * biases every rect toward the origin, so a scissor's far edge lands one pixel
+     * short at each scaling step and the cumulative error is visible as a thin strip
+     * of the neighbouring content along the bottom/right of a clipped region.
+     *
+     * @param value      coordinate in native pixels
+     * @param targetSize the drawable dimension this pass renders into
+     * @param nativeSize the window's dimension in pixels
+     */
+    private static int scaleCoord(int value, int targetSize, int nativeSize) {
+        if (nativeSize <= 0) return value;
+        // Rounded division without going through double: (v * t + n/2) / n.
+        return (value * targetSize + nativeSize / 2) / nativeSize;
     }
 
     public boolean isClosed() {

@@ -401,29 +401,45 @@ public final class BgfxCommandEncoder implements CommandEncoder {
         long offset = slice.offset();
         long length = slice.length();
 
-        // Staging may have been released after an earlier upload; re-acquire it.
-        // Chunk geometry is written once and its CPU copy dropped to keep heap
-        // from scaling with section count, but a section can be rebuilt, which
-        // arrives here again.
-        if (!buffer.prepareWrite()) {
-            throw new IllegalStateException(
-                    "buffer '" + buffer + "' cannot provide CPU storage for writeToBuffer");
-        }
-        if (data.remaining() > length) {
-            throw new IllegalArgumentException(
-                    "write of " + data.remaining() + " exceeds slice length " + length);
-        }
-        ByteBuffer dst = buffer.staging.duplicate();
-        dst.position((int) offset);
-        dst.put(data.duplicate());
+        // Per-section upload timing: vanilla calls this once for every chunk
+        // section whose mesh has just compiled on a worker thread, so the
+        // wall-time here is a direct reading of the per-section cost the hitch
+        // probe was designed to surface. Cheap: two nanoTime + an increment,
+        // all guarded by the same -Ptiming flag as the wider region timer.
+        //
+        // try/finally so a throw from prepareWrite() or the put() is still
+        // attributed: otherwise a failed upload would silently drop the
+        // measurement, which is exactly the kind of stall that would not get
+        // logged.
+        boolean t0Active = BgfxContext.timingUploadNanos() != 0L;
+        long t0 = t0Active ? System.nanoTime() : 0L;
+        try {
+            // Staging may have been released after an earlier upload; re-acquire it.
+            // Chunk geometry is written once and its CPU copy dropped to keep heap
+            // from scaling with section count, but a section can be rebuilt, which
+            // arrives here again.
+            if (!buffer.prepareWrite()) {
+                throw new IllegalStateException(
+                        "buffer '" + buffer + "' cannot provide CPU storage for writeToBuffer");
+            }
+            if (data.remaining() > length) {
+                throw new IllegalArgumentException(
+                        "write of " + data.remaining() + " exceeds slice length " + length);
+            }
+            ByteBuffer dst = buffer.staging.duplicate();
+            dst.position((int) offset);
+            dst.put(data.duplicate());
 
-        // The bgfx handle was built from a snapshot of `staging`, and this build
-        // exports no bgfx_update_buffer, so the only way to get the new contents
-        // onto the GPU is to rebuild the buffer at the next bind. Without this the
-        // handle keeps the bytes it was first uploaded with — for a uniform
-        // buffer that is its zero-filled allocation, so every uniform written
-        // after the first upload reads as zero.
-        buffer.invalidate();
+            // The bgfx handle was built from a snapshot of `staging`, and this build
+            // exports no bgfx_update_buffer, so the only way to get the new contents
+            // onto the GPU is to rebuild the buffer at the next bind. Without this the
+            // handle keeps the bytes it was first uploaded with — for a uniform
+            // buffer that is its zero-filled allocation, so every uniform written
+            // after the first upload reads as zero.
+            buffer.invalidate();
+        } finally {
+            if (t0Active) BgfxContext.recordSectionUpload(System.nanoTime() - t0, length);
+        }
     }
 
     @Override

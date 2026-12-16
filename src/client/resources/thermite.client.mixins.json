@@ -5,6 +5,7 @@
 	"client": [
 		"FlipFrameMixin",
 		"FpsOverlayMixin",
+		"RenderLevelMixin",
 		"RenderSystemAccessor",
 		"RenderSystemMixin",
 		"VideoSettingsRedirectMixin",

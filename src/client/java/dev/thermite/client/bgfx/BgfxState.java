@@ -22,6 +22,40 @@ final class BgfxState {
 
     private static final Logger LOG = LoggerFactory.getLogger("thermite/state");
 
+    /**
+     * bgfx's ALPHA_REF state bit: a 16-bit reference value at bits 8..23 of the
+     * 64-bit state mask.
+     *
+     * <p>bgfx's own helper is {@code BGFX_STATE_ALPHA_REF(_ref)} =
+     * {@code ((uint64_t)_ref << 8)}, which casts the uint16 up to a uint64 before
+     * shifting. The value the pack ships is a normalised float in [0, 1]; the
+     * runtime multiplies by 255 first to fit it in the uint16 field.
+     *
+     * <p>Field is only set when the pack's {@code alphaTest.<entry>=GREATER <value>}
+     * line lists the entry. A pack-substituted pipeline without that line gets no
+     * ALPHA_REF bit, which is identical to vanilla's behaviour.
+     */
+    static final long ALPHA_REF_BITS = 0x000000000000ff00L;
+
+    /**
+     * The state bits for an alpha-test reference value, or 0 for null.
+     *
+     * <p>bgfx applies a discard when a fragment's alpha is below the reference. The
+     * reference is uint16, so a value in [0, 1] scales by 255 and saturates. The
+     * returned mask is the OR of the {@code BGFX_STATE_ALPHA_REF} bit field and the
+     * value shifted to its slot, or 0 for null so the caller can OR unconditionally.
+     *
+     * <p>Returns 0 for null. Returns 0 for a value that would round to zero (a
+     * pack-supplied 0.0 reference never matches anything). Caps the value at the
+     * uint16 ceiling so a malformed sidecar with a value {@code >= 1} cannot
+     * overflow the bit field.
+     */
+    static long alphaRefBits(Float ref) {
+        if (ref == null) return 0L;
+        int v = Math.min(255, Math.max(0, (int) Math.round(ref * 255.0f)));
+        return ALPHA_REF_BITS | ((long) v << 8);
+    }
+
     /** Pipelines whose state has been traced, so the topology log prints once each. */
     private static final java.util.Set<String> loggedModes = new java.util.HashSet<>();
 

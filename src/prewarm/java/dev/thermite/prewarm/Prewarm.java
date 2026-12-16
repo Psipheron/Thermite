@@ -119,6 +119,17 @@ public final class Prewarm {
     private final int threads;
 
     /**
+     * Per-entry alpha-test reference values, populated by {@link #run} when the
+     * source is a pack. {@code null} for vanilla, where the sidecar is never
+     * written.
+     *
+     * <p>The map is populated before any worker thread runs and read only inside
+     * {@link #compileJob}, so a single instance field is enough — prewarm is
+     * single-threaded against its own state once the executor is started.
+     */
+    private Map<String, Float> alphaRefByEntry;
+
+    /**
      * The client jar, when the source is one. Only the post-effect scan needs it:
      * post effects are declared by {@code assets/<ns>/post_effect/*.json}, which
      * lives beside the shaders rather than in them, so {@link ShaderSource} — which
@@ -181,6 +192,20 @@ public final class Prewarm {
             postEffects = addPostEffectJobs(jobs);
         }
         jobs.remove(""); // pipelines may omit a stage
+
+        // Per-entry alpha-test reference values, parsed once from the pack's
+        // {@code shaders.properties}. The runtime reads them back from the
+        // {@code .alphabin} sidecar written by {@link #compileJob}; this field
+        // is populated here so the worker threads only ever read a stable value.
+        //
+        // Every line shipped by Complementary 5.10.1 has the form
+        // {@code alphaTest.<entry>=GREATER 0.0001} or {@code =GREATER 0.004};
+        // the compare op is always {@code GREATER} and the value is in [0, 1]. A
+        // real pack with a different compare would need the sidecar to carry one
+        // more byte; that's not wired here.
+        alphaRefByEntry = source instanceof PackSource pack
+                ? parseAlphaTest(pack)
+                : Map.of();
 
         Map<String, String> includes = source.includes();
         Files.createDirectories(outputDir);
@@ -297,6 +322,37 @@ public final class Prewarm {
                         renderLayout(prepped));
                 Files.write(out.resolveSibling(out.getFileName() + ".layoutbin"),
                         renderLayoutBin(prepped, result.source()));
+                // Alpha-test sidecar. Written when the entry has a configured
+                // alphaTest.* line; absence is the normal case and the runtime
+                // falls through to its no-alpha-test path. One file per stage
+                // because the cache key is per stage, but the value is the same
+                // for both stages of one entry.
+                String entryBase = job.asset().contains("/")
+                        ? job.asset().substring(job.asset().lastIndexOf('/') + 1)
+                        : job.asset();
+                Float ref = alphaRefByEntry.get(entryBase);
+                if (ref != null) {
+                    Files.write(out.resolveSibling(out.getFileName() + ".alphabin"),
+                            renderAlphaBin(ref));
+                }
+                // Draw-buffers sidecar. Lists the colortex numbers the compiled
+                // program writes, in slot order. The runtime uses this to build
+                // the per-attachment-order framebuffer (water writes colortex3 in
+                // slot 1, terrain writes colortex6 in slot 1, the union attachment
+                // map is wrong for both). Absence means the program writes one
+                // attachment (slot 0, colortex0), which is the default.
+                //
+                // The comment lives in #include'd files (Complementary keeps each
+                // entry's DRAWBUFFERS variant in program/<entry>.glsl, while the
+                // entry .fsh just says '#include "/program/<entry>.glsl"'). The
+                // raw pre-transpile GLSL therefore never has the comment in it,
+                // so the scan runs over the flattened source produced by
+                // GlslPrep, which is what the program actually compiles from.
+                String drawbuffers = resolvedDrawbuffers(prepped.source());
+                if (drawbuffers != null) {
+                    Files.writeString(out.resolveSibling(out.getFileName() + ".drawbin"),
+                            drawbuffers);
+                }
                 if (metal == null && backend == ShaderCompiler.Backend.MSL) {
                     // bgfx compiles MSL on its own render thread, so a shader that
                     // fails to compile aborts the whole client with a BGFX FATAL
@@ -343,6 +399,77 @@ public final class Prewarm {
                     m.block() + "." + m.name(), m.type(), m.offset(), m.size()));
         }
         return sb.toString();
+    }
+
+    /**
+     * Parses {@code shaders.properties} for {@code alphaTest.<entry>=GREATER <value>}
+     * lines and returns the per-entry reference value, in [0, 1].
+     *
+     * <p>The file is a Java {@code .properties} file (whitespace-separated key/value,
+     * backslash line continuations, no JSON). The pack's lines we care about look
+     * like
+     *
+     * <pre>
+     *     alphaTest.gbuffers_weather = GREATER 0.0001
+     * </pre>
+     *
+     * <p>Every line shipped by Complementary 5.10.1 has the compare op {@code GREATER}.
+     * A pack with a different compare op would need the sidecar to encode it; that's
+     * a follow-up, not the current case.
+     *
+     * <p>Lines whose entry name is not a current pack entry are kept in the map; the
+     * runtime ignores them. Lines that don't parse (wrong number of fields, missing
+     * value) are silently dropped so a malformed line never blocks a build.
+     */
+    private static Map<String, Float> parseAlphaTest(PackSource pack) throws IOException {
+        Path props = pack.propertiesPath();
+        if (props == null) return Map.of();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^\\s*alphaTest\\.([A-Za-z0-9_]+)\\s*=\\s*(\\w+)\\s+([0-9]*\\.?[0-9]+)\\s*$")
+                .matcher("");
+        Map<String, Float> out = new LinkedHashMap<>();
+        try (java.util.stream.Stream<String> lines = Files.lines(props, StandardCharsets.UTF_8)) {
+            for (String line : (Iterable<String>) lines::iterator) {
+                m.reset(line);
+                if (m.find()) {
+                    String entry = m.group(1);
+                    String op = m.group(2);
+                    if (!"GREATER".equalsIgnoreCase(op)) continue;
+                    try {
+                        out.put(entry, Float.parseFloat(m.group(3)));
+                    } catch (NumberFormatException ignored) { }
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Binary form of an alpha-test reference value, for the runtime.
+     *
+     * <p>Format (little-endian):
+     *
+     * <pre>
+     *   u8  compare  0 = GREATER (the only op encoded today)
+     *   u8  _pad
+     *   u16 _pad
+     *   f32 ref      the value the shader samples the alpha test against
+     * </pre>
+     *
+     * <p>Total 8 bytes, the alignment a uniform slot can carry. The runtime multiplies
+     * the reference value by 255 and packs the result into bgfx's
+     * {@code BGFX_STATE_ALPHA_REF(ref)} state bit, which is a 16-bit field at bits 8..23
+     * of the 64-bit state mask ({@code defines.h}, the {@code BGFX_STATE_ALPHA_REF} macro
+     * shifts a uint16 left by 8).
+     */
+    private static byte[] renderAlphaBin(float ref) {
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(8)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.put((byte) 0);   // compare: 0 = GREATER
+        b.put((byte) 0);
+        b.putShort((short) 0);
+        b.putFloat(ref);
+        return b.array();
     }
 
     /**
@@ -495,6 +622,58 @@ public final class Prewarm {
 
     private static int alignUp(int v, int a) {
         return (v + a - 1) / a * a;
+    }
+
+    /**
+     * Picks the right {@code /* DRAWBUFFERS:N *\/} comment from the post-transpile
+     * GLSL and returns the digit string {@code N}, which is the slot order this
+     * program writes.
+     *
+     * <p>The pack author emits one or more of these comments — one for each
+     * program variant they want selectable by GL state (compatibility profile
+     * lets the driver pick the active one). The runtime has to pick the same one
+     * the OpenGL driver would, which is the comment whose digit-string length
+     * matches the count the program actually writes. Concretely:
+     *
+     * <ul>
+     *   <li>If the program has one {@code gl_FragData[]} write, it matches
+     *       {@code DRAWBUFFERS:0} (length 1).</li>
+     *   <li>If it has two, it matches {@code DRAWBUFFERS:01} (length 2), not
+     *       {@code DRAWBUFFERS:012} (length 3).</li>
+     * </ul>
+     *
+     * <p>vanilla's resolver is the same: {@code DrawBuffers.loadDrawBuffers}
+     * picks the last comment whose length equals the program slot count, which is
+     * how {@code DRAWBUFFERS:01}, {@code DRAWBUFFERS:012}, and
+     * {@code DRAWBUFFERS:0123} all coexist in one source file (water, terrain,
+     * gbuffers_terrain_ext, etc.).
+     *
+     * <p>This helper does not have the program slot count to compare against —
+     * the SPV/MSL is the only authoritative count, and we are scanning GLSL
+     * before that — so it returns the comment's digit string. The runtime reads
+     * it back and picks the actual attachments by index, so an entry that
+     * declares a single variant writes one attachment by default (no sidecar).
+     *
+     * <p>Returns {@code null} when no comment is present, which is the right
+     * answer for vanilla and for any pack program that only ever writes one
+     * attachment — the runtime then defaults to {@code colortex0} and skips the
+     * per-attachment framebuffer cache entirely.
+     *
+     * <p>If multiple comments match, the last one wins, matching vanilla.
+     */
+    private static String resolvedDrawbuffers(String glsl) {
+        // The GLSL spec only allows integer constants here; allowing longer digit
+        // runs than 8 would be a malformed pack. Cap at 8 because the runtime
+        // presently only allocates up to {@code colortex7} and the cache is
+        // indexed by that N. Anything larger is dropped, which is the safe
+        // failure: the comment is ignored and the program runs with one
+        // attachment, same as no comment at all.
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("/\\*\\s*DRAWBUFFERS:([0-9]{1,8})\\s*\\*/")
+                .matcher(glsl);
+        String last = null;
+        while (m.find()) last = m.group(1);
+        return last;
     }
 
     /**

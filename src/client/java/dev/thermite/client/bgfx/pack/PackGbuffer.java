@@ -292,6 +292,123 @@ public final class PackGbuffer {
         return frameBuffer;
     }
 
+    /**
+     * The framebuffer the named entry's draws should land in, or
+     * {@code INVALID_HANDLE} when none can be built.
+     *
+     * <h2>Why per-entry, not the union</h2>
+     *
+     * <p>{@link #frameBuffer} covers every output slot any gbuffer stage could
+     * write, with attachment order {@code {0, 6, 4, 3, 8}}. That works when every
+     * stage happens to agree on which {@code colortex} number sits at which slot,
+     * but Complementary's stages do not — terrain's slot 1 is colortex6 while
+     * water's slot 1 is colortex3. Routing water through the union framebuffer
+     * silently rewrites its slot 1 into terrain's colortex6 target, and the pack's
+     * own colortex3 consumer then reads the previous frame's value (or zero, on
+     * the first frame after a resize). The visible result is missing translucent
+     * data on water and hand; the cause is a positional attachment map that
+     * cannot serve both.
+     *
+     * <p>This method builds one framebuffer per entry, with attachments at exactly
+     * the colortex numbers the entry's DRAWBUFFERS comment names, in slot order.
+     * The same texture handles back the same colortex numbers, so the attachments
+     * alias across entries (colortex0 is shared), but each entry's <em>slot
+     * index</em> is its own — slot 1 means "the entry's second attachment",
+     * regardless of which colortex that is.
+     *
+     * <h2>Why the cache is static</h2>
+     *
+     * <p>A framebuffer is a device object, so the same entry queried twice
+     * returns the same handle. The map is cleared by {@link #destroy} when the
+     * backbuffer resizes: the textures it references are recreated at that point,
+     * and the framebuffer built against the old handles is invalid. A new build
+     * is cheap (one {@code bgfx_create_frame_buffer} call) so no attempt is made
+     * to invalidate surgically.
+     *
+     * <h2>Failure modes</h2>
+     *
+     * <ul>
+     *   <li>{@code entry} has no {@code .drawbin} sidecar — returns the legacy
+     *       union framebuffer, which is correct for the common "one attachment"
+     *       case (slot 0 is colortex0).</li>
+     *   <li>sidecar names a {@code colortex} number this renderer does not
+     *       allocate (e.g. colortex 9) — returns {@code INVALID_HANDLE} so the
+     *       caller falls through to its no-op path and the draw is skipped rather
+     *       than pointed at an unbound texture.</li>
+     *   <li>sidecar is empty — treated identically to absent: defaults to a
+     *       single-attach framebuffer.</li>
+     * </ul>
+     */
+    public static int entryFrameBuffer(String entry) {
+        if (!created) return BgfxNative.INVALID_HANDLE;
+        if (entry == null) return frameBuffer;
+
+        // Cache hit. Keyed on the entry alone: a single entry always wants the
+        // same attachment set, and the cache lifetime equals the texture lifetime
+        // (both cleared in destroy()).
+        int[] cached = entryFrameBuffers.get(entry);
+        if (cached != null) return cached[0];
+
+        String draw = PackProgramLoader.drawbuffersFor(entry);
+        if (draw == null || draw.isEmpty()) {
+            // No DRAWBUFFERS comment in the entry: assume a single attachment at
+            // slot 0. The pack author's typical "write once" entry looks like
+            // this, and the union framebuffer is exact for it.
+            return frameBuffer;
+        }
+
+        // Decode the digit string into one attachment per slot. Each digit is a
+        // colortex number; the position in the string is the slot index. A
+        // duplicate number ("0364" never does this, but a future pack might) is
+        // allowed by GLSL and rejected by Metal — checked here so the failure is
+        // loud rather than a runtime abort.
+        int slots = draw.length();
+        int[] targets = new int[slots];
+        java.util.Set<Integer> seen = new java.util.HashSet<>(slots);
+        for (int i = 0; i < slots; i++) {
+            int n = draw.charAt(i) - '0';
+            if (n < 0 || n > 9 || !seen.add(n)) {
+                LOG.error("pack entry '{}' has malformed DRAWBUFFERS: '{}' "
+                                + "(slot {} -> colortex{}, duplicate or non-digit)",
+                        entry, draw, i, n);
+                return BgfxNative.INVALID_HANDLE;
+            }
+            int tex = textureForColortex(n);
+            if (tex == BgfxNative.INVALID_HANDLE) {
+                // colortex not allocated. Likely a pack program that writes a
+                // number this renderer never grew (e.g. colortex9), or one that
+                // the loader couldn't resolve.
+                LOG.error("pack entry '{}' DRAWBUFFERS: '{}' references colortex{}, "
+                                + "which is not allocated; the entry's draws will be skipped",
+                        entry, draw, n);
+                return BgfxNative.INVALID_HANDLE;
+            }
+            targets[i] = tex;
+        }
+
+        int fb = BgfxNative.createFrameBufferMrt(targets, depth, null);
+        if (fb == BgfxNative.INVALID_HANDLE) {
+            LOG.error("pack entry '{}' DRAWBUFFERS: '{}' could not be built into a "
+                            + "{}x{} framebuffer with {} attachments",
+                    entry, draw, width, height, slots);
+            return BgfxNative.INVALID_HANDLE;
+        }
+        entryFrameBuffers.put(entry, new int[]{fb});
+        LOG.info("pack entry framebuffer ready for '{}': DRAWBUFFERS={} -> fb=0x{}",
+                entry, draw, Integer.toHexString(fb));
+        return fb;
+    }
+
+    /**
+     * Per-entry framebuffers keyed on entry name, with the same lifetime as the
+     * textures they reference.
+     *
+     * <p>Linked so a startup log walks them in the order they were first drawn;
+     * the order is not significant for correctness.
+     */
+    private static final java.util.Map<String, int[]> entryFrameBuffers =
+            new java.util.LinkedHashMap<>();
+
     public static int depthTexture() {
         return depth;
     }
@@ -683,6 +800,14 @@ public final class PackGbuffer {
             BgfxNative.destroyFrameBuffer(frameBuffer);
             frameBuffer = BgfxNative.INVALID_HANDLE;
         }
+
+        // Per-entry framebuffers reference the textures freed below. Destroy them
+        // first or the new entryFrameBuffer() call after a resize would hand out
+        // a stale handle.
+        for (int[] fb : entryFrameBuffers.values()) {
+            if (fb[0] != BgfxNative.INVALID_HANDLE) BgfxNative.destroyFrameBuffer(fb[0]);
+        }
+        entryFrameBuffers.clear();
 
         // Generation 0 of a gbuffer output is the gbuffer's own attachment, not a
         // separate allocation — see postGeneration. Destroying it twice hands Metal

@@ -147,6 +147,24 @@ final class PackSource implements ShaderSource {
         return Files.isRegularFile(entryFile(asset, vertex));
     }
 
+    /**
+     * The pack's {@code shaders.properties}, when present.
+     *
+     * <p>{@code shaders.properties} sits in the {@code shaders/} directory and
+     * carries per-entry keys the runtime reads — most importantly
+     * {@code alphaTest.<entry>=GREATER <value>}, which translates to bgfx's
+     * {@code BGFX_STATE_ALPHA_REF} state bit. The file is not on the runtime
+     * classpath (only the compiled artifacts ship in the jar), so the value has
+     * to be carried through prewarm into a separate sidecar file the runtime can
+     * load alongside {@code .layoutbin}. Returns null when the file is absent; a
+     * missing file is the normal case for any pack that does not use per-entry
+     * alpha testing.
+     */
+    Path propertiesPath() {
+        Path p = shadersDir.resolve("shaders.properties");
+        return Files.isRegularFile(p) ? p : null;
+    }
+
     @Override
     public String load(String asset, boolean vertex) throws IOException {
         Path file = entryFile(asset, vertex);

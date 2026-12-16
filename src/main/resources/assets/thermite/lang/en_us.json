@@ -23,5 +23,7 @@
 	"thermite.video.shadowDistance": "Shadow Distance",
 	"thermite.video.shadowDistance.tip": "How far shadows are cast, in blocks.\nShould match the shader pack's own shadow distance.",
 	"thermite.video.fps": "FPS Counter",
-	"thermite.video.fps.tip": "Show the frame rate in the corner of the screen."
+	"thermite.video.fps.tip": "Show the frame rate in the corner of the screen.",
+	"thermite.video.renderScale": "Render Scale",
+	"thermite.video.renderScale.tip": "The fraction of the window's native resolution the GPU actually rasterises.\nThe picture is still presented at full size: the renderer draws smaller and the display stretches it back up, so the screen resolution does not change, only how many pixels were shaded to fill it.\nThe stretch is nearest-neighbour, so below 100% the image looks blocky rather than soft - text and edges become visibly pixelated.\nThe biggest single lever on a 4K display, where shading pixels dominates frame time.\nApplies immediately."
 }

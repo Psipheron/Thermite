@@ -367,6 +367,100 @@ tasks.matching { it.name == 'runClient' }.configureEach {
 		// to start ("Error opening log file ... No such file or directory").
 		jvmArgs "-Xlog:gc*:file=${layout.buildDirectory.get().asFile.absolutePath}/gc.log:time,uptime,level,tags"
 	}
+	// Native-memory diagnostics: -PmemDiag
+	//
+	// Answers the question the GC log structurally cannot. A GC log covers only
+	// the Java heap; a process reporting 4-5 GB of RSS against a 2 GB `-Xmx` is
+	// mostly NOT heap, and the categories that make up the rest — direct buffers,
+	// thread stacks, GC metadata, code cache, and bgfx/Metal's own allocations —
+	// are invisible to it. NMT breaks RSS down per category, so "which of these is
+	// the 2 GB" stops being arithmetic over log lines.
+	//
+	// `summary` rather than `detail`: detail tracks every call site, costs a large
+	// amount of throughput, and changes the very timings being measured. Summary is
+	// cheap enough to leave on for a full play session.
+	//
+	// Read the result WHILE THE CLIENT IS RUNNING (or during its shutdown hook):
+	//
+	//   jcmd <pid> VM.native_memory summary
+	//
+	// The pid is printed on the first line of the run log. Categories to compare:
+	// "Java Heap" (should be <= Xmx), "Class", "Thread", "Code", "GC", and — the one
+	// that matters here — "Other"/"Internal", which is where direct ByteBuffers and
+	// the graphics driver's own allocations surface. Anything large in "Other" that
+	// does not fall back after a resize or a world unload is the leak.
+	//
+	// `-XX:MaxDirectMemorySize` is pinned deliberately rather than left at its
+	// default (which is the value of -Xmx). Left implicit, exhausting direct memory
+	// either throws `OutOfMemoryError: Direct buffer memory` or silently triggers
+	// repeated full GCs trying to reclaim it, and the second reads as a multi-second
+	// freeze with NOTHING in the GC log to explain it. Pinning it makes the failure
+	// loud and localises it to one category in the NMT report.
+	if (project.hasProperty('memDiag')) {
+		// `PrintNMTStatistics` is a *diagnostic* flag, so it is rejected outright
+		// without the unlock: "VM option 'PrintNMTStatistics' is diagnostic and
+		// must be enabled via -XX:+UnlockDiagnosticVMOptions". Measured on the JBR
+		// 21 the client runs on, omitting this does not degrade the diagnostic, it
+		// kills the JVM before main with "Could not create the Java Virtual
+		// Machine" — an `-PmemDiag` run that never starts. Order matters too: the
+		// unlock has to precede the flag it enables.
+		jvmArgs '-XX:+UnlockDiagnosticVMOptions'
+		jvmArgs '-XX:NativeMemoryTracking=summary'
+		// Dumps the NMT summary to stdout at JVM exit. Without this, reading the
+		// report needs `jcmd <pid> VM.native_memory summary` against the LIVE
+		// process — and that attach fails with "state is not ready to participate
+		// in attach handshake" when the client is launched under a JDK whose
+		// attach mechanism differs from the one `jcmd` came from (the client runs
+		// on the Gradle-provisioned JBR 21, while `jcmd` on PATH is typically the
+		// machine JDK). Printing at exit sidesteps version skew entirely; the
+		// numbers are taken at quit, which is exactly when "was anything still
+		// holding memory" is the interesting question.
+		jvmArgs '-XX:+PrintNMTStatistics'
+		def direct = project.findProperty('maxDirectMemory') ?: '1G'
+		jvmArgs "-XX:MaxDirectMemorySize=${direct}"
+		// Heap headroom. The measured live set oscillates 1.3-1.9 GB against a 2 GB
+		// cap, which leaves G1 no room to collect young generations cheaply and
+		// escalates to full-heap collections that stall 40-100 ms. This is a
+		// mitigation, not a fix, but with the NMT report alongside it the two are
+		// distinguishable: if the pauses vanish and NMT shows heap as the large
+		// category, it was heap pressure.
+		//
+		// 3G, NOT 6G, and that is a ceiling set by the machine, not a preference.
+		// The dev host has 8 GB of RAM and, during a client run, 5.6 GB of swap in
+		// use. A 6G cap lets G1 grow the heap to 3 GB (observed as a 3040M capacity
+		// in the gc log) on top of that, and the two together exceed physical RAM.
+		// Every object copied by a young collection then risks a page fault, so the
+		// collection runs at disk speed and the pauses get *worse* the more headroom
+		// is given. Measured with 6G:
+		//
+		//   GC(42) Pause Young (Mixed) 606M->316M(668M) 1154.854ms
+		//   GC(43) Pause Young (Normal) 592M->276M(668M)  751.217ms
+		//
+		// 668 MB of young gen taking 1.15 s to collect ~290 MB is far slower than a
+		// young evacuation on a resident heap, which is the inference that points at
+		// swap rather than at GC itself. That first pause is confirmed as a cause of
+		// a perceived freeze, not merely correlated: GC(42) is 1154.854 ms long and
+		// the client's `window worst cpuSubmit=1177.41ms` for the same window agrees
+		// to within 2%. `cpuSubmit` tracks `cpuFrame` through that window because the
+		// JVM stopped inside it, not because per-draw submission is slow — that path
+		// measures ~2 us a draw.
+		//
+		// GC does NOT explain every long frame, and the comment should not imply it
+		// does. A separate 323 ms stall was observed with `cpuSubmit=323.05ms` and
+		// no GC pause in the window at all, at a frame count of 18 draws. That one
+		// is still unattributed; see the hitch probe before concluding either way.
+		//
+		// The 2G cap was the opposite failure (21 Evacuation Failures, worst pause
+		// 670 ms). The useful range is bounded above by physical RAM, not by what
+		// the JVM will accept; 6G on an 8 GB host trades full-GC pauses for
+		// swap-thrash pauses and feels no better. Override with -PmemDiagHeap= only
+		// on a host whose RAM justifies it.
+		def heap = project.findProperty('memDiagHeap') ?: '3G'
+		jvmArgs "-Xmx${heap}"
+		println "memDiag: NMT=summary MaxDirectMemorySize=${direct} Xmx=${heap}"
+		println "memDiag: NMT summary prints to stdout at JVM exit (search for 'Native Memory Tracking')"
+		println "memDiag: or read it live with  jcmd <pid> VM.native_memory summary"
+	}
 	// Boot straight into a world, e.g. -PquickPlay="New World". Vanilla's
 	// --quickPlaySingleplayer skips the menus, which is the only way to get
 	// repeatable chunk-render measurements without driving the GUI by hand.
@@ -427,6 +521,22 @@ tasks.matching { it.name == 'runClient' }.configureEach {
 	if (project.hasProperty("noChain")) jvmArgs "-Dthermite.noChain=true"
 	if (project.hasProperty('captureBackbuffer')) jvmArgs "-Dthermite.captureBackbuffer=true"
 	if (project.hasProperty('drawProfile')) jvmArgs "-Dthermite.drawProfile=true"
+	// Frame-region timing: -Ptiming
+	//
+	// Wraps `LevelRenderer.renderLevel` (via `RenderLevelMixin`) with named regions
+	// and adds the per-frame upload count to the hitch line, so a slow frame can
+	// be attributed to "the upload pass" or "the rest of renderLevel" or "the
+	// game thread outside renderLevel". Off by default because every nanoTime
+	// call adds ~25 ns and the mixin adds six per frame — small, but only worth
+	// paying when something is going wrong.
+	if (project.hasProperty('timing')) jvmArgs "-Dthermite.timing=true"
+	// Hitch attribution threshold: -PhitchMs=120
+	//
+	// `BgfxContext` reports any frame longer than this with a breakdown of where the
+	// time went (cpuFrame vs cpuSubmit) and how much JVM collection happened in it.
+	// Default 250 ms keeps the log quiet; lowering it is how to investigate
+	// sub-100 ms stutter at the cost of more lines. 0 disables the report.
+	if (project.hasProperty('hitchMs')) jvmArgs "-Dthermite.hitchMs=${project.property('hitchMs')}"
 	if (project.hasProperty('blocksDump')) jvmArgs "-Dthermite.blocksDump=${project.property('blocksDump')}"
 	if (project.hasProperty('lightmapDump')) jvmArgs "-Dthermite.lightmapDump=${project.property('lightmapDump')}"
 	// Shadow map colour0 readback, e.g. -PshadowDump=200. Answers "did anything

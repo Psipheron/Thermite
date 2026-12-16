@@ -26,8 +26,9 @@ import net.minecraft.network.chat.Component;
  * <h2>The tabs</h2>
  *
  * <ul>
- *   <li><b>General</b> — frame pacing: our VSync (applied live) and frame latency
- *       (restart), vanilla's {@code framerateLimit}, and the FPS counter.</li>
+ *   <li><b>General</b> — frame pacing and resolution: our VSync (applied live),
+ *       frame latency (restart), vanilla's {@code framerateLimit}, the FPS counter,
+ *       and the render scale (applied live).</li>
  *   <li><b>Range</b> — how much world exists: vanilla's render and simulation
  *       distance, then the pack's shadow switch and shadow distance.</li>
  *   <li><b>Shaders</b> — the one experimental switch, alone, so its warning is
@@ -124,7 +125,7 @@ public final class ThermiteVideoScreen extends Screen {
      * Rows the panel is sized for: the longest tab decides, so switching tabs does
      * not resize the panel and move the tabs out from under the cursor.
      */
-    private static final int MAX_ROWS = 4;
+    private static final int MAX_ROWS = 5;
 
     /** The tabs, in display order. */
     private enum Tab {
@@ -260,6 +261,13 @@ public final class ThermiteVideoScreen extends Screen {
                 .bounds(contentX, y, contentWidth, ROW_HEIGHT)
                 .tooltip(Tooltip.create(Component.translatable("thermite.video.fps.tip")))
                 .build());
+        y += ROW_HEIGHT + ROW_GAP;
+
+        // Last, because it is the one control that changes the size of everything
+        // drawn, including this screen: judging it against the rest of the page is
+        // easier after the options above it have been seen at their usual scale.
+        addRenderableWidget(new RenderScaleSlider(contentX, y, contentWidth, ROW_HEIGHT,
+                BgfxContext.nativeWidth(), BgfxContext.nativeHeight()));
         return y + ROW_HEIGHT + ROW_GAP;
     }
 
@@ -538,6 +546,99 @@ public final class ThermiteVideoScreen extends Screen {
             // Stored only. bgfx_reset's fourth argument is a texture format, and
             // Context::reset never writes maxFrameLatency, so only bgfx_init reads it.
             ThermiteConfig.setMaxFrameLatency(latency());
+        }
+    }
+
+    /**
+     * Slider over the render scale, showing the resolution it produces.
+     *
+     * <p>The label carries the derived resolution, not just the percentage, because
+     * the percentage on its own says nothing: 75% of a 1280x720 window is a different
+     * proposition from 75% of a 4K panel, and the number the player actually wants is
+     * "what will the GPU be rasterising". {@link BgfxContext#drawableSize} is the same
+     * rounding the swapchain uses, so the label cannot promise a size the drawable
+     * does not have.
+     *
+     * <p>Unlike frame latency this applies live: a render scale reaches bgfx through
+     * {@code bgfx_reset}, which is safe between frames, and the whole point of the
+     * setting is to watch the frame rate move as it is dragged. Note that the
+     * swapchain layer magnifies with a nearest-neighbour filter, so a scale below 100
+     * is blocky rather than smooth; see {@link ThermiteConfig#renderScale()}.
+     */
+    private static final class RenderScaleSlider extends AbstractSliderButton {
+
+        /** Window size in pixels, for the resolution in the label. */
+        private final int nativeW;
+        private final int nativeH;
+
+        RenderScaleSlider(int x, int y, int w, int h, int nativeW, int nativeH) {
+            super(x, y, w, h, Component.empty(), normalised(ThermiteConfig.renderScale()));
+            this.nativeW = nativeW;
+            this.nativeH = nativeH;
+            setTooltip(Tooltip.create(Component.translatable("thermite.video.renderScale.tip")));
+            updateMessage();
+        }
+
+        private static int[] stops() {
+            return ThermiteConfig.RENDER_SCALE_STOPS;
+        }
+
+        /** Slider position for a percentage; the stops are evenly spaced. */
+        private static double normalised(int scale) {
+            int[] s = stops();
+            int index = 0;
+            for (int i = 0; i < s.length; i++) {
+                if (s[i] == scale) {
+                    index = i;
+                    break;
+                }
+            }
+            return s.length <= 1 ? 0.0 : index / (double) (s.length - 1);
+        }
+
+        /** The nearest stop to the current slider position. */
+        private int scale() {
+            int[] s = stops();
+            // Round rather than truncate, so the top stop is reachable at all.
+            int index = (int) Math.round(value * (s.length - 1));
+            return s[Math.max(0, Math.min(s.length - 1, index))];
+        }
+
+        @Override
+        protected void updateMessage() {
+            int scale = scale();
+            Component text = Component.translatable("thermite.video.renderScale")
+                    .append(Component.literal(": " + scale + "%"));
+            // Only meaningful once the window size is known. Before that the label is
+            // the percentage alone rather than a 0x0 size that would look like a bug.
+            if (nativeW > 0 && nativeH > 0) {
+                int dw = BgfxContext.drawableSize(nativeW, scale);
+                int dh = BgfxContext.drawableSize(nativeH, scale);
+                text = text.copy().append(Component.literal(" — " + dw + "x" + dh));
+            }
+            setMessage(text);
+        }
+
+        @Override
+        protected void applyValue() {
+            // Snap first, then re-read: the config quantises to a stop, and feeding the
+            // slider a value it did not snap to would leave the handle between stops
+            // while the drawable sits on one.
+            //
+            // Assigned directly rather than through setValue(): setValue is what got us
+            // here, and it would call applyValue again.
+            ThermiteConfig.setRenderScale(scale());
+            value = normalised(ThermiteConfig.renderScale());
+            updateMessage();
+            // Live. Vanilla processes screen input before it renders, so this is
+            // between frames, which is the only safe time for a reset.
+            //
+            // Called on every drag event, but a reset only actually happens when the
+            // snapped stop changes: applyVideoSettings early-outs unless the config
+            // differs from the scale bgfx is already running at, so dragging within one
+            // stop costs a comparison and crossing a stop costs one reset. Dragging the
+            // whole range is therefore at most four resets, not one per mouse-move.
+            BgfxContext.applyVideoSettings();
         }
     }
 
