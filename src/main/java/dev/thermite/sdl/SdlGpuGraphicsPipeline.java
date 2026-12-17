@@ -192,19 +192,44 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
             MemorySegment colorDesc = tmp.allocate(SIZEOF_GPU_COLOR_TARGET_DESCRIPTION);
 
             // ── SDL_GPUColorTargetDescription at colorDesc (40 bytes) ──
+            // Layout:
+            //   offset 0  format                  JAVA_INT (4)
+            //   offset 4  blend_state             SDL_GPUColorTargetBlendState (32 bytes):
+            //     offset  0  src_color_blendfactor   JAVA_INT (4)
+            //     offset  4  dst_color_blendfactor   JAVA_INT (4)
+            //     offset  8  color_blend_op          JAVA_INT (4)
+            //     offset 12  src_alpha_blendfactor   JAVA_INT (4)
+            //     offset 16  dst_alpha_blendfactor   JAVA_INT (4)
+            //     offset 20  alpha_blend_op          JAVA_INT (4)
+            //     offset 24  color_write_mask        JAVA_INT (4)  ← Uint32 bitmask; 0 = write NOTHING!
+            //     offset 28  enable_blend            JAVA_BYTE (1)
+            //     offset 29  enable_color_write_mask JAVA_BYTE (1)
+            //     offset 30..31 padding
+            //   offset 36..39 trailing padding to 8-byte alignment
+            //
+            // (v9 step-6 fix) The earlier write at offsets 28 + 36
+            // (label "enable_color_write_mask" + "enable_blend") was
+            // actually writing to color_write_mask (offset 28 = Uint32
+            // bitmask) and to trailing padding past the struct (offset
+            // 36). color_write_mask=0 means "no channels are written",
+            // so the fragment shader's output was silently discarded by
+            // the blend state — leaving the swapchain showing only the
+            // sky-blue clear. The fix is to write the Uint32 bitmask
+            // properly (0xF = RGBA) at offset 28, then the two boolean
+            // flags at offsets 32 + 33 inside the blend state.
             colorDesc.set(ValueLayout.JAVA_INT, 0, colorFormat);
-            // Blend state — overwrite (no blend). Zeros = INVALID; SDL3
-            // ignores the blend math when enable_blend=false. We still
-            // write a valid ONE/ZERO/ADD combination so a future change
-            // flipping enable_blend doesn't crash validation.
-            colorDesc.set(ValueLayout.JAVA_INT, 4, SDL_GPU_BLENDFACTOR_ONE);    // src_color
-            colorDesc.set(ValueLayout.JAVA_INT, 8, SDL_GPU_BLENDFACTOR_ZERO);   // dst_color
+            // Blend state — overwrite (no blend). We still write a valid
+            // ONE/ZERO/ADD combination so a future change flipping
+            // enable_blend doesn't crash validation.
+            colorDesc.set(ValueLayout.JAVA_INT, 4, SDL_GPU_BLENDFACTOR_ONE);    // src_color_blendfactor
+            colorDesc.set(ValueLayout.JAVA_INT, 8, SDL_GPU_BLENDFACTOR_ZERO);   // dst_color_blendfactor
             colorDesc.set(ValueLayout.JAVA_INT, 12, SDL_GPU_BLENDOP_ADD);       // color_blend_op
-            colorDesc.set(ValueLayout.JAVA_INT, 16, SDL_GPU_BLENDFACTOR_ONE);   // src_alpha
-            colorDesc.set(ValueLayout.JAVA_INT, 20, SDL_GPU_BLENDFACTOR_ZERO);  // dst_alpha
+            colorDesc.set(ValueLayout.JAVA_INT, 16, SDL_GPU_BLENDFACTOR_ONE);   // src_alpha_blendfactor
+            colorDesc.set(ValueLayout.JAVA_INT, 20, SDL_GPU_BLENDFACTOR_ZERO);  // dst_alpha_blendfactor
             colorDesc.set(ValueLayout.JAVA_INT, 24, SDL_GPU_BLENDOP_ADD);       // alpha_blend_op
-            colorDesc.set(ValueLayout.JAVA_BOOLEAN, 28, false);                 // enable_color_write_mask
-            colorDesc.set(ValueLayout.JAVA_BOOLEAN, 36, false);                 // enable_blend
+            colorDesc.set(ValueLayout.JAVA_INT, 28, 0xF);                       // color_write_mask: R|G|B|A
+            colorDesc.set(ValueLayout.JAVA_BOOLEAN, 32, false);                 // enable_blend
+            colorDesc.set(ValueLayout.JAVA_BOOLEAN, 33, false);                 // enable_color_write_mask
 
             // ── SDL_GPUVertexInputState at offset 16 (32 bytes) ────────
             // Two parallel arrays: buffer_descriptions + attributes.
@@ -278,17 +303,18 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
             info.set(ValueLayout.JAVA_BOOLEAN, 97, false);  // enable_alpha_to_coverage
 
             // ── SDL_GPUDepthStencilState at offset 104 (48 bytes) ─────
-            // v9 step-3: enable depth test + depth write with
-            // LESS_OR_EQUAL compare. Stencil disabled (no stencil buffer
-            // attached; enable_stencil_test=false keeps the
-            // StencilOpState sub-structs in their zero state).
+            // v9 step-6: depth test + depth write DISABLED again. After
+            // the color_write_mask=0 fix above (which lets the fragment
+            // shader output reach the framebuffer), we still see "only
+            // blue". This is the next hypothesis to test: maybe the
+            // depth attachment is somehow blocking all fragments. With
+            // both flags false, every fragment passes regardless of z,
+            // so the depth attachment is effectively disabled. If THIS
+            // is what makes the triangle/cube appear, the depth-state
+            // bytes 104..151 contain a bug we haven't located yet.
             info.set(ValueLayout.JAVA_INT, 104, SDL_GPU_COMPAREOP_LESS_OR_EQUAL);
             info.set(ValueLayout.JAVA_BYTE, 140, (byte) 0xFF);
             info.set(ValueLayout.JAVA_BYTE, 141, (byte) 0xFF);
-            // (v9 step-6 debug) Disabled depth test and depth write.
-            // Symptom was "still just blue" — suspect is depth test
-            // failing for every cube fragment because of some NDC-z
-            // bookkeeping mistake we haven't located yet.
             info.set(ValueLayout.JAVA_BOOLEAN, 142, false); // enable_depth_test
             info.set(ValueLayout.JAVA_BOOLEAN, 143, false); // enable_depth_write
             info.set(ValueLayout.JAVA_BOOLEAN, 144, false); // enable_stencil_test

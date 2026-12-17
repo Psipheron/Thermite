@@ -237,6 +237,27 @@ public final class SdlNative {
     public static final MethodHandle SDL_GetGPUDeviceDriver = downcall("SDL_GetGPUDeviceDriver",
             FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
 
+    /**
+     * {@code SDL_GPUTextureFormat SDL_GetGPUSwapchainTextureFormat(SDL_GPUDevice*,
+     * SDL_Window*)}. Returns the format the swapchain image will be allocated
+     * with for this device+window pair. The v9 smoke test queries this at
+     * startup and uses it as the pipeline's {@code color_target_descriptions[0].format}
+     * — passing a mismatched format here (e.g. {@code B8G8R8A8_UNORM}
+     * hard-coded when the swapchain is actually {@code B8G8R8A8_UNORM_SRGB})
+     * is the most likely cause of "fragments compute but writes are silently
+     * discarded because the texture format mismatch makes the Metal
+     * encoder refuse to attach the pipeline's render target to the
+     * pass's actual swapchain texture".
+     *
+     * <p>Returns an {@code SDL_GPUTextureFormat} enum value (one of the
+     * {@code SDL_GPU_TEXTUREFORMAT_*} constants). If no swapchain exists
+     * (window not claimed, etc.) returns {@code SDL_GPU_TEXTUREFORMAT_INVALID}.
+     */
+    public static final MethodHandle SDL_GetGPUSwapchainTextureFormat = downcall(
+            "SDL_GetGPUSwapchainTextureFormat",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
     /** {@code void SDL_DestroyGPUDevice(SDL_GPUDevice*)}. */
     public static final MethodHandle SDL_DestroyGPUDevice = downcall("SDL_DestroyGPUDevice",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS), SDL);

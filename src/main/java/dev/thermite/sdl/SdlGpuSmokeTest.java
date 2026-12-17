@@ -234,10 +234,22 @@ public final class SdlGpuSmokeTest {
             String fragmentMSL =
                     "struct VOut { float4 pos [[position]];\n"
                   + "              float2 uv; };\n"
-                  + "fragment float4 fsMain(VOut in [[stage_in]],\n"
-                  + "                      metal::texture2d<float> tex [[texture(0)]],\n"
-                  + "                      metal::sampler s [[sampler(0)]]) {\n"
-                  + "  return tex.sample(s, in.uv);\n"
+                  + "fragment float4 fsMain(VOut in [[stage_in]]) {\n"
+                  + "  // (v9 step-6 debug) Return bright green to make\n"
+                  + "  // the cube unambiguously distinguishable from the\n"
+                  + "  // sky-blue clear. If the cube is rendering at all,\n"
+                  + "  // it will now show up as a bright green object on\n"
+                  + "  // a blue background. If it stays all-blue, the\n"
+                  + "  // draw call is producing no fragments.\n"
+                  + "  // (v9 step-6) Sampler declarations removed: SDL_GPU\n"
+                  + "  // hard-asserts 'Missing fragment sampler binding!'\n"
+                  + "  // when a shader declares [[sampler(N)]] without a\n"
+                  + "  // matching bindFragmentSamplers call in the render\n"
+                  + "  // pass. We're disabling the bind call for this\n"
+                  + "  // diagnostic to test whether it was corrupting\n"
+                  + "  // draw state — so we must also drop the sampler\n"
+                  + "  // declarations from the shader or SDL_GPU aborts.\n"
+                  + "  return metal::float4(0.0, 1.0, 0.0, 1.0);\n"
                   + "}\n";
 
             try (SdlGpuShader vertexShader = device.createShader(
@@ -245,7 +257,7 @@ public final class SdlGpuSmokeTest {
                     vertexMSL, "vsMain");
                  SdlGpuShader fragmentShader = device.createShader(
                     SDL_GPU_SHADERFORMAT_MSL, SDL_GPU_SHADERSTAGE_FRAGMENT,
-                    fragmentMSL, "fsMain", /* numSamplers= */ 1)) {
+                    fragmentMSL, "fsMain", /* numSamplers= */ 0)) {
 
                 // Vertex input state: one buffer slot at slot 0, pitch 20
                 // bytes (one float3 + one float2 = 5 × 4 = 20 bytes),
@@ -561,13 +573,14 @@ public final class SdlGpuSmokeTest {
                         // back faces get culled by CULLMODE_BACK.
                         SdlGpuRenderPass pass = cmdbuf.beginRenderPass(
                                 new SdlGpuRenderPass.ColorTargetInfo[]{
-                                        // Sky-blue clear. Distinct from the
-                                        // checkerboard red so even on a single
-                                        // frame the user can tell the clear
-                                        // path is executing (background fills)
-                                        // versus the draw path (cube + texture).
+                                        // (v9 step-6) RED clear so we can
+                                        // distinguish "draw call not producing
+                                        // fragments" (entire window = red) from
+                                        // "swapchain not presenting at all"
+                                        // (entire window = stale blue from a
+                                        // previous frame, if any).
                                         SdlGpuRenderPass.ColorTargetInfo.forClear(
-                                                tex.texture(), 0.2f, 0.4f, 0.6f, 1.0f),
+                                                tex.texture(), 1.0f, 0.0f, 0.0f, 1.0f),
                                 },
                                 SdlGpuRenderPass.DepthStencilTargetInfo.forClearDepth(
                                         depth.handle(), 1.0f));
@@ -584,6 +597,15 @@ public final class SdlGpuSmokeTest {
                             // cull_mode field set to NONE.
                             // (v9 textured cube) Bind the checkerboard texture
                             // + NEAREST/CLAMP sampler to fragment slot 0.
+                            // (v9 textured cube) Bind the checkerboard texture
+                            // + NEAREST/CLAMP sampler to fragment slot 0.
+                            // (v9 step-6) Fragment shader still hard-codes
+                            // green for this diagnostic, but the sampler
+                            // binding is back on now that we've identified
+                            // the real bug (color_write_mask=0 in the
+                            // pipeline's blend state). The sampler binding
+                            // is mandatory — SDL_GPU hard-asserts 'Missing
+                            // fragment sampler binding!' otherwise.
                             pass.bindFragmentSamplers(0, checkerboard, sampler);
                             // 36 indices = 12 triangles, drawn from a
                             // single combined vertex buffer.

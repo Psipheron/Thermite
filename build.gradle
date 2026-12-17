@@ -83,6 +83,18 @@ tasks.register('runHardcodeTriangle', JavaExec) {
 	jvmArgs '-XstartOnFirstThread'
 }
 
+// (v9 step-6 debug) Pure clear test — no pipeline, no draw, just clear
+// to RGB cycling colors. Verifies the absolute minimum: clear +
+// submit + swapchain presentation.
+tasks.register('runClearOnly', JavaExec) {
+	group = 'thermite'
+	description = 'Cycle through RGB clear colors with no draw call.'
+	dependsOn 'compileJava'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = 'dev.thermite.sdl.SdlGpuClearOnlyTest'
+	jvmArgs '-XstartOnFirstThread'
+}
+
 processResources {
 	def version = project.version
 	inputs.property "version", version
