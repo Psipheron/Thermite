@@ -342,10 +342,44 @@ public final class SdlGpuDevice implements AutoCloseable {
     public SdlGpuShader createShader(int format, int stage,
                                      String source, String entryPoint,
                                      int numSamplers) throws Throwable {
+        return createShader(format, stage, source, entryPoint,
+                numSamplers, /* numUniformBuffers= */ 1);
+    }
+
+    /**
+     * Full overload: sampler count <em>and</em> uniform-buffer slot count.
+     *
+     * <p>{@code numUniformBuffers} is the number of {@code [[buffer(N)]]}
+     * slots the shader's signature declares — i.e. the highest slot index
+     * plus one. SDL3 sizes the argument buffer from this, so a shader that
+     * reads {@code [[buffer(1)]]} but declares {@code 1} here gets zeros at
+     * push time instead of its data. Declare {@code 0} for shaders that
+     * read no uniform buffers.
+     *
+     * <p>The cube's vertex shader needs {@code 1} (its MVP at
+     * {@code [[buffer(0)]]}); its fragment shader legitimately needs
+     * {@code 0}.
+     *
+     * @param format            one of the {@code SDL_GPU_SHADERFORMAT_*} constants
+     * @param stage             {@link SdlNative#SDL_GPU_SHADERSTAGE_VERTEX} or
+     *                          {@link SdlNative#SDL_GPU_SHADERSTAGE_FRAGMENT}
+     * @param source            shader source as a Java string
+     * @param entryPoint        entry-point function name
+     * @param numSamplers       number of {@code [[sampler(N)]]} slots;
+     *                          pass {@code 0} if the shader samples nothing
+     * @param numUniformBuffers number of {@code [[buffer(N)]]} slots;
+     *                          pass {@code 0} if the shader reads no uniforms
+     * @return a fresh {@link SdlGpuShader}; must be released with
+     *         {@link SdlGpuShader#close()} when no longer needed
+     */
+    public SdlGpuShader createShader(int format, int stage,
+                                     String source, String entryPoint,
+                                     int numSamplers, int numUniformBuffers) throws Throwable {
         if (closed) {
             throw new IllegalStateException("device is closed");
         }
-        return SdlGpuShader.create(this, format, stage, source, entryPoint, numSamplers);
+        return SdlGpuShader.create(this, format, stage, source, entryPoint,
+                numSamplers, numUniformBuffers);
     }
 
     /**

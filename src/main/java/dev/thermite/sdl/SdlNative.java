@@ -1417,15 +1417,22 @@ public final class SdlNative {
 
     /**
      * Size in bytes of the C struct {@code SDL_GPUBufferCreateInfo}:
-     * usage (4) + size (4) + props (4) + 4 bytes trailing padding = 16.
+     * usage (4) + size (4) + props (4) = 12. There is no trailing padding —
+     * {@code SDL_PropertiesID} is a {@code Uint32}, so the struct's alignment
+     * is 4 and it ends flush. Verified with a C {@code sizeof} probe against
+     * the installed SDL3 headers (3.4.14).
+     *
+     * <p>Previously declared as 16, which only over-allocated the arena slot
+     * (harmless, since only offsets 0/4/8 are written) but was wrong.
      */
-    public static final long SIZEOF_GPU_BUFFER_CREATE_INFO = 16L;
+    public static final long SIZEOF_GPU_BUFFER_CREATE_INFO = 12L;
 
     /**
      * Size in bytes of the C struct {@code SDL_GPUTransferBufferCreateInfo}:
-     * same layout as {@code SDL_GPUBufferCreateInfo} (usage + size + props + 4 pad) = 16.
+     * same layout as {@code SDL_GPUBufferCreateInfo} (usage + size + props) = 12.
+     * Previously declared as 16; see {@link #SIZEOF_GPU_BUFFER_CREATE_INFO}.
      */
-    public static final long SIZEOF_GPU_TRANSFER_BUFFER_CREATE_INFO = 16L;
+    public static final long SIZEOF_GPU_TRANSFER_BUFFER_CREATE_INFO = 12L;
 
     /**
      * Size in bytes of the C struct {@code SDL_GPUBufferBinding}:

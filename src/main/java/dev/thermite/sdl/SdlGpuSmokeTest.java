@@ -130,10 +130,14 @@ public final class SdlGpuSmokeTest {
         // the exact type the vertex shader returns.
         try (SdlGpuShader vertexShader = device.createShader(
                 SDL_GPU_SHADERFORMAT_MSL, SDL_GPU_SHADERSTAGE_VERTEX,
-                CubeScene.VERTEX_MSL, "vsMain");
+                CubeScene.VERTEX_MSL, "vsMain",
+                /* numSamplers= */ 0,
+                /* numUniformBuffers= */ 1);   // MVP at [[buffer(0)]]
              SdlGpuShader fragmentShader = device.createShader(
                 SDL_GPU_SHADERFORMAT_MSL, SDL_GPU_SHADERSTAGE_FRAGMENT,
-                CubeScene.FRAGMENT_MSL, "fsMain", /* numSamplers= */ 1)) {
+                CubeScene.FRAGMENT_MSL, "fsMain",
+                /* numSamplers= */ 1,
+                /* numUniformBuffers= */ 0)) { // sampler only, no uniforms
 
             // ── Pipeline ──────────────────────────────────────────────────
             // CULLMODE_BACK + CCW front face: the cube's faces are all wound

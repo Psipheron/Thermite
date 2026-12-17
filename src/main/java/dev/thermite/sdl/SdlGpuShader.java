@@ -109,11 +109,41 @@ public final class SdlGpuShader implements AutoCloseable {
                                int format, int stage,
                                String source, String entryPoint,
                                int numSamplers) throws Throwable {
+        return create(device, format, stage, source, entryPoint,
+                numSamplers, /* numUniformBuffers= */ 1);
+    }
+
+    /**
+     * Overload that also declares the number of uniform-buffer slots.
+     *
+     * <p>{@code num_uniform_buffers} is the highest {@code [[buffer(N)]]}
+     * index the shader uses, plus one. SDL3 sizes the argument buffer from
+     * it, so under-declaring makes
+     * {@link SdlGpuCommandBuffer#pushVertexUniformData} at slot {@code N}
+     * silently do nothing (or assert in debug mode); over-declaring wastes a
+     * slot. Pass {@code 0} for shaders that read no uniform buffers.
+     *
+     * <p>Previously this was hardcoded to 1 for every shader, which happened
+     * to suit both the cube's vertex shader (one MVP at {@code [[buffer(0)]]})
+     * and its fragment shader (none) only because SDL3 tolerates the
+     * over-declaration. It would have broken for a shader with two uniform
+     * blocks.
+     *
+     * @param numUniformBuffers uniform-buffer slot count; must be {@code >= 0}
+     */
+    static SdlGpuShader create(SdlGpuDevice device,
+                               int format, int stage,
+                               String source, String entryPoint,
+                               int numSamplers, int numUniformBuffers) throws Throwable {
         if (device == null) throw new NullPointerException("device");
         if (source == null) throw new NullPointerException("source");
         if (entryPoint == null) throw new NullPointerException("entryPoint");
         if (numSamplers < 0) {
             throw new IllegalArgumentException("numSamplers must be >= 0: " + numSamplers);
+        }
+        if (numUniformBuffers < 0) {
+            throw new IllegalArgumentException(
+                    "numUniformBuffers must be >= 0: " + numUniformBuffers);
         }
 
         int props = (int) SDL_CreateProperties.invokeExact();
@@ -142,17 +172,24 @@ public final class SdlGpuShader implements AutoCloseable {
             info.set(ValueLayout.JAVA_INT,  32,  numSamplers);              // num_samplers
             info.set(ValueLayout.JAVA_INT,  36,  0);                        // num_storage_textures
             info.set(ValueLayout.JAVA_INT,  40,  0);                        // num_storage_buffers
-            info.set(ValueLayout.JAVA_INT,  44,  1);                        // num_uniform_buffers=1 (slot 0 = MVP)
+            info.set(ValueLayout.JAVA_INT,  44,  numUniformBuffers);        // num_uniform_buffers
             info.set(ValueLayout.JAVA_INT,  48,  props);                    // props
             // 52..55 trailing padding — zero from allocate.
 
             shaderHandle = (MemorySegment) SDL_CreateGPUShader.invokeExact(device.handle(), info);
         }
         if (shaderHandle.equals(MemorySegment.NULL)) {
-            // Properties ID leaked on failure; the JVM will exit shortly anyway.
+            // Release the properties ID we allocated above; otherwise a failed
+            // shader creation leaks a native handle for the process lifetime.
+            try {
+                SDL_DestroyProperties.invokeExact(props);
+            } catch (Throwable t) {
+                System.err.println("[SdlGpuShader] SDL_DestroyProperties on failure path threw: " + t);
+            }
             throw SdlNative.fail("SDL_CreateGPUShader",
                     "format=" + format + " stage=" + stage + " entry=" + entryPoint
-                            + " numSamplers=" + numSamplers);
+                            + " numSamplers=" + numSamplers
+                            + " numUniformBuffers=" + numUniformBuffers);
         }
         return new SdlGpuShader(device, shaderHandle, props);
     }
