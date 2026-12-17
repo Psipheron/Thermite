@@ -10,9 +10,10 @@ import static dev.thermite.sdl.SdlNative.*;
  * Java wrapper around an SDL3 {@code SDL_GPUShader*}.
  *
  * <p>Construction is via {@link SdlGpuDevice#createShader(int, int, String, String)}
- * which builds an {@code SDL_GPUShaderCreateInfo} struct from the supplied
- * MSL/SPIR-V/metallib source and entry point, calls {@code SDL_CreateGPUShader},
- * and wraps the resulting handle.
+ * (no samplers) or {@link SdlGpuDevice#createShader(int, int, String, String, int)}
+ * (with sampler count) — both build an {@code SDL_GPUShaderCreateInfo}
+ * struct from the supplied MSL/SPIR-V/metallib source and entry point,
+ * call {@code SDL_CreateGPUShader}, and wrap the resulting handle.
  *
  * <p>{@link #close()} releases the shader via {@code SDL_ReleaseGPUShader};
  * idempotent. Shaders must outlive the pipelines that reference them
@@ -92,13 +93,28 @@ public final class SdlGpuShader implements AutoCloseable {
      *                  passed verbatim as the {@code code} buffer.
      * @param entryPoint the shader's entry-point function name (e.g.
      *                  {@code "vsMain"} for a vertex shader)
+     * @param numSamplers the number of samplers this shader declares
+     *                  (must match the {@code [[texture(N)]]}/[[sampler(N)]]}
+     *                  decorations in the source). Pass {@code 0} for
+     *                  shaders that don't sample textures; pass {@code 1}
+     *                  for the v9 textured-cube smoke test's fragment
+     *                  shader. {@code SDL_GPUShaderCreateInfo.num_samplers}
+     *                  is the upper bound the driver uses for argument
+     *                  buffer sizing; under-declaring causes
+     *                  {@code SDL_BindGPUFragmentSamplers} to fail at
+     *                  slot indices ≥ numSamplers, over-declaring wastes
+     *                  a small amount of memory.
      */
     static SdlGpuShader create(SdlGpuDevice device,
                                int format, int stage,
-                               String source, String entryPoint) throws Throwable {
+                               String source, String entryPoint,
+                               int numSamplers) throws Throwable {
         if (device == null) throw new NullPointerException("device");
         if (source == null) throw new NullPointerException("source");
         if (entryPoint == null) throw new NullPointerException("entryPoint");
+        if (numSamplers < 0) {
+            throw new IllegalArgumentException("numSamplers must be >= 0: " + numSamplers);
+        }
 
         int props = (int) SDL_CreateProperties.invokeExact();
         if (props == 0) {
@@ -123,7 +139,7 @@ public final class SdlGpuShader implements AutoCloseable {
             info.set(ValueLayout.ADDRESS,  16,  entrySeg);                  // entrypoint
             info.set(ValueLayout.JAVA_INT,  24,  format);                   // format
             info.set(ValueLayout.JAVA_INT,  28,  stage);                    // stage
-            info.set(ValueLayout.JAVA_INT,  32,  0);                        // num_samplers
+            info.set(ValueLayout.JAVA_INT,  32,  numSamplers);              // num_samplers
             info.set(ValueLayout.JAVA_INT,  36,  0);                        // num_storage_textures
             info.set(ValueLayout.JAVA_INT,  40,  0);                        // num_storage_buffers
             info.set(ValueLayout.JAVA_INT,  44,  1);                        // num_uniform_buffers=1 (slot 0 = MVP)
@@ -135,7 +151,8 @@ public final class SdlGpuShader implements AutoCloseable {
         if (shaderHandle.equals(MemorySegment.NULL)) {
             // Properties ID leaked on failure; the JVM will exit shortly anyway.
             throw SdlNative.fail("SDL_CreateGPUShader",
-                    "format=" + format + " stage=" + stage + " entry=" + entryPoint);
+                    "format=" + format + " stage=" + stage + " entry=" + entryPoint
+                            + " numSamplers=" + numSamplers);
         }
         return new SdlGpuShader(device, shaderHandle, props);
     }

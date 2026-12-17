@@ -36,6 +36,10 @@ import static dev.thermite.sdl.SdlNative.*;
  *   <li>{@link #acquireCommandBuffer()} — get a fresh
  *       {@link SdlGpuCommandBuffer}. The command buffer is required to be
  *       submitted exactly once before this device's next acquire.</li>
+ *   <li>{@link #createSampler(int, int, int, int, int, int, boolean, boolean)}
+ *       — new {@link SdlGpuSampler} for binding textures to a render
+ *       pass; used by the v9 textured-cube smoke test to sample its
+ *       checkerboard pattern.</li>
  * </ul>
  *
  * <p>Threading: SDL3's GPU device is documented as thread-safe for all
@@ -301,10 +305,39 @@ public final class SdlGpuDevice implements AutoCloseable {
      */
     public SdlGpuShader createShader(int format, int stage,
                                      String source, String entryPoint) throws Throwable {
+        return createShader(format, stage, source, entryPoint, 0);
+    }
+
+    /**
+     * Overload of {@link #createShader(int, int, String, String)} that
+     * declares a non-zero sampler count. The shader source must contain
+     * matching {@code [[texture(N)]]} / {@code [[sampler(N)]]}
+     * decorations (with {@code N < numSamplers}); SDL3 debug-mode
+     * validation asserts the count matches the source's actual sampler
+     * bindings at pipeline-creation time.
+     *
+     * <p>Used by the v9 textured-cube smoke test's fragment shader,
+     * which declares one texture+sampler pair bound at slot 0.
+     *
+     * @param format      one of the {@code SDL_GPU_SHADERFORMAT_*} constants
+     * @param stage       {@link SdlNative#SDL_GPU_SHADERSTAGE_VERTEX} or
+     *                    {@link SdlNative#SDL_GPU_SHADERSTAGE_FRAGMENT}
+     * @param source      shader source as a Java string (UTF-8 for MSL,
+     *                    ISO-8859-1 binary packing for SPIR-V/metallib)
+     * @param entryPoint  entry-point function name as it appears in the
+     *                    source (e.g. {@code "fsMain"})
+     * @param numSamplers the number of samplers this shader declares;
+     *                    pass {@code 0} if it doesn't sample textures
+     * @return a fresh {@link SdlGpuShader}; must be released with
+     *         {@link SdlGpuShader#close()} when no longer needed
+     */
+    public SdlGpuShader createShader(int format, int stage,
+                                     String source, String entryPoint,
+                                     int numSamplers) throws Throwable {
         if (closed) {
             throw new IllegalStateException("device is closed");
         }
-        return SdlGpuShader.create(this, format, stage, source, entryPoint);
+        return SdlGpuShader.create(this, format, stage, source, entryPoint, numSamplers);
     }
 
     /**
@@ -483,6 +516,59 @@ public final class SdlGpuDevice implements AutoCloseable {
                 /* layerCountOrDepth= */ 1,
                 /* numLevels=          */ 1,
                 /* sampleCount=        */ SDL_GPU_SAMPLECOUNT_1);
+    }
+
+    /**
+     * Creates a GPU sampler describing how shaders read textures
+     * (filtering, address mode, LOD clamping). The v9 textured-cube
+     * smoke test pairs a {@link SdlGpuTexture} with an
+     * {@link SdlGpuSampler} via
+     * {@link SdlGpuRenderPass#bindFragmentSamplers(int, TextureSamplerBinding...)}
+     * to sample its 8×8 checkerboard pattern.
+     *
+     * <p>The returned sampler must be released with
+     * {@link SdlGpuSampler#close()} when no longer needed; release before
+     * the {@link SdlGpuDevice} that created it.
+     *
+     * @param minFilter        {@link SdlNative#SDL_GPU_FILTER_NEAREST} or
+     *                         {@link SdlNative#SDL_GPU_FILTER_LINEAR}
+     * @param magFilter        {@link SdlNative#SDL_GPU_FILTER_NEAREST} or
+     *                         {@link SdlNative#SDL_GPU_FILTER_LINEAR}
+     * @param mipmapMode       {@link SdlNative#SDL_GPU_SAMPLERMIPMAPMODE_NEAREST}
+     *                         or {@link SdlNative#SDL_GPU_SAMPLERMIPMAPMODE_LINEAR}
+     * @param addressModeU     {@link SdlNative#SDL_GPU_SAMPLERADDRESSMODE_*}
+     * @param addressModeV     {@link SdlNative#SDL_GPU_SAMPLERADDRESSMODE_*}
+     * @param addressModeW     {@link SdlNative#SDL_GPU_SAMPLERADDRESSMODE_*}
+     * @param enableAnisotropy true to enable anisotropic filtering (requires
+     *                         {@code maxAnisotropy ≥ 1.0}); false otherwise
+     * @param enableCompare    true to enable sampler-compare mode (the
+     *                         {@code compareOp} parameter from the smoke
+     *                         test path is unused for non-compare samplers)
+     * @return the fresh {@link SdlGpuSampler}
+     * @throws IllegalStateException if SDL3 fails to allocate the sampler
+     */
+    public SdlGpuSampler createSampler(int minFilter, int magFilter, int mipmapMode,
+                                      int addressModeU, int addressModeV, int addressModeW,
+                                      boolean enableAnisotropy, boolean enableCompare)
+            throws Throwable {
+        if (closed) {
+            throw new IllegalStateException("device is closed");
+        }
+        // The smoke test's textured-cube path uses NEAREST filtering and
+        // CLAMP_TO_EDGE wrapping, which means max_anisotropy and
+        // mip_lod_bias are effectively ignored — we still pass sane
+        // defaults (1.0 max anisotropy, 0.0 LOD bias, 0.0 min LOD,
+        // FLT_MAX max LOD) so the struct is fully populated and SDL3's
+        // debug-mode validation has nothing to complain about.
+        return SdlGpuSampler.create(this,
+                minFilter, magFilter, mipmapMode,
+                addressModeU, addressModeV, addressModeW,
+                /* mipLodBias=      */ 0.0f,
+                /* maxAnisotropy=   */ 1.0f,
+                /* compareOp=       */ SDL_GPU_COMPAREOP_NEVER,
+                /* minLod=          */ 0.0f,
+                /* maxLod=          */ Float.MAX_VALUE,
+                enableAnisotropy, enableCompare);
     }
 
     /**

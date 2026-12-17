@@ -30,6 +30,14 @@ import static dev.thermite.sdl.SdlNative.*;
  *   <li>{@link #bindIndexBuffer(SdlGpuBuffer, int, int)} — bind an index
  *       buffer with an offset and an element size ({@link SdlNative#SDL_GPU_INDEXELEMENTSIZE_16BIT}
  *       or {@link SdlNative#SDL_GPU_INDEXELEMENTSIZE_32BIT}).</li>
+ *   <li>{@link #bindFragmentSamplers(int, TextureSamplerBinding...)} —
+ *       bind one or more (texture, sampler) pairs to the fragment stage's
+ *       sampler slots starting at {@code firstSlot}. The v9 textured-cube
+ *       smoke test uses the {@code (SdlGpuTexture, SdlGpuSampler)}
+ *       convenience overload to expose its checkerboard pattern to the
+ *       fragment shader. Fragment-sampler slot range is independent of
+ *       the vertex-sampler range; the shader declares the count via
+ *       {@code SDL_GPUShaderCreateInfo.num_samplers} at creation time.</li>
  *   <li>{@link #drawPrimitives(int, int, int, int)} — non-indexed draw.
  *       Equivalent to {@code SDL_DrawGPUPrimitives} with named parameters.</li>
  *   <li>{@link #drawIndexedPrimitives(int, int, int, int, int)} — indexed
@@ -222,6 +230,86 @@ public final class SdlGpuRenderPass {
     }
 
     /**
+     * Binds one or more (texture, sampler) pairs to the fragment stage's
+     * sampler slots, starting at {@code firstSlot}. Each binding occupies
+     * one slot; the slot range is independent of the vertex stage's
+     * sampler slot range, so a fragment sampler at slot 0 coexists with
+     * a vertex sampler at slot 0.
+     *
+     * <p><b>Shader prerequisite:</b> the fragment shader must declare the
+     * matching sampler count via
+     * {@code SDL_GPUShaderCreateInfo.num_samplers} at creation time. The
+     * v9 textured-cube smoke test bumps {@code num_samplers} to 1 in
+     * step-4 and uses the single-binding overload to expose its
+     * checkerboard pattern to the fragment shader.
+     *
+     * <p><b>Texture prerequisite:</b> every {@link SdlGpuTexture} passed
+     * here must have been created with
+     * {@link SdlNative#SDL_GPU_TEXTUREUSAGE_SAMPLER} in its usage flags.
+     * SDL3 debug-mode validation aborts otherwise.
+     *
+     * <p>Lays out a contiguous array of {@code bindings.length}
+     * {@code SDL_GPUTextureSamplerBinding} structs (16 bytes each: one
+     * texture pointer + one sampler pointer, no padding) into a
+     * short-lived confined arena and passes the array to
+     * {@code SDL_BindGPUFragmentSamplers}. Struct layout per element:
+     *
+     * <pre>
+     * offset  field    layout
+     *      0  texture  ADDRESS (8) — the GPU texture handle
+     *      8  sampler  ADDRESS (8) — the GPU sampler handle
+     * </pre>
+     *
+     * <p>The convenience overload
+     * {@link #bindFragmentSamplers(int, SdlGpuTexture, SdlGpuSampler)}
+     * wraps a single pair; the v9 smoke test uses that one.
+     *
+     * @param firstSlot index of the first fragment sampler slot to bind
+     *                  (typically {@code 0}); must be non-negative
+     * @param bindings  the texture+sampler pairs to bind, in slot order;
+     *                  each contributes one {@code SDL_GPUTextureSamplerBinding}
+     *                  entry. Null entries throw {@link NullPointerException}.
+     * @throws IllegalStateException if this pass has already been ended
+     * @throws IllegalArgumentException if {@code bindings} is empty
+     */
+    public void bindFragmentSamplers(int firstSlot, TextureSamplerBinding... bindings) throws Throwable {
+        checkLive();
+        if (bindings.length == 0) {
+            throw new IllegalArgumentException(
+                    "bindFragmentSamplers requires at least one binding");
+        }
+        try (Arena tmp = Arena.ofConfined()) {
+            MemorySegment array = tmp.allocate(
+                    SdlNative.SIZEOF_GPU_TEXTURE_SAMPLER_BINDING * bindings.length);
+            for (int i = 0; i < bindings.length; i++) {
+                writeTextureSamplerBinding(array, i, bindings[i]);
+            }
+            SDL_BindGPUFragmentSamplers.invokeExact(
+                    handle, firstSlot, array, bindings.length);
+        }
+    }
+
+    /**
+     * Convenience overload of
+     * {@link #bindFragmentSamplers(int, TextureSamplerBinding...)} for
+     * the common single-binding case. The v9 textured-cube smoke test
+     * uses this to bind its checkerboard pattern to fragment sampler
+     * slot 0.
+     *
+     * @param firstSlot fragment sampler slot (typically {@code 0})
+     * @param texture   the texture to sample (must have been created
+     *                  with {@link SdlNative#SDL_GPU_TEXTUREUSAGE_SAMPLER})
+     * @param sampler   the sampler describing how to read {@code texture}
+     * @throws IllegalStateException if this pass has already been ended
+     */
+    public void bindFragmentSamplers(int firstSlot,
+                                     SdlGpuTexture texture,
+                                     SdlGpuSampler sampler) throws Throwable {
+        bindFragmentSamplers(firstSlot,
+                new TextureSamplerBinding(texture, sampler));
+    }
+
+    /**
      * Issues an indexed draw of {@code numIndices} primitives. Requires
      * a preceding {@link #bindIndexBuffer} call on this render pass.
      *
@@ -272,6 +360,27 @@ public final class SdlGpuRenderPass {
         // 8..11: offset (Uint32)
         array.set(ValueLayout.JAVA_INT, base + 8, offsetBytes);
         // 12..15: padding to 8-byte alignment (already zero from allocate)
+    }
+
+    /**
+     * Writes a single {@code SDL_GPUTextureSamplerBinding} (16 bytes:
+     * one texture pointer + one sampler pointer, no padding) into the
+     * pre-allocated {@code array} at element index {@code index}. The
+     * full 16 bytes are written so SDL3's debug-mode validation has
+     * nothing to complain about.
+     *
+     * <p>Used by {@link #bindFragmentSamplers(int, TextureSamplerBinding...)}
+     * (which writes one entry per element of the varargs) and indirectly
+     * by the {@code (SdlGpuTexture, SdlGpuSampler)} overload (which
+     * constructs a single {@link TextureSamplerBinding} first).
+     */
+    private static void writeTextureSamplerBinding(MemorySegment array, int index,
+                                                   TextureSamplerBinding binding) {
+        long base = index * SdlNative.SIZEOF_GPU_TEXTURE_SAMPLER_BINDING;
+        // 0..7: texture pointer (ADDRESS)
+        array.set(ValueLayout.ADDRESS, base, binding.texture().handle());
+        // 8..15: sampler pointer (ADDRESS)
+        array.set(ValueLayout.ADDRESS, base + 8, binding.sampler().handle());
     }
 
     /**
@@ -394,6 +503,26 @@ public final class SdlGpuRenderPass {
         public static final SdlFColor WHITE = new SdlFColor(1f, 1f, 1f, 1f);
         /** Transparent black. */
         public static final SdlFColor TRANSPARENT = new SdlFColor(0f, 0f, 0f, 0f);
+    }
+
+    /**
+     * One fragment-sampler binding pair, mirroring SDL3's
+     * {@code SDL_GPUTextureSamplerBinding} struct (16 bytes: one
+     * {@code SDL_GPUTexture*} pointer + one {@code SDL_GPUSampler*}
+     * pointer, no padding). Passed as a varargs to
+     * {@link #bindFragmentSamplers(int, TextureSamplerBinding...)}; the
+     * {@link #bindFragmentSamplers(int, SdlGpuTexture, SdlGpuSampler)}
+     * convenience overload constructs a single instance for you.
+     *
+     * <p>The {@code texture} must have been created with
+     * {@link SdlNative#SDL_GPU_TEXTUREUSAGE_SAMPLER}. The {@code sampler}
+     * was created via {@link SdlGpuDevice#createSampler(int, int, int, int, int, int, boolean, boolean)}.
+     *
+     * <p>Like {@link ColorTargetInfo} and {@link DepthStencilTargetInfo},
+     * this is a public nested record so callers can build bindings with
+     * Java's standard record syntax instead of C struct memory.
+     */
+    public record TextureSamplerBinding(SdlGpuTexture texture, SdlGpuSampler sampler) {
     }
 
     /**

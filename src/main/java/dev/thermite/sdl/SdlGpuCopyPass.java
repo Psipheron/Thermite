@@ -22,6 +22,9 @@ import static dev.thermite.sdl.SdlNative.*;
  * <ul>
  *   <li>{@link #uploadToBuffer(SdlGpuTransferBuffer, int, SdlGpuBuffer, int, int)} —
  *       encode a CPU-staging → GPU-buffer copy.</li>
+ *   <li>{@link #uploadToTexture(SdlGpuTransferBuffer, int, SdlGpuTexture, int, int, int, int)} —
+ *       encode a CPU-staging → GPU-texture copy of a tightly-packed
+ *       {@code width×height} 2D region at the given mip/level.</li>
  *   <li>{@link #end()} — close the copy pass.</li>
  * </ul>
  *
@@ -118,6 +121,116 @@ public final class SdlGpuCopyPass {
             region.set(ValueLayout.JAVA_INT, 12, sizeBytes);
 
             SDL_UploadToGPUBuffer.invokeExact(handle, loc, region, false);
+        }
+    }
+
+    /**
+     * Encodes an upload from a CPU-side transfer buffer staging area into
+     * a 2D texture's mip-level/array-layer. Two structs are populated and
+     * passed to {@code SDL_UploadToGPUTexture}:
+     *
+     * <ol>
+     *   <li>{@code SDL_GPUTextureTransferInfo} (24 bytes, verified by C
+     *       probe): {@code transfer_buffer} pointer + 4 Uint32 fields
+     *       (offset, pixels_per_row, rows_per_layer) + 4 bytes trailing
+     *       padding to 8-byte alignment.</li>
+     *   <li>{@code SDL_GPUTextureRegion} (40 bytes, verified by C
+     *       probe): {@code texture} pointer + 8 Uint32 fields
+     *       (mip_level, layer, x, y, z, w, h, d); no trailing padding.</li>
+     * </ol>
+     *
+     * <p>This overload targets the common <b>tightly-packed 2D region
+     * starting at origin (0,0,0)</b> case. It sets
+     * {@code pixels_per_row=0} and {@code rows_per_layer=0} in the
+     * transfer info — per the {@code SDL_GPUTextureTransferInfo} header
+     * comment, these zeroes tell SDL3 the source data is contiguous and
+     * let it derive pitch from {@code width × bytes_per_pixel}. It sets
+     * {@code x=y=z=0, d=1, w=width, h=height} in the region so the upload
+     * covers the full {@code width×height} area at the given mip/level.
+     * A future 3D / non-zero-origin / sub-region overload would expose
+     * the extra fields; for v9 the smoke test only needs this shape.
+     *
+     * <p>The transfer buffer must be mapped (or have been mapped and
+     * unmapped after the data was written) before this call; SDL3 reads
+     * the staging area at the time of {@code submit()}, not at the time
+     * of upload.
+     *
+     * <p>The {@code cycle} flag is passed as {@code false}: the typical
+     * v9 case is "upload data and let the GPU keep reading it as a
+     * sampled texture for many frames." Setting {@code cycle=true} tells
+     * SDL3 the staging buffer is single-use and it may rotate or free
+     * the buffer after the upload completes — useful for transient
+     * uploads but requires the caller to remap/repopulate the staging
+     * area every frame.
+     *
+     * @param transfer       source transfer buffer (CPU-mapped staging area)
+     * @param transferOffset byte offset within the transfer buffer
+     * @param target         destination GPU texture
+     * @param mipLevel       mip level to write into (0 for base level)
+     * @param layer          array-layer index (0 for non-array textures;
+     *                       for 2D_ARRAY, the slice; for CUBE, the face
+     *                       0..5; for CUBE_ARRAY, the slice×6 + face)
+     * @param width          width of the region in pixels (must be &gt; 0)
+     * @param height         height of the region in pixels (must be &gt; 0)
+     * @throws IllegalStateException if this pass has already been ended
+     * @throws IllegalArgumentException if {@code width <= 0} or
+     *         {@code height <= 0} or {@code mipLevel < 0} or
+     *         {@code layer < 0}
+     */
+    public void uploadToTexture(SdlGpuTransferBuffer transfer, int transferOffset,
+                                SdlGpuTexture target, int mipLevel, int layer,
+                                int width, int height) throws Throwable {
+        checkLive();
+        if (width <= 0) {
+            throw new IllegalArgumentException("width must be positive: " + width);
+        }
+        if (height <= 0) {
+            throw new IllegalArgumentException("height must be positive: " + height);
+        }
+        if (mipLevel < 0) {
+            throw new IllegalArgumentException("mipLevel must be >= 0: " + mipLevel);
+        }
+        if (layer < 0) {
+            throw new IllegalArgumentException("layer must be >= 0: " + layer);
+        }
+        try (Arena tmp = Arena.ofConfined()) {
+            // SDL_GPUTextureTransferInfo: 24 bytes total. Both struct
+            // pointers live for the duration of the SDL3 call (the arena
+            // is closed when the try-with-resources exits, after the
+            // invokeExact returns).
+            MemorySegment ti = tmp.allocate(SdlNative.SIZEOF_GPU_TEXTURE_TRANSFER_INFO);
+            // 0..7: transfer_buffer pointer (ADDRESS)
+            ti.set(ValueLayout.ADDRESS, 0, transfer.handle());
+            // 8..11: offset (Uint32)
+            ti.set(ValueLayout.JAVA_INT, 8, transferOffset);
+            // 12..15: pixels_per_row — 0 = contiguous, SDL3 derives pitch
+            ti.set(ValueLayout.JAVA_INT, 12, 0);
+            // 16..19: rows_per_layer — 0 = contiguous
+            ti.set(ValueLayout.JAVA_INT, 16, 0);
+            // 20..23: trailing padding to 8-byte alignment (already zero from allocate)
+
+            // SDL_GPUTextureRegion: 40 bytes total. Same arena scope.
+            MemorySegment region = tmp.allocate(SdlNative.SIZEOF_GPU_TEXTURE_REGION);
+            // 0..7: texture pointer (ADDRESS)
+            region.set(ValueLayout.ADDRESS, 0, target.handle());
+            // 8..11: mip_level (Uint32)
+            region.set(ValueLayout.JAVA_INT, 8, mipLevel);
+            // 12..15: layer (Uint32)
+            region.set(ValueLayout.JAVA_INT, 12, layer);
+            // 16..19: x (Uint32) — origin x, 0 for full-region upload
+            region.set(ValueLayout.JAVA_INT, 16, 0);
+            // 20..23: y (Uint32) — origin y, 0 for full-region upload
+            region.set(ValueLayout.JAVA_INT, 20, 0);
+            // 24..27: z (Uint32) — origin z, 0 for 2D texture
+            region.set(ValueLayout.JAVA_INT, 24, 0);
+            // 28..31: w (Uint32) — region width in pixels
+            region.set(ValueLayout.JAVA_INT, 28, width);
+            // 32..35: h (Uint32) — region height in pixels
+            region.set(ValueLayout.JAVA_INT, 32, height);
+            // 36..39: d (Uint32) — region depth (1 for 2D texture)
+            region.set(ValueLayout.JAVA_INT, 36, 1);
+
+            SDL_UploadToGPUTexture.invokeExact(handle, ti, region, false);
         }
     }
 

@@ -489,6 +489,89 @@ public final class SdlNative {
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
 
     /**
+     * {@code SDL_GPUSampler* SDL_CreateGPUSampler(SDL_GPUDevice*,
+     * const SDL_GPUSamplerCreateInfo*)}. Returns NULL on failure; consult
+     * {@link #SDL_GetError} in that case.
+     *
+     * <p>The {@code SDL_GPUSamplerCreateInfo*} points at a struct of size
+     * {@link #SIZEOF_GPU_SAMPLER_CREATE_INFO} bytes (52 bytes, verified by
+     * running a probe against the installed {@code libSDL3.dylib}). See
+     * {@link SdlGpuSampler} for the layout and how {@link SdlGpuDevice}
+     * exposes this through {@code createSampler}.
+     *
+     * <p>The returned sampler must be released with
+     * {@link #SDL_ReleaseGPUSampler} before the {@link SdlGpuDevice} that
+     * created it; SDL3 does not cascade destruction through dependent
+     * resources.
+     */
+    public static final MethodHandle SDL_CreateGPUSampler = downcall("SDL_CreateGPUSampler",
+            FunctionDescriptor.of(ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /** {@code void SDL_ReleaseGPUSampler(SDL_GPUDevice*, SDL_GPUSampler*)}. */
+    public static final MethodHandle SDL_ReleaseGPUSampler = downcall("SDL_ReleaseGPUSampler",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code void SDL_BindGPUVertexSamplers(SDL_GPURenderPass*, Uint32 first_slot,
+     * const SDL_GPUTextureSamplerBinding*, Uint32 num_bindings)}. The
+     * bindings array is an {@code SDL_GPUTextureSamplerBinding[num_bindings]}
+     * contiguous block of {@link #SIZEOF_GPU_TEXTURE_SAMPLER_BINDING}-byte
+     * structs (16 bytes each: texture pointer + sampler pointer, no padding).
+     *
+     * <p>Vertex-stage samplers must be declared with
+     * {@code [[buffer(N)]]} on the shader side; see SDL3 docs on
+     * {@code SDL_GPUShaderCreateInfo.num_samplers} for the matching
+     * count.
+     */
+    public static final MethodHandle SDL_BindGPUVertexSamplers = downcall(
+            "SDL_BindGPUVertexSamplers",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT), SDL);
+
+    /**
+     * {@code void SDL_BindGPUFragmentSamplers(SDL_GPURenderPass*, Uint32 first_slot,
+     * const SDL_GPUTextureSamplerBinding*, Uint32 num_bindings)}. Same
+     * layout as {@link #SDL_BindGPUVertexSamplers}; the slot range is
+     * independent of the vertex stage's range, so a fragment sampler at
+     * slot 0 coexists with a vertex sampler at slot 0. The shader must
+     * declare the matching sampler count via
+     * {@code SDL_GPUShaderCreateInfo.num_samplers} at creation time, and
+     * each binding's texture must have been created with
+     * {@code SDL_GPU_TEXTUREUSAGE_SAMPLER}.
+     */
+    public static final MethodHandle SDL_BindGPUFragmentSamplers = downcall(
+            "SDL_BindGPUFragmentSamplers",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT), SDL);
+
+    /**
+     * {@code void SDL_UploadToGPUTexture(SDL_GPUCopyPass*,
+     * const SDL_GPUTextureTransferInfo*, const SDL_GPUTextureRegion*,
+     * bool cycle)}. Two structs populated and passed:
+     *
+     * <ul>
+     *   <li>{@code SDL_GPUTextureTransferInfo} (24 bytes) — transfer buffer
+     *       pointer + offset + pitch + rows-per-layer, all 32-bit</li>
+     *   <li>{@code SDL_GPUTextureRegion} (40 bytes) — texture pointer + 8
+     *       Uint32 fields (mip_level, layer, x, y, z, w, h, d)</li>
+     * </ul>
+     *
+     * <p>Setting {@code pixels_per_row=0} and {@code rows_per_layer=0} in
+     * the transfer info tells SDL3 the source data is tightly packed
+     * (per the {@code SDL_GPUTextureTransferInfo} header comment in
+     * {@code SDL_gpu.h}). Used by the v9 textured-cube smoke test to push
+     * the checkerboard pattern into the cube's face texture.
+     */
+    public static final MethodHandle SDL_UploadToGPUTexture = downcall(
+            "SDL_UploadToGPUTexture",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_BOOLEAN), SDL);
+
+    /**
      * {@code bool SDL_GPUTextureSupportsFormat(SDL_GPUDevice*,
      * SDL_GPUTextureFormat format, SDL_GPUTextureType type,
      * SDL_GPUTextureUsageFlags usage)}. Returns true if the format/type/
@@ -701,15 +784,58 @@ public final class SdlNative {
     /** {@code SDL_GPU_FRONTFACE_CLOCKWISE=1}. */
     public static final int SDL_GPU_FRONTFACE_CLOCKWISE = 1;
 
-    // Compare ops.
+    // Compare ops — sequential starting at INVALID=0 (verified via
+    // a small probe against the installed libSDL3.dylib).
     /** {@code SDL_GPU_COMPAREOP_INVALID=0}. */
     public static final int SDL_GPU_COMPAREOP_INVALID = 0;
+
+    /** {@code SDL_GPU_COMPAREOP_NEVER=1}. Sampler compare op "always fail". */
+    public static final int SDL_GPU_COMPAREOP_NEVER = 1;
+
+    /** {@code SDL_GPU_COMPAREOP_LESS=2}. */
+    public static final int SDL_GPU_COMPAREOP_LESS = 2;
+
+    /** {@code SDL_GPU_COMPAREOP_EQUAL=3}. */
+    public static final int SDL_GPU_COMPAREOP_EQUAL = 3;
 
     /** {@code SDL_GPU_COMPAREOP_LESS_OR_EQUAL=4}. Used by v9 step-3 depth test. */
     public static final int SDL_GPU_COMPAREOP_LESS_OR_EQUAL = 4;
 
+    /** {@code SDL_GPU_COMPAREOP_GREATER=5}. */
+    public static final int SDL_GPU_COMPAREOP_GREATER = 5;
+
+    /** {@code SDL_GPU_COMPAREOP_NOT_EQUAL=6}. */
+    public static final int SDL_GPU_COMPAREOP_NOT_EQUAL = 6;
+
+    /** {@code SDL_GPU_COMPAREOP_GREATER_OR_EQUAL=7}. */
+    public static final int SDL_GPU_COMPAREOP_GREATER_OR_EQUAL = 7;
+
     /** {@code SDL_GPU_COMPAREOP_ALWAYS=8}. */
     public static final int SDL_GPU_COMPAREOP_ALWAYS = 8;
+
+    // Sampler filter — sequential.
+    /** {@code SDL_GPU_FILTER_NEAREST=0}. Point sampling (no interpolation). */
+    public static final int SDL_GPU_FILTER_NEAREST = 0;
+
+    /** {@code SDL_GPU_FILTER_LINEAR=1}. Bilinear / trilinear sampling. */
+    public static final int SDL_GPU_FILTER_LINEAR = 1;
+
+    // Sampler mipmap mode — sequential.
+    /** {@code SDL_GPU_SAMPLERMIPMAPMODE_NEAREST=0}. Mip level chosen by nearest match. */
+    public static final int SDL_GPU_SAMPLERMIPMAPMODE_NEAREST = 0;
+
+    /** {@code SDL_GPU_SAMPLERMIPMAPMODE_LINEAR=1}. Linear blend between mip levels. */
+    public static final int SDL_GPU_SAMPLERMIPMAPMODE_LINEAR = 1;
+
+    // Sampler address mode — sequential.
+    /** {@code SDL_GPU_SAMPLERADDRESSMODE_REPEAT=0}. Wrap the UV coordinates. */
+    public static final int SDL_GPU_SAMPLERADDRESSMODE_REPEAT = 0;
+
+    /** {@code SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT=1}. Mirror on each integer boundary. */
+    public static final int SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT = 1;
+
+    /** {@code SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE=2}. Clamp UVs to [0,1]. */
+    public static final int SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE = 2;
 
     // Blend factors.
     /** {@code SDL_GPU_BLENDFACTOR_INVALID=0}. */
@@ -734,12 +860,21 @@ public final class SdlNative {
 
     // Texture formats — only the ones we currently need.
     /**
+     * {@code SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM=4}. Standard 8-bit-per-channel
+     * unsigned-normalized RGBA texture format. Used for sampled textures
+     * (the v9 textured-cube smoke test's checkerboard pattern lives on a
+     * texture of this format with {@link #SDL_GPU_TEXTUREUSAGE_SAMPLER}).
+     * C-probe verified against the installed {@code libSDL3.dylib} (enum
+     * ordering: {@code INVALID=0}, {@code A8=1}, {@code R8=2},
+     * {@code R8G8=3}, {@code R8G8B8A8=4}).
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM = 4;
+
+    /**
      * {@code SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM=12}. The standard swapchain
      * format on Windows + Linux; SDL3 maps macOS CAMetalLayer BGRA to this
-     * format regardless of physical pixel order. Computed by counting enum
-     * members from {@code INVALID=0} in {@code SDL_gpu.h} (A8=1, R8=2,
-     * R8G8=3, R8G8B8A8=4, R16=5, R16G16=6, R16G16B16A16=7, R10G10B10A2=8,
-     * B5G6R5=9, B5G5R5A1=10, B4G4R4A4=11, B8G8R8A8=12).
+     * format regardless of physical pixel order. C-probe verified against
+     * the installed {@code libSDL3.dylib}.
      */
     public static final int SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM = 12;
 
@@ -1104,6 +1239,76 @@ public final class SdlNative {
      * naturally 8-byte aligned with no extra padding needed.)
      */
     public static final long SIZEOF_GPU_DEPTH_STENCIL_TARGET_INFO = 32L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUSamplerCreateInfo}, including
+     * trailing padding. Layout (SDL_gpu.h; offsets verified against the
+     * installed {@code libSDL3.dylib} via {@code offsetof} probe):
+     *
+     * <pre>
+     * offset  field                       layout
+     *      0  min_filter                  JAVA_INT (4)
+     *      4  mag_filter                  JAVA_INT (4)
+     *      8  mipmap_mode                 JAVA_INT (4)
+     *     12  address_mode_u              JAVA_INT (4)
+     *     16  address_mode_v              JAVA_INT (4)
+     *     20  address_mode_w              JAVA_INT (4)
+     *     24  mip_lod_bias                JAVA_FLOAT (4)
+     *     28  max_anisotropy              JAVA_FLOAT (4)
+     *     32  compare_op                  JAVA_INT (4)
+     *     36  min_lod                     JAVA_FLOAT (4)
+     *     40  max_lod                     JAVA_FLOAT (4)
+     *     44  enable_anisotropy           JAVA_BOOLEAN (1)
+     *     45  enable_compare              JAVA_BOOLEAN (1)
+     *     46  padding1                    JAVA_BYTE (1)
+     *     47  padding2                    JAVA_BYTE (1)
+     *     48  props                       JAVA_INT (4)
+     * </pre>
+     *
+     * Total 52 bytes. The trailing 4 padding bytes that some SDL3 structs
+     * carry are absent here because {@code props} ends at offset 52, which
+     * is already 4-byte aligned (the {@code SDL_GPUSamplerCreateInfo}
+     * struct ends right there — no trailing 8-byte-alignment padding
+     * needed).
+     */
+    public static final long SIZEOF_GPU_SAMPLER_CREATE_INFO = 52L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUTextureSamplerBinding}:
+     * texture pointer (8) + sampler pointer (8) = 16 bytes. No padding
+     * (already 8-byte aligned). Used by both {@link #SDL_BindGPUVertexSamplers}
+     * and {@link #SDL_BindGPUFragmentSamplers}; the binding array is
+     * {@code SDL_GPUTextureSamplerBinding[num_bindings]} contiguous.
+     */
+    public static final long SIZEOF_GPU_TEXTURE_SAMPLER_BINDING = 16L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUTextureTransferInfo}:
+     * transfer_buffer pointer (8) + offset Uint32 (4) + pitch Uint32 (4) +
+     * rows_per_layer Uint32 (4) + 4 bytes trailing padding = 24. Used as
+     * the source side of {@link #SDL_UploadToGPUTexture}.
+     *
+     * <p>Setting {@code pixels_per_row=0} and {@code rows_per_layer=0}
+     * tells SDL3 the source data is tightly packed (default per the
+     * {@code SDL_GPUTextureTransferInfo} header comment). Verified via
+     * {@code sizeof(SDL_GPUTextureTransferInfo)} probe against the
+     * installed {@code libSDL3.dylib}.
+     */
+    public static final long SIZEOF_GPU_TEXTURE_TRANSFER_INFO = 24L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUTextureRegion}: texture
+     * pointer (8) + 8 × Uint32 fields (mip_level, layer, x, y, z, w, h,
+     * d) = 40 bytes; no trailing padding (the struct is naturally 4-byte
+     * aligned and the compiler picked the smaller alignment). Used as
+     * the destination side of {@link #SDL_UploadToGPUTexture}.
+     *
+     * <p>Verified via {@code sizeof(SDL_GPUTextureRegion)} probe against
+     * the installed {@code libSDL3.dylib}. For an 8×8 RGBA8 2D upload
+     * at mip 0 / layer 0 / offset (0,0,0): set {@code w=8, h=8, d=1}
+     * and the rest to 0.
+     */
+    public static final long SIZEOF_GPU_TEXTURE_REGION = 40L;
 
     // ─── GLFW downcalls ─────────────────────────────────────────────────────
 

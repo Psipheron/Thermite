@@ -121,21 +121,38 @@ public final class SdlGpuSmokeTest {
 
     private static void runGpuPhases(SdlGpuDevice device, SdlGpuWindow window,
                                      MemorySegment glfwWindow) throws Throwable {
-        // ── Vertex data: a unit cube (8 corners × float3) ────────────────
+        // ── Vertex data: a unit cube (8 corners × (float3 + float2)) ────
         // Vertex indices map to (x,y,z) = (bit 0, bit 1, bit 2) sign-coded:
         //   0 = (-,-,-)   1 = (+,-,-)   2 = (+,+,-)   3 = (-,+,-)
         //   4 = (-,-,+)   5 = (+,-,+)   6 = (+,+,+)   7 = (-,+,+)
         // 12 triangles, 36 indices, CCW from outside, CULLMODE_BACK wired
         // in the pipeline so back-faces drop out.
-        final float[] positions = {
-                -1f, -1f, -1f,  // 0
-                +1f, -1f, -1f,  // 1
-                +1f, +1f, -1f,  // 2
-                -1f, +1f, -1f,  // 3
-                -1f, -1f, +1f,  // 4
-                +1f, -1f, +1f,  // 5
-                +1f, +1f, +1f,  // 6
-                -1f, +1f, +1f,  // 7
+        //
+        // Each vertex carries a (u, v) UV pair in [0, 1]. UVs are face-
+        // aligned projections of the cube's local axes so the checkerboard
+        // pattern moves with the cube as it rotates:
+        //
+        //   +Z face: u = (x+1)/2, v = (y+1)/2   (verts 4, 5, 6, 7)
+        //   -Z face: u = (x+1)/2, v = (y+1)/2   (verts 0, 3, 2, 1)
+        //   +X face: u = (1-z)/2, v = (y+1)/2   (verts 1, 2, 6, 5)
+        //   -X face: u = (z+1)/2, v = (y+1)/2   (verts 4, 7, 3, 0)
+        //   +Y face: u = (x+1)/2, v = (1-z)/2   (verts 7, 6, 2, 3)
+        //   -Y face: u = (x+1)/2, v = (z+1)/2   (verts 4, 0, 1, 5)
+        //
+        // Layout per vertex: 5 floats (20 bytes), in order pos.x, pos.y,
+        // pos.z, u, v. Vertex input state has one FLOAT3 attribute at
+        // location 0 (offset 0) and one FLOAT2 attribute at location 1
+        // (offset 12), both reading from slot 0.
+        final float[] cubeVerts = {
+                // pos.x   pos.y   pos.z   u      v
+                /* 0 -Z,-Y,-X corner */ -1f, -1f, -1f,  0.0f, 0.0f,
+                /* 1 +Z,-Y,-X corner */ -1f, -1f, +1f,  0.0f, 1.0f,
+                /* 2 +Z,+Y,-X corner */ -1f, +1f, +1f,  1.0f, 1.0f,
+                /* 3 -Z,+Y,-X corner */ -1f, +1f, -1f,  1.0f, 0.0f,
+                /* 4 -Z,-Y,+X corner */ +1f, -1f, -1f,  0.0f, 0.0f,
+                /* 5 +Z,-Y,+X corner */ +1f, -1f, +1f,  0.0f, 1.0f,
+                /* 6 +Z,+Y,+X corner */ +1f, +1f, +1f,  1.0f, 1.0f,
+                /* 7 -Z,+Y,+X corner */ +1f, +1f, -1f,  1.0f, 0.0f,
         };
         final short[] indices = {
                 // +Z face (front)
@@ -151,7 +168,7 @@ public final class SdlGpuSmokeTest {
                 // -Y face (bottom)
                 4, 0, 1,   4, 1, 5,
         };
-        final int vertexBytes = positions.length * Float.BYTES; // 96
+        final int vertexBytes = cubeVerts.length * Float.BYTES; // 160 (8 verts × 5 floats × 4 bytes)
         final int indexBytes = indices.length * Short.BYTES;    // 72
 
         // Create the GPU-side vertex + index buffers. Staging transfer
@@ -163,47 +180,67 @@ public final class SdlGpuSmokeTest {
                 SDL_GPU_BUFFERUSAGE_INDEX, indexBytes)) {
 
             // ── Inline MSL shaders ────────────────────────────────────────
-            // Vertex shader reads from [[buffer(0)]] (bound at slot 0 via
-            // vertex_input_state) using [[vertex_id]] to index the float3
-            // array. v9 step-4 takes a 4×4 MVP via pushVertexUniformData
-            // on slot 0 (perspective × view × rotation, computed per frame
-            // in Java), so the cube actually spins instead of staying at
-            // its identity-MVP pose.
+            // Vertex shader reads position (attribute 0) + UV (attribute 1)
+            // from the combined vertex buffer at slot 0, multiplies the
+            // position by the MVP pushed to uniform-buffer slot 0, and
+            // forwards the UV to the fragment stage via the VOut struct.
             //
-            // Note: MSL puts float4x4 / float4 in the `metal::` namespace.
-            // The bare identifier works in shader source files compiled by
-            // xcrun metal, but SDL3 feeds the source to MTLLibrary which
-            // expects the qualified name — `unknown type name 'float4x4'`
-            // is the symptom if you forget.
+            // Fragment shader samples the bound checkerboard texture with
+            // `tex.sample(s, in.uv)` and returns the result as the output
+            // colour. Declares one texture+sampler pair at slot 0, which
+            // matches the SDL_GPUShaderCreateInfo.num_samplers=1 we pass
+            // to createShader. The matching bindFragmentSamplers call
+            // lives in the per-frame render-pass body below.
+            //
+            // Note: MSL puts float4x4 / float4 / texture2d / sampler in
+            // the `metal::` namespace. The bare identifiers work in shader
+            // source files compiled by xcrun metal, but SDL3 feeds the
+            // source to MTLLibrary which expects the qualified names —
+            // `unknown type name 'float4x4'` / `unknown type name
+            // 'texture2d'` are the symptoms if you forget.
             String vertexMSL =
-                    "struct VIn { float3 pos [[attribute(0)]]; };\n"
-                  + "vertex float4 vsMain(VIn in [[stage_in]],\n"
+                    "struct VIn { float3 pos [[attribute(0)]];\n"
+                  + "             float2 uv  [[attribute(1)]]; };\n"
+                  + "struct VOut { float4 pos [[position]];\n"
+                  + "              float2 uv; };\n"
+                  + "vertex VOut vsMain(VIn in [[stage_in]],\n"
                   + "                   constant metal::float4x4& mvp [[buffer(0)]]) {\n"
-                  + "  return mvp * float4(in.pos, 1);\n"
+                  + "  VOut out;\n"
+                  + "  out.pos = mvp * float4(in.pos, 1);\n"
+                  + "  out.uv = in.uv;\n"
+                  + "  return out;\n"
                   + "}\n";
-            String fragmentMSL = "fragment float4 fsMain() {\n"
-                    + "  return float4(1.0, 0.4, 0.7, 1.0);\n"
-                    + "}\n";
+            String fragmentMSL =
+                    "struct FragmentIn { float2 uv; };\n"
+                  + "fragment float4 fsMain(FragmentIn in [[stage_in]],\n"
+                  + "                      metal::texture2d<float> tex [[texture(0)]],\n"
+                  + "                      metal::sampler s [[sampler(0)]]) {\n"
+                  + "  return tex.sample(s, in.uv);\n"
+                  + "}\n";
 
             try (SdlGpuShader vertexShader = device.createShader(
                     SDL_GPU_SHADERFORMAT_MSL, SDL_GPU_SHADERSTAGE_VERTEX,
                     vertexMSL, "vsMain");
                  SdlGpuShader fragmentShader = device.createShader(
                     SDL_GPU_SHADERFORMAT_MSL, SDL_GPU_SHADERSTAGE_FRAGMENT,
-                    fragmentMSL, "fsMain")) {
+                    fragmentMSL, "fsMain", /* numSamplers= */ 1)) {
 
-                // Vertex input state: one buffer slot at slot 0, pitch 12
-                // bytes (one float3 = 12 bytes), per-vertex; one FLOAT3
-                // attribute at location 0 reading from slot 0 at offset 0.
+                // Vertex input state: one buffer slot at slot 0, pitch 20
+                // bytes (one float3 + one float2 = 5 × 4 = 20 bytes),
+                // per-vertex. Two attributes: a FLOAT3 at location 0
+                // reading from slot 0 at offset 0 (position) and a FLOAT2
+                // at location 1 reading from slot 0 at offset 12 (UV).
                 SdlGpuGraphicsPipeline.VertexInputDescription viDesc =
                         new SdlGpuGraphicsPipeline.VertexInputDescription(
                                 new SdlGpuGraphicsPipeline.VertexBufferDescription[] {
                                         new SdlGpuGraphicsPipeline.VertexBufferDescription(
-                                                0, 12, SDL_GPU_VERTEXINPUTRATE_VERTEX, 0),
+                                                0, 20, SDL_GPU_VERTEXINPUTRATE_VERTEX, 0),
                                 },
                                 new SdlGpuGraphicsPipeline.VertexAttribute[] {
                                         new SdlGpuGraphicsPipeline.VertexAttribute(
                                                 0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0),
+                                        new SdlGpuGraphicsPipeline.VertexAttribute(
+                                                1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 12),
                                 });
 
                 try (SdlGpuGraphicsPipeline pipeline = device.createGraphicsPipeline(
@@ -213,15 +250,52 @@ public final class SdlGpuSmokeTest {
                         viDesc,
                         vertexShader, fragmentShader)) {
                     System.out.println("[Smoke] cube shaders + pipeline + buffers created ("
-                            + positions.length / 3 + " vertices, "
-                            + indices.length / 3 + " triangles)");
+                            + cubeVerts.length / 5 + " vertices (pos+uv), "
+                            + indices.length / 3 + " triangles, pitch 20 bytes)");
 
                     // Upload vertex + index arrays via copy passes.
-                    uploadFloats(device, vertexBuffer, positions, vertexBytes, "v9-step4-upload-vertices");
+                    uploadFloats(device, vertexBuffer, cubeVerts, vertexBytes, "v9-step4-upload-vertices");
                     uploadShorts(device, indexBuffer, indices, indexBytes, "v9-step4-upload-indices");
 
-                    runSwapchainAcquirePhase(device, window, glfwWindow,
-                            pipeline, vertexBuffer, indexBuffer);
+                    // (v9 textured cube) Create the 8×8 RGBA8 checkerboard
+                    // texture, upload the pixel data once, and create the
+                    // NEAREST/CLAMP sampler. The texture + sampler are
+                    // bound per-frame in the render pass via
+                    // pass.bindFragmentSamplers(0, ...).
+                    final int texW = 8, texH = 8;
+                    byte[] checkerRgba = makeCheckerboard(texW, texH);
+                    SdlGpuTexture checkerboard = device.createTexture(
+                            SDL_GPU_TEXTURETYPE_2D,
+                            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                            SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                            texW, texH,
+                            /* layerCountOrDepth= */ 1,
+                            /* numLevels=          */ 1,
+                            SDL_GPU_SAMPLECOUNT_1);
+                    try {
+                        uploadBytes(device, checkerboard, checkerRgba,
+                                texW, texH, /* mipLevel= */ 0,
+                                "v9-step4-upload-checkerboard");
+                        SdlGpuSampler sampler = device.createSampler(
+                                SDL_GPU_FILTER_NEAREST, SDL_GPU_FILTER_NEAREST,
+                                SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
+                                SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                                SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                                SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                                /* enableAnisotropy= */ false,
+                                /* enableCompare=    */ false);
+                        try {
+                            System.out.println("[Smoke] checkerboard 8x8 R8G8B8A8 texture + "
+                                    + "NEAREST/CLAMP sampler created and uploaded");
+                            runSwapchainAcquirePhase(device, window, glfwWindow,
+                                    pipeline, vertexBuffer, indexBuffer,
+                                    checkerboard, sampler);
+                        } finally {
+                            sampler.close();
+                        }
+                    } finally {
+                        checkerboard.close();
+                    }
                 }
             }
         }
@@ -270,6 +344,97 @@ public final class SdlGpuSmokeTest {
     }
 
     /**
+     * Stages raw RGBA8 pixel bytes into {@code target} via the texture
+     * upload path. The byte layout is tightly-packed
+     * {@code width × height × 4} bytes — left-to-right, top-to-bottom.
+     * Maps a transfer buffer, copies the bytes in, unmaps, then encodes
+     * {@code SDL_UploadToGPUTexture} via a one-shot copy pass.
+     *
+     * <p>Used by the v9 textured-cube smoke test to push the 8×8
+     * checkerboard pattern into a SAMPLER-capable RGBA8 texture once,
+     * before the render loop begins (the texture data is static, so
+     * re-uploading per frame would be wasted work).
+     */
+    private static void uploadBytes(SdlGpuDevice device, SdlGpuTexture target,
+                                    byte[] pixels, int width, int height,
+                                    int mipLevel, String debugLabel) throws Throwable {
+        int byteCount = pixels.length;
+        try (SdlGpuTransferBuffer staging = device.createTransferBuffer(
+                SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, byteCount)) {
+            MemorySegment mapped = staging.map(false);
+            try {
+                // Per-byte write loop. MemorySegment.copy has no byte-array
+                // source overload (only MemorySegment ↔ MemorySegment), so
+                // for a 256-byte 8×8 RGBA8 upload the per-byte loop is
+                // fine — at this size it's faster than the bookkeeping of
+                // a staging arena + Arena.allocateFrom(JAVA_BYTE, byte[]).
+                for (int i = 0; i < byteCount; i++) {
+                    mapped.set(ValueLayout.JAVA_BYTE, i, pixels[i]);
+                }
+            } finally {
+                staging.unmap();
+            }
+            runTextureCopyPass(device, staging, target, width, height,
+                    mipLevel, debugLabel);
+        }
+    }
+
+    /**
+     * Generates an {@code width × height × 4}-byte RGBA8 checkerboard
+     * pattern. Even-indexed cells are opaque white; odd-indexed cells are
+     * opaque red. The contrast is high enough to be unambiguously visible
+     * even when the texture is sampled with NEAREST and the cube is
+     * rotating. Returns a freshly-allocated byte array (caller-owned).
+     */
+    private static byte[] makeCheckerboard(int width, int height) {
+        byte[] rgba = new byte[width * height * 4];
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int i = (y * width + x) * 4;
+                boolean white = ((x + y) & 1) == 0;
+                rgba[i + 0] = white ? (byte) 0xFF : (byte) 0xE0; // R
+                rgba[i + 1] = white ? (byte) 0xFF : (byte) 0x10; // G
+                rgba[i + 2] = white ? (byte) 0xFF : (byte) 0x10; // B
+                rgba[i + 3] = (byte) 0xFF;                        // A
+            }
+        }
+        return rgba;
+    }
+
+    /**
+     * Encodes one {@code SDL_UploadToGPUTexture} copy in a one-shot
+     * command buffer. Used by {@link #uploadBytes} for the textured-cube
+     * smoke test's 8×8 RGBA8 checkerboard. Counterpart of
+     * {@link #runCopyPass} which encodes buffer-to-buffer copies.
+     */
+    private static void runTextureCopyPass(SdlGpuDevice device,
+                                           SdlGpuTransferBuffer staging, SdlGpuTexture target,
+                                           int width, int height, int mipLevel,
+                                           String debugLabel) throws Throwable {
+        SdlGpuCommandBuffer cmdbuf = device.acquireCommandBuffer();
+        try {
+            SdlGpuCopyPass copy = cmdbuf.beginCopyPass();
+            try {
+                copy.uploadToTexture(staging, 0, target, mipLevel, /* layer= */ 0,
+                        width, height);
+                copy.end();
+            } catch (Throwable t) {
+                try { copy.end(); } catch (Throwable endErr) {
+                    System.err.println("[Smoke] copy.end on error path also failed: " + endErr);
+                }
+                throw t;
+            }
+            cmdbuf.insertDebugLabel(debugLabel);
+            cmdbuf.submit();
+        } catch (Throwable t) {
+            try { cmdbuf.submit(); } catch (Throwable submitErr) {
+                System.err.println("[Smoke] upload cmdbuf submit on error path also failed: " + submitErr);
+            }
+            throw t;
+        }
+    }
+
+    /**
      * Encodes one {@code SDL_UploadToGPUBuffer} copy in a one-shot
      * command buffer. Shared by the float + short upload helpers.
      */
@@ -302,7 +467,9 @@ public final class SdlGpuSmokeTest {
                                                  MemorySegment glfwWindow,
                                                  SdlGpuGraphicsPipeline pipeline,
                                                  SdlGpuBuffer vertexBuffer,
-                                                 SdlGpuBuffer indexBuffer) throws Throwable {
+                                                 SdlGpuBuffer indexBuffer,
+                                                 SdlGpuTexture checkerboard,
+                                                 SdlGpuSampler sampler) throws Throwable {
         int swapW = 0, swapH = 0;
         boolean acquired = false;
         // Depth texture holder. Slot 0 holds the current depth texture;
@@ -378,6 +545,11 @@ public final class SdlGpuSmokeTest {
                             pass.bindVertexBuffers(0, vertexBuffer);
                             pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
                             pass.bindGraphicsPipeline(pipeline.handle());
+                            // (v9 textured cube) Bind the checkerboard texture
+                            // + NEAREST/CLAMP sampler to fragment slot 0.
+                            // The fragment shader's `[[texture(0)]]` /
+                            // `[[sampler(0)]]` decorations match this slot.
+                            pass.bindFragmentSamplers(0, checkerboard, sampler);
                             // 36 indices = 12 triangles, drawn from a
                             // single combined vertex buffer.
                             pass.drawIndexedPrimitives(36, 1, 0, 0, 0);
