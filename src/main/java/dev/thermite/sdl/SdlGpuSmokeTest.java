@@ -573,14 +573,13 @@ public final class SdlGpuSmokeTest {
                         // back faces get culled by CULLMODE_BACK.
                         SdlGpuRenderPass pass = cmdbuf.beginRenderPass(
                                 new SdlGpuRenderPass.ColorTargetInfo[]{
-                                        // (v9 step-6) RED clear so we can
-                                        // distinguish "draw call not producing
-                                        // fragments" (entire window = red) from
-                                        // "swapchain not presenting at all"
-                                        // (entire window = stale blue from a
-                                        // previous frame, if any).
+                                        // (v9 step-7) Sky-blue clear so the
+                                        // bright-green fragment output is
+                                        // unambiguously visible against it
+                                        // (matching the diagnostic v9 step-6
+                                        // shader that emits solid green).
                                         SdlGpuRenderPass.ColorTargetInfo.forClear(
-                                                tex.texture(), 1.0f, 0.0f, 0.0f, 1.0f),
+                                                tex.texture(), 0.4f, 0.6f, 0.9f, 1.0f),
                                 },
                                 SdlGpuRenderPass.DepthStencilTargetInfo.forClearDepth(
                                         depth.handle(), 1.0f));

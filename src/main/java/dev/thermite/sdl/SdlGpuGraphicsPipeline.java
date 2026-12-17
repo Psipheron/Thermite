@@ -40,9 +40,13 @@ import static dev.thermite.sdl.SdlNative.*;
  * shader; the v9 smoke test passes one FLOAT2 attribute at location 0
  * fed from a {@code SdlGpuBuffer} bound at slot 0.
  *
- * <p><b>Layout of {@code SDL_GPUGraphicsPipelineCreateInfo}.</b> 192
- * bytes, with the rasterizer/multisample/depth-stencil/target sub-
- * structs inlined (not pointers). The full offset table lives in
+ * <p><b>Layout of {@code SDL_GPUGraphicsPipelineCreateInfo}.</b> 168
+ * bytes total — not 192 as previously assumed. The rasterizer,
+ * multisample, depth-stencil, and target sub-structs are all smaller
+ * than the old documentation suggested (because they have less
+ * trailing padding), so each one's starting offset is 4–8 bytes
+ * earlier than the v9 step-6 layout. Verified by a C probe against the
+ * installed {@code libSDL3.dylib}; the full offset table lives in
  * {@link SdlNative#SIZEOF_GPU_GRAPHICS_PIPELINE_CREATE_INFO}'s javadoc.
  */
 public final class SdlGpuGraphicsPipeline implements AutoCloseable {
@@ -184,39 +188,50 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
 
         MemorySegment pipelineHandle;
         try (Arena tmp = Arena.ofConfined()) {
-            // Allocate the SDL_GPUGraphicsPipelineCreateInfo and all its
-            // inline sub-structs (VertexInputState, RasterizerState,
-            // MultisampleState, DepthStencilState, GraphicsPipelineTargetInfo)
-            // plus the color desc array and the two vertex-input arrays.
+            // Allocate the SDL_GPUGraphicsPipelineCreateInfo (168 bytes
+            // total, NOT 192) plus the inline ColorTargetDescription (36
+            // bytes) and the two vertex-input arrays.
+            //
+            // The C layout (verified by offsetof probe against
+            // libSDL3.dylib, see SdlNative's javadoc):
+            //
+            //   0   vertex_shader                ADDRESS (8)
+            //   8   fragment_shader              ADDRESS (8)
+            //  16   vertex_input_state           VertexInputState (32)
+            //  48   primitive_type               JAVA_INT (4)
+            //  52   rasterizer_state             RasterizerState (28)
+            //  80   multisample_state            MultisampleState (12)
+            //  92   depth_stencil_state          DepthStencilState (44)
+            // 136   target_info                  PipelineTargetInfo (24)
+            // 160   props                        JAVA_INT (4)
+            // 164..167                           trailing padding
             MemorySegment info = tmp.allocate(SIZEOF_GPU_GRAPHICS_PIPELINE_CREATE_INFO);
             MemorySegment colorDesc = tmp.allocate(SIZEOF_GPU_COLOR_TARGET_DESCRIPTION);
 
-            // ── SDL_GPUColorTargetDescription at colorDesc (40 bytes) ──
-            // Layout:
-            //   offset 0  format                  JAVA_INT (4)
-            //   offset 4  blend_state             SDL_GPUColorTargetBlendState (32 bytes):
-            //     offset  0  src_color_blendfactor   JAVA_INT (4)
+            // ── SDL_GPUColorTargetDescription at colorDesc (36 bytes) ──
+            // Layout (verified by C offsetof probe):
+            //   offset 0  format             JAVA_INT (4) (SDL_GPUTextureFormat)
+            //   offset 4  blend_state        SDL_GPUColorTargetBlendState (32 bytes):
+            //     offset  0  src_color_blendfactor   JAVA_INT (4) (BlendFactor)
             //     offset  4  dst_color_blendfactor   JAVA_INT (4)
-            //     offset  8  color_blend_op          JAVA_INT (4)
+            //     offset  8  color_blend_op          JAVA_INT (4) (BlendOp)
             //     offset 12  src_alpha_blendfactor   JAVA_INT (4)
             //     offset 16  dst_alpha_blendfactor   JAVA_INT (4)
             //     offset 20  alpha_blend_op          JAVA_INT (4)
-            //     offset 24  color_write_mask        JAVA_INT (4)  ← Uint32 bitmask; 0 = write NOTHING!
-            //     offset 28  enable_blend            JAVA_BYTE (1)
-            //     offset 29  enable_color_write_mask JAVA_BYTE (1)
-            //     offset 30..31 padding
-            //   offset 36..39 trailing padding to 8-byte alignment
+            //     offset 24  color_write_mask        JAVA_BYTE (1) (ColorComponentFlags; 0xF = RGBA)
+            //     offset 25  enable_blend            JAVA_BOOLEAN (1)
+            //     offset 26  enable_color_write_mask JAVA_BOOLEAN (1)
+            //     offset 27..31 padding
             //
-            // (v9 step-6 fix) The earlier write at offsets 28 + 36
-            // (label "enable_color_write_mask" + "enable_blend") was
-            // actually writing to color_write_mask (offset 28 = Uint32
-            // bitmask) and to trailing padding past the struct (offset
-            // 36). color_write_mask=0 means "no channels are written",
-            // so the fragment shader's output was silently discarded by
-            // the blend state — leaving the swapchain showing only the
-            // sky-blue clear. The fix is to write the Uint32 bitmask
-            // properly (0xF = RGBA) at offset 28, then the two boolean
-            // flags at offsets 32 + 33 inside the blend state.
+            // CRITICAL: color_write_mask is a Uint8 bitmask, NOT a
+            // Uint32 at offset 28. Writing a 32-bit value at offset 28
+            // overflows past the blend state into adjacent memory and
+            // corrupts everything in the SDL_GPUColorTargetDescription
+            // outer struct (the format field of the next description,
+            // or — when this struct is embedded inline into the
+            // PipelineTargetInfo's pointer array — the next description
+            // entirely). Writing 0xF as a single byte at offset 24 is
+            // what enables all four RGBA channel writes.
             colorDesc.set(ValueLayout.JAVA_INT, 0, colorFormat);
             // Blend state — overwrite (no blend). We still write a valid
             // ONE/ZERO/ADD combination so a future change flipping
@@ -227,9 +242,9 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
             colorDesc.set(ValueLayout.JAVA_INT, 16, SDL_GPU_BLENDFACTOR_ONE);   // src_alpha_blendfactor
             colorDesc.set(ValueLayout.JAVA_INT, 20, SDL_GPU_BLENDFACTOR_ZERO);  // dst_alpha_blendfactor
             colorDesc.set(ValueLayout.JAVA_INT, 24, SDL_GPU_BLENDOP_ADD);       // alpha_blend_op
-            colorDesc.set(ValueLayout.JAVA_INT, 28, 0xF);                       // color_write_mask: R|G|B|A
-            colorDesc.set(ValueLayout.JAVA_BOOLEAN, 32, false);                 // enable_blend
-            colorDesc.set(ValueLayout.JAVA_BOOLEAN, 33, false);                 // enable_color_write_mask
+            colorDesc.set(ValueLayout.JAVA_BYTE, 28, (byte) 0xF);               // color_write_mask: R|G|B|A
+            colorDesc.set(ValueLayout.JAVA_BOOLEAN, 29, false);                 // enable_blend
+            colorDesc.set(ValueLayout.JAVA_BOOLEAN, 30, false);                 // enable_color_write_mask
 
             // ── SDL_GPUVertexInputState at offset 16 (32 bytes) ────────
             // Two parallel arrays: buffer_descriptions + attributes.
@@ -270,70 +285,94 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
                 vaArr = MemorySegment.NULL;
             }
             // VertexInputState: ADDRESS (descs) + Int (count) + ADDRESS (attrs) + Int (count)
+            // Offsets are absolute within the parent GraphicsPipelineCreateInfo
+            // (vertex_input_state starts at byte 16).
             info.set(ValueLayout.ADDRESS, 16, vbDescArr);
             info.set(ValueLayout.JAVA_INT, 24, vbDescCount);
             info.set(ValueLayout.ADDRESS, 32, vaArr);
             info.set(ValueLayout.JAVA_INT, 40, vaCount);
-            // bytes 48..55: primitive_type (4) + 4 padding
+            // bytes 44..47: trailing padding inside VertexInputState
 
             // ── Top-level fields ──────────────────────────────────────────
             info.set(ValueLayout.ADDRESS, 0,   vertexShader.handle());    // vertex_shader
             info.set(ValueLayout.ADDRESS, 8,   fragmentShader.handle());  // fragment_shader
             info.set(ValueLayout.JAVA_INT, 48, primitiveType);            // primitive_type
+            // bytes 49..51: padding (primitive_type ends at 52, where rasterizer begins)
 
-            // ── SDL_GPURasterizerState at offset 56 (32 bytes) ─────────
-            info.set(ValueLayout.JAVA_INT, 56, SDL_GPU_FILLMODE_FILL);
-            // (v9 step-6 debug) Temporarily CULLMODE_NONE to bypass
-            // the suspected per-face winding mistake and confirm the
-            // cube is actually drawing. Once we see the textured cube
-            // we can flip the per-face indices to canonical CCW-from-
-            // outside order and revert to CULLMODE_BACK.
-            info.set(ValueLayout.JAVA_INT, 60, SDL_GPU_CULLMODE_NONE);
-            info.set(ValueLayout.JAVA_INT, 64, SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE);
-            info.set(ValueLayout.JAVA_FLOAT, 68, 0.0f);
-            info.set(ValueLayout.JAVA_FLOAT, 72, 0.0f);
-            info.set(ValueLayout.JAVA_FLOAT, 76, 0.0f);
-            info.set(ValueLayout.JAVA_BOOLEAN, 80, false);  // enable_depth_bias
-            info.set(ValueLayout.JAVA_BOOLEAN, 81, false);  // enable_depth_clip
+            // ── SDL_GPURasterizerState at offset 52 (28 bytes) ─────────
+            //   offset  0  fill_mode                  JAVA_INT (4)
+            //   offset  4  cull_mode                  JAVA_INT (4)
+            //   offset  8  front_face                 JAVA_INT (4)
+            //   offset 12  depth_bias_constant_factor JAVA_FLOAT (4)
+            //   offset 16  depth_bias_clamp           JAVA_FLOAT (4)
+            //   offset 20  depth_bias_slope_factor    JAVA_FLOAT (4)
+            //   offset 24  enable_depth_bias          JAVA_BOOLEAN (1)
+            //   offset 25  enable_depth_clip          JAVA_BOOLEAN (1)
+            //   offset 26..27 padding (ends at 80)
+            info.set(ValueLayout.JAVA_INT, 52, SDL_GPU_FILLMODE_FILL);
+            info.set(ValueLayout.JAVA_INT, 56, SDL_GPU_CULLMODE_BACK);
+            info.set(ValueLayout.JAVA_INT, 60, SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE);
+            info.set(ValueLayout.JAVA_FLOAT, 64, 0.0f);  // depth_bias_constant_factor
+            info.set(ValueLayout.JAVA_FLOAT, 68, 0.0f);  // depth_bias_clamp
+            info.set(ValueLayout.JAVA_FLOAT, 72, 0.0f);  // depth_bias_slope_factor
+            info.set(ValueLayout.JAVA_BOOLEAN, 76, false);  // enable_depth_bias
+            info.set(ValueLayout.JAVA_BOOLEAN, 77, true);   // enable_depth_clip
 
-            // ── SDL_GPUMultisampleState at offset 88 (16 bytes) ────────
-            info.set(ValueLayout.JAVA_INT, 88, SDL_GPU_SAMPLECOUNT_1);
-            info.set(ValueLayout.JAVA_INT, 92, 0);
-            info.set(ValueLayout.JAVA_BOOLEAN, 96, false);  // enable_mask
-            info.set(ValueLayout.JAVA_BOOLEAN, 97, false);  // enable_alpha_to_coverage
+            // ── SDL_GPUMultisampleState at offset 80 (12 bytes) ────────
+            //   offset  0  sample_count             JAVA_INT (4)
+            //   offset  4  sample_mask              JAVA_INT (4)
+            //   offset  8  enable_mask              JAVA_BOOLEAN (1)
+            //   offset  9  enable_alpha_to_coverage JAVA_BOOLEAN (1)
+            //   offset 10..11 padding (ends at 92)
+            info.set(ValueLayout.JAVA_INT, 80, SDL_GPU_SAMPLECOUNT_1);
+            info.set(ValueLayout.JAVA_INT, 84, 0);                     // sample_mask
+            info.set(ValueLayout.JAVA_BOOLEAN, 88, false);             // enable_mask
+            info.set(ValueLayout.JAVA_BOOLEAN, 89, false);             // enable_alpha_to_coverage
 
-            // ── SDL_GPUDepthStencilState at offset 104 (48 bytes) ─────
-            // v9 step-6: depth test + depth write DISABLED again. After
-            // the color_write_mask=0 fix above (which lets the fragment
-            // shader output reach the framebuffer), we still see "only
-            // blue". This is the next hypothesis to test: maybe the
-            // depth attachment is somehow blocking all fragments. With
-            // both flags false, every fragment passes regardless of z,
-            // so the depth attachment is effectively disabled. If THIS
-            // is what makes the triangle/cube appear, the depth-state
-            // bytes 104..151 contain a bug we haven't located yet.
-            info.set(ValueLayout.JAVA_INT, 104, SDL_GPU_COMPAREOP_LESS_OR_EQUAL);
-            info.set(ValueLayout.JAVA_BYTE, 140, (byte) 0xFF);
-            info.set(ValueLayout.JAVA_BYTE, 141, (byte) 0xFF);
-            info.set(ValueLayout.JAVA_BOOLEAN, 142, false); // enable_depth_test
-            info.set(ValueLayout.JAVA_BOOLEAN, 143, false); // enable_depth_write
-            info.set(ValueLayout.JAVA_BOOLEAN, 144, false); // enable_stencil_test
+            // ── SDL_GPUDepthStencilState at offset 92 (44 bytes) ──────
+            //   offset  0  compare_op                JAVA_INT (4)
+            //   offset  4  back_stencil_state        StencilOpState (16)
+            //   offset 20  front_stencil_state       StencilOpState (16)
+            //   offset 36  compare_mask              JAVA_BYTE (1)
+            //   offset 37  write_mask                JAVA_BYTE (1)
+            //   offset 38  enable_depth_test         JAVA_BOOLEAN (1)
+            //   offset 39  enable_depth_write        JAVA_BOOLEAN (1)
+            //   offset 40  enable_stencil_test       JAVA_BOOLEAN (1)
+            //   offset 41..43 padding (ends at 136)
+            info.set(ValueLayout.JAVA_INT, 92, SDL_GPU_COMPAREOP_LESS_OR_EQUAL);
+            // Stencil op states (back: 96..111, front: 112..127) — left at
+            // default zeros (all ops = INVALID = 0, never reaches because
+            // enable_stencil_test = false).
+            info.set(ValueLayout.JAVA_BYTE, 128, (byte) 0xFF);   // compare_mask: all bits
+            info.set(ValueLayout.JAVA_BYTE, 129, (byte) 0xFF);   // write_mask: all bits
+            info.set(ValueLayout.JAVA_BOOLEAN, 130, true);       // enable_depth_test
+            info.set(ValueLayout.JAVA_BOOLEAN, 131, true);       // enable_depth_write
+            info.set(ValueLayout.JAVA_BOOLEAN, 132, false);      // enable_stencil_test
 
-            // ── SDL_GPUGraphicsPipelineTargetInfo at offset 152 (32 bytes) ──
-            // v9 step-3: declare a depth-stencil target. Without
-            // has_depth_stencil_target=true here, SDL3 debug-mode
-            // validation trips an assertion at beginRenderPass time when
-            // the depth ptr is non-null. The format comes from the
-            // caller (typically device.preferredDepthStencilFormat() so
-            // pipeline and depth texture agree) — mismatches here are
-            // caught at beginRenderPass by SDL3's debug validation.
-            info.set(ValueLayout.ADDRESS, 152, colorDesc);
-            info.set(ValueLayout.JAVA_INT, 160, 1);                       // num_color_targets
-            info.set(ValueLayout.JAVA_INT, 164, depthStencilFormat);      // depth_stencil_format
-            info.set(ValueLayout.JAVA_BOOLEAN, 168, true);                 // has_depth_stencil_target
+            // ── SDL_GPUGraphicsPipelineTargetInfo at offset 136 (24 bytes) ──
+            //   offset  0  color_target_descriptions  ADDRESS (8)
+            //   offset  8  num_color_targets          JAVA_INT (4)
+            //   offset 12  depth_stencil_format       JAVA_INT (4)
+            //   offset 16  has_depth_stencil_target   JAVA_BOOLEAN (1)
+            //   offset 17..23 padding (ends at 160)
+            //
+            // When depthStencilFormat is SDL_GPU_TEXTUREFORMAT_INVALID
+            // (=0), the caller wants no depth target — so we also clear
+            // has_depth_stencil_target to false; otherwise SDL3 debug
+            // validation complains at pipeline-creation time. When a
+            // real depth format is supplied, has_depth_stencil_target=true
+            // is what makes SDL3's debug validation happy at pipeline-
+            // creation AND render-pass time (the matching depth texture
+            // must be attached to beginRenderPass).
+            boolean hasDepthStencil = depthStencilFormat != 0;
+            info.set(ValueLayout.ADDRESS, 136, colorDesc);
+            info.set(ValueLayout.JAVA_INT, 144, 1);                       // num_color_targets
+            info.set(ValueLayout.JAVA_INT, 148, depthStencilFormat);      // depth_stencil_format
+            info.set(ValueLayout.JAVA_BOOLEAN, 152, hasDepthStencil);     // has_depth_stencil_target
 
-            // props at offset 184 — no properties needed, leave as 0.
-            // info[184] = 0 (already zero from allocate)
+            // props at offset 160 — no properties needed, leave as 0.
+            // info[160] = 0 (already zero from allocate)
+            // bytes 164..167 trailing padding to 168-byte size — also zero.
 
             pipelineHandle = (MemorySegment) SDL_CreateGPUGraphicsPipeline.invokeExact(
                     device.handle(), info);

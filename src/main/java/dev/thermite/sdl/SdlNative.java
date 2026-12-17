@@ -1204,7 +1204,8 @@ public final class SdlNative {
 
     /**
      * Size in bytes of the C struct {@code SDL_GPURasterizerState}, including
-     * trailing padding. Layout (SDL_gpu.h):
+     * trailing padding. Layout (SDL_gpu.h), verified by C offsetof probe
+     * against the installed {@code libSDL3.dylib}:
      *
      * <pre>
      * offset  field                       layout
@@ -1218,16 +1219,16 @@ public final class SdlNative {
      *     25  enable_depth_clip           JAVA_BOOLEAN (1)
      *     26  padding1                    JAVA_BYTE (1)
      *     27  padding2                    JAVA_BYTE (1)
-     *     28..31 trailing padding to 8-byte alignment
      * </pre>
      *
-     * Total 32 bytes.
+     * Total 28 bytes (no trailing alignment padding needed; the struct's
+     * natural alignment matches its 4-byte enum fields).
      */
-    public static final long SIZEOF_GPU_RASTERIZER_STATE = 32L;
+    public static final long SIZEOF_GPU_RASTERIZER_STATE = 28L;
 
     /**
      * Size in bytes of the C struct {@code SDL_GPUMultisampleState}, including
-     * trailing padding. Layout (SDL_gpu.h):
+     * trailing padding. Layout (SDL_gpu.h), verified by C offsetof probe:
      *
      * <pre>
      * offset  field                       layout
@@ -1237,16 +1238,16 @@ public final class SdlNative {
      *      9  enable_alpha_to_coverage    JAVA_BOOLEAN (1)
      *     10  padding2                    JAVA_BYTE (1)
      *     11  padding3                    JAVA_BYTE (1)
-     *     12..15 trailing padding to 8-byte alignment
      * </pre>
      *
-     * Total 16 bytes.
+     * Total 12 bytes (no trailing alignment padding; struct's natural
+     * alignment is 4 bytes, ends on a 4-byte boundary).
      */
-    public static final long SIZEOF_GPU_MULTISAMPLE_STATE = 16L;
+    public static final long SIZEOF_GPU_MULTISAMPLE_STATE = 12L;
 
     /**
      * Size in bytes of the C struct {@code SDL_GPUDepthStencilState}, including
-     * trailing padding. Layout (SDL_gpu.h):
+     * trailing padding. Layout (SDL_gpu.h), verified by C offsetof probe:
      *
      * <pre>
      * offset  field                       layout
@@ -1261,31 +1262,54 @@ public final class SdlNative {
      *     41  padding1                    JAVA_BYTE (1)
      *     42  padding2                    JAVA_BYTE (1)
      *     43  padding3                    JAVA_BYTE (1)
-     *     44..47 trailing padding to 8-byte alignment
      * </pre>
      *
-     * Total 48 bytes.
+     * Total 44 bytes (no trailing alignment padding; struct's natural
+     * alignment is 4 bytes, ends on a 4-byte boundary).
      */
-    public static final long SIZEOF_GPU_DEPTH_STENCIL_STATE = 48L;
+    public static final long SIZEOF_GPU_DEPTH_STENCIL_STATE = 44L;
 
     /** Size of the inner {@code SDL_GPUStencilOpState} struct: 4 enums × 4 bytes = 16. */
     public static final long SIZEOF_GPU_STENCIL_OP_STATE = 16L;
 
     /**
-     * Size in bytes of the C struct {@code SDL_GPUColorTargetBlendState}. Eight
-     * enums × 4 bytes = 32 bytes. No trailing padding (already 8-byte aligned).
+     * Size in bytes of the C struct {@code SDL_GPUColorTargetBlendState}, verified
+     * by C offsetof probe:
+     *
+     * <pre>
+     * offset  field                       layout
+     *      0  src_color_blendfactor       JAVA_INT (4) (SDL_GPUBlendFactor)
+     *      4  dst_color_blendfactor       JAVA_INT (4)
+     *      8  color_blend_op              JAVA_INT (4) (SDL_GPUBlendOp)
+     *     12  src_alpha_blendfactor       JAVA_INT (4)
+     *     16  dst_alpha_blendfactor       JAVA_INT (4)
+     *     20  alpha_blend_op              JAVA_INT (4)
+     *     24  color_write_mask            JAVA_BYTE (1) (SDL_GPUColorComponentFlags; 0xF = all channels)
+     *     25  enable_blend                JAVA_BOOLEAN (1)
+     *     26  enable_color_write_mask     JAVA_BOOLEAN (1)
+     *     27  padding1                    JAVA_BYTE (1)
+     *     28  padding2                    JAVA_BYTE (1)
+     *     29  padding3                    JAVA_BYTE (1)
+     *     30  padding4                    JAVA_BYTE (1)
+     *     31  padding5                    JAVA_BYTE (1)
+     * </pre>
+     *
+     * Total 32 bytes (ends on 4-byte boundary, 5 bytes of trailing padding
+     * inside the 32-byte struct to round up the SDL_GPUColorTargetDescription
+     * outer struct to a clean 36 bytes).
      */
     public static final long SIZEOF_GPU_COLOR_TARGET_BLEND_STATE = 32L;
 
     /**
      * Size in bytes of the C struct {@code SDL_GPUColorTargetDescription}:
-     * format (4) + blend_state (32) + 4 bytes trailing padding = 40.
+     * format (4) + blend_state (32) = 36 bytes. No trailing padding; the
+     * outer struct ends exactly at 36 on a 4-byte boundary.
      */
-    public static final long SIZEOF_GPU_COLOR_TARGET_DESCRIPTION = 40L;
+    public static final long SIZEOF_GPU_COLOR_TARGET_DESCRIPTION = 36L;
 
     /**
      * Size in bytes of the C struct {@code SDL_GPUGraphicsPipelineTargetInfo}.
-     * Layout (SDL_gpu.h):
+     * Layout (SDL_gpu.h), verified by C offsetof probe:
      *
      * <pre>
      * offset  field                       layout
@@ -1296,12 +1320,17 @@ public final class SdlNative {
      *     17  padding1                    JAVA_BYTE (1)
      *     18  padding2                    JAVA_BYTE (1)
      *     19  padding3                    JAVA_BYTE (1)
-     *     20..31 trailing padding to 8-byte alignment
+     *     20  padding4                    JAVA_BYTE (1)
+     *     21  padding5                    JAVA_BYTE (1)
+     *     22  padding6                    JAVA_BYTE (1)
+     *     23  padding7                    JAVA_BYTE (1)
      * </pre>
      *
-     * Total 32 bytes.
+     * Total 24 bytes (no trailing alignment padding; ends on 4-byte
+     * boundary — the outer GraphicsPipelineCreateInfo's next field
+     * {@code props} is Uint32 which only requires 4-byte alignment).
      */
-    public static final long SIZEOF_GPU_GRAPHICS_PIPELINE_TARGET_INFO = 32L;
+    public static final long SIZEOF_GPU_GRAPHICS_PIPELINE_TARGET_INFO = 24L;
 
     /**
      * Size in bytes of the C struct {@code SDL_GPUVertexInputState}:
@@ -1311,26 +1340,31 @@ public final class SdlNative {
 
     /**
      * Size in bytes of the C struct {@code SDL_GPUGraphicsPipelineCreateInfo},
-     * including trailing padding. Layout (SDL_gpu.h):
+     * including trailing padding. Layout (SDL_gpu.h), verified by C offsetof
+     * probe against the installed {@code libSDL3.dylib}:
      *
      * <pre>
      * offset  field                       layout
      *      0  vertex_shader               ADDRESS (8)
      *      8  fragment_shader             ADDRESS (8)
-     *     16  vertex_input_state          VertexInputState (32)
-     *     48  primitive_type              JAVA_INT (4)
-     *     52..55 padding to align rasterizer_state
-     *     56  rasterizer_state            RasterizerState (32)
-     *     88  multisample_state           MultisampleState (16)
-     *    104  depth_stencil_state         DepthStencilState (48)
-     *    152  target_info                 PipelineTargetInfo (32)
-     *    184  props                       JAVA_INT (4)
-     *    188..191 trailing padding
+     *     16  vertex_input_state          VertexInputState (32) — ends at 48
+     *     48  primitive_type              JAVA_INT (4) — ends at 52
+     *     52  rasterizer_state            RasterizerState (28) — ends at 80
+     *     80  multisample_state           MultisampleState (12) — ends at 92
+     *     92  depth_stencil_state         DepthStencilState (44) — ends at 136
+     *    136  target_info                 PipelineTargetInfo (24) — ends at 160
+     *    160  props                       JAVA_INT (4) — ends at 164
+     *    164..167 trailing padding to 8-byte alignment
      * </pre>
      *
-     * Total 192 bytes.
+     * Total 168 bytes. (Earlier versions of this comment listed the struct
+     * as 192 bytes with rasterizer at offset 56 etc., but those numbers
+     * were based on a misreading of the SDL_gpu.h struct definitions —
+     * the inline sub-structs are smaller than assumed because they have
+     * less trailing padding. Verified with {@code offsetof} and
+     * {@code sizeof} probes against the installed dylib.)
      */
-    public static final long SIZEOF_GPU_GRAPHICS_PIPELINE_CREATE_INFO = 192L;
+    public static final long SIZEOF_GPU_GRAPHICS_PIPELINE_CREATE_INFO = 168L;
 
     // ─── Buffer / transfer constants ─────────────────────────────────────────
 
