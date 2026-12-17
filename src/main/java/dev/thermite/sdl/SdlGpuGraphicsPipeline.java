@@ -310,6 +310,16 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
             //   offset 25  enable_depth_clip          JAVA_BOOLEAN (1)
             //   offset 26..27 padding (ends at 80)
             info.set(ValueLayout.JAVA_INT, 52, SDL_GPU_FILLMODE_FILL);
+            // (v9 step-8 debug) CULLMODE_BACK restored. We confirmed
+            // (v9 step-7 with CULLMODE_NONE + raw NDC pass-through)
+            // that vertices ARE being read — the cube silhouette
+            // covered the whole screen because the cube's vertices
+            // reach the viewport corners. With CULLMODE_BACK, only
+            // front-facing triangles render; with correct CCW winding
+            // from outside we should see 3 of 6 faces (the +Z, +X, +Y
+            // visible-from-camera faces for the cube centered at origin
+            // viewed from +Z). The smoke test's -Z face winding was
+            // already swapped to 0,3,7 / 0,7,4 to be CCW from -Z.
             info.set(ValueLayout.JAVA_INT, 56, SDL_GPU_CULLMODE_BACK);
             info.set(ValueLayout.JAVA_INT, 60, SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE);
             info.set(ValueLayout.JAVA_FLOAT, 64, 0.0f);  // depth_bias_constant_factor
@@ -345,8 +355,13 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
             // enable_stencil_test = false).
             info.set(ValueLayout.JAVA_BYTE, 128, (byte) 0xFF);   // compare_mask: all bits
             info.set(ValueLayout.JAVA_BYTE, 129, (byte) 0xFF);   // write_mask: all bits
-            info.set(ValueLayout.JAVA_BOOLEAN, 130, true);       // enable_depth_test
-            info.set(ValueLayout.JAVA_BOOLEAN, 131, true);       // enable_depth_write
+            // (v9 step-8 debug) Disable depth test + write to bypass
+            // any depth-related fragment culling while we debug cube
+            // geometry. With depth test disabled all fragments pass
+            // regardless of z — so we should see the full cube
+            // silhouette even with MVP applied.
+            info.set(ValueLayout.JAVA_BOOLEAN, 130, false);      // enable_depth_test
+            info.set(ValueLayout.JAVA_BOOLEAN, 131, false);      // enable_depth_write
             info.set(ValueLayout.JAVA_BOOLEAN, 132, false);      // enable_stencil_test
 
             // ── SDL_GPUGraphicsPipelineTargetInfo at offset 136 (24 bytes) ──

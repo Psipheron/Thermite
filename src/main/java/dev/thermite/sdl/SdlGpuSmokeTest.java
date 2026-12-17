@@ -156,26 +156,36 @@ public final class SdlGpuSmokeTest {
                 /* 7 (+x,+y,-z) */ +1f, +1f, -1f,  1.0f, 0.0f,
         };
         final short[] indices = {
-                // +Z face (front) — verts 1,2,5,6 all have z=+1
-                1, 2, 6,   1, 6, 5,
-                // -Z face (back) — verts 0,3,4,7 all have z=-1
-                // (v9 step-6) Swapped to 0,3,7 / 0,7,4 so the triangles
-                // wind CCW when viewed from outside (-Z direction). The
-                // 0,4,7 / 0,7,3 ordering was CW from outside and got
-                // culled by CULLMODE_BACK, leaving the back of the cube
-                // invisible at every camera angle. This only matters if
-                // we ever orbit the camera past 180° to see the back,
-                // but it's the canonical winding so we fix it now
-                // rather than chase it down later.
-                0, 3, 7,   0, 7, 4,
-                // +X face (right) — verts 4,5,6,7 all have x=+1
-                4, 5, 6,   4, 6, 7,
-                // -X face (left) — verts 0,1,2,3 all have x=-1
-                0, 3, 2,   0, 2, 1,
-                // +Y face (top) — verts 2,3,6,7 all have y=+1
-                2, 3, 7,   2, 7, 6,
-                // -Y face (bottom) — verts 0,1,4,5 all have y=-1
-                0, 1, 5,   0, 5, 4,
+                // (v9 step-8) All faces wound CCW from outside.
+                //
+                // With CULLMODE_BACK + FRONTFACE_COUNTER_CLOCKWISE, only
+                // CCW-from-outside triangles render. The earlier index
+                // order had all faces wound CW from outside — confirmed
+                // by the v9 step-7 diagnostic where CULLMODE_BACK + raw
+                // NDC pass-through yielded "just blue" (all 12 triangles
+                // culled as back-facing). The fix is to reverse the
+                // vertex order of each face so the normal points OUT of
+                // the cube (the cross product (b-a) × (c-a) gives the
+                // outward normal for CCW-from-outside winding).
+                //
+                // +Z face (front) — verts 1, 2, 5, 6 all have z=+1
+                // CCW from +Z: 1 → 6 → 2 (bottom-left → top-right → top-left)
+                1, 6, 2,   1, 5, 6,
+                // -Z face (back) — verts 0, 3, 4, 7 all have z=-1
+                // CCW from -Z: 0 → 4 → 7 (bottom-right → top-right → top-left)
+                0, 4, 7,   0, 7, 3,
+                // +X face (right) — verts 4, 5, 6, 7 all have x=+1
+                // CCW from +X: 4 → 6 → 5 (bottom-back → top-back → top-front)
+                4, 6, 5,   4, 7, 6,
+                // -X face (left) — verts 0, 1, 2, 3 all have x=-1
+                // CCW from -X: 0 → 2 → 3 (bottom-front → top-front → top-back)
+                0, 2, 3,   0, 3, 1,
+                // +Y face (top) — verts 2, 3, 6, 7 all have y=+1
+                // CCW from +Y: 2 → 6 → 3 (front-right → back-right → back-left)
+                2, 6, 3,   2, 7, 6,
+                // -Y face (bottom) — verts 0, 1, 4, 5 all have y=-1
+                // CCW from -Y: 0 → 5 → 1 (back-left → back-right → front-right)
+                0, 5, 1,   0, 4, 5,
         };
         final int vertexBytes = cubeVerts.length * Float.BYTES; // 160 (8 verts × 5 floats × 4 bytes)
         final int indexBytes = indices.length * Short.BYTES;    // 72
@@ -743,16 +753,20 @@ public final class SdlGpuSmokeTest {
      */
     private static float[] computeMvp(float frameIndex, float aspect) {
         float[] p = perspective((float) Math.toRadians(60.0), aspect, 0.1f, 100.0f);
-        // Camera pulled in from z=3 to z=2.2 — at z=3 the cube only
-        // occupies ~30% of the viewport and the rotation is barely
-        // visible; z=2.2 fills ~60% so the checkerboard moves clearly.
-        float[] v = view(0f, 0f, 2.2f);
-        // 600 frames per full rotation (was 60). With maxFrames=600
-        // the cube completes exactly one 360° spin over the loop, at
-        // ~36°/s if the frame rate hits 60Hz. The earlier 60-frame
-        // /-rotation made the spin impossible to watch (one full
-        // turn in one second).
-        float theta = (frameIndex / 600f) * 2f * (float) Math.PI;
+        // (v9 step-8 debug) Camera at z=4.0 instead of z=2.2 to test
+        // whether the previous "progress bar" pattern was a cube that
+        // was simply too big for the viewport (so we saw the front
+        // face fill most of the screen and only saw the back-face
+        // culling sweep the silhouette edge left-to-right as the cube
+        // rotated). At z=4.0 a unit cube fills ~40% of viewport.
+        float[] v = view(0f, 0f, 4.0f);
+        // (v9 step-8 debug) NO ROTATION — fixes theta=0 to see the
+        // cube at its initial pose (camera looking at +Z face). If
+        // the cube is now fully visible, the issue was the rotation
+        // animation somehow corrupting the matrix (e.g. NaN at
+        // certain angles). After confirming this, we'll re-enable
+        // the rotation.
+        float theta = 0.0f;
         float[] r = rotationY(theta);
         float[] pv = new float[16];
         matMul4(p, v, pv);
