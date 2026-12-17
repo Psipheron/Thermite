@@ -24,6 +24,10 @@ import static dev.thermite.sdl.SdlNative.*;
  *       callers that hold an {@link SdlGpuGraphicsPipeline} pass
  *       {@link SdlGpuGraphicsPipeline#handle()}. Pass
  *       {@link MemorySegment#NULL} to unbind.</li>
+ *   <li>{@link #setViewport(float, float, float, float, float, float)} —
+ *       install a rasterizer viewport on this pass. <b>Required</b> after
+ *       {@code beginRenderPass}; without it every draw rasterizes into a
+ *       zero-area rectangle (Metal has no default viewport).</li>
  *   <li>{@link #bindVertexBuffers(int, SdlGpuBuffer...)} — bind vertex
  *       buffers to the first slot and onward. Pitch, attribute formats,
  *       and stride come from the pipeline's vertex-input state.</li>
@@ -123,6 +127,59 @@ public final class SdlGpuRenderPass {
     public void bindGraphicsPipeline(MemorySegment pipelineHandle) throws Throwable {
         checkLive();
         SDL_BindGPUGraphicsPipeline.invokeExact(handle, pipelineHandle);
+    }
+
+    /**
+     * Sets the rasterizer viewport on this render pass. Six floats —
+     * {@code x, y, w, h, min_depth, max_depth} — laid out into a
+     * {@link SdlNative#SIZEOF_GPU_VIEWPORT}-byte native struct and
+     * passed to {@code SDL_SetGPUViewport}.
+     *
+     * <p><b>Without this call, draws into this pass will produce no
+     * visible pixels.</b> {@code SDL_BeginGPURenderPass} does not install
+     * a default viewport; Metal's {@code MTLRenderCommandEncoder.viewport}
+     * is whatever was set last, and before any set call it is a
+     * zero-area rectangle. The clear colour still appears because the
+     * load-op is attachment-state (not viewport-dependent), so the
+     * "just blue background, no cube" failure mode of v9 step-4 was
+     * the smoking gun that the viewport was never being set.
+     *
+     * <p>Layout of {@code SDL_GPUViewport} ({@code SDL_gpu.h} line 1382,
+     * verified by inspection — six {@code float} fields, naturally 4-byte
+     * aligned, total 24 bytes):
+     *
+     * <pre>
+     * offset  field       layout
+     *      0  x           JAVA_FLOAT (4)
+     *      4  y           JAVA_FLOAT (4)
+     *      8  w           JAVA_FLOAT (4)
+     *     12  h           JAVA_FLOAT (4)
+     *     16  min_depth   JAVA_FLOAT (4)
+     *     20  max_depth   JAVA_FLOAT (4)
+     * </pre>
+     *
+     * <p>For a full-window pass call this with
+     * {@code (0, 0, swapW, swapH, 0, 1)} so the entire swapchain image
+     * is the rasterization target. For a split-screen / debug-overlay
+     * pass, set a smaller viewport before the relevant draws. The
+     * setting persists until {@link #end()} or another {@code setViewport}
+     * call on the same pass.
+     *
+     * @throws IllegalStateException if this pass has already been ended.
+     */
+    public void setViewport(float x, float y, float w, float h,
+                            float minDepth, float maxDepth) throws Throwable {
+        checkLive();
+        try (Arena tmp = Arena.ofConfined()) {
+            MemorySegment vp = tmp.allocate(SdlNative.SIZEOF_GPU_VIEWPORT);
+            vp.set(ValueLayout.JAVA_FLOAT, 0,  x);
+            vp.set(ValueLayout.JAVA_FLOAT, 4,  y);
+            vp.set(ValueLayout.JAVA_FLOAT, 8,  w);
+            vp.set(ValueLayout.JAVA_FLOAT, 12, h);
+            vp.set(ValueLayout.JAVA_FLOAT, 16, minDepth);
+            vp.set(ValueLayout.JAVA_FLOAT, 20, maxDepth);
+            SDL_SetGPUViewport.invokeExact(handle, vp);
+        }
     }
 
     /**

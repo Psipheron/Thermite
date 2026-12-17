@@ -184,6 +184,14 @@ public final class SdlGpuDevice implements AutoCloseable {
      * through) should use this format — passing a different one to
      * {@code SDL_CreateGPUTexture} is rejected with the "format
      * unsupported for the given usage" assertion.
+     *
+     * <p><b>v10+ shadow-pass note:</b> the combined depth+stencil
+     * variants {@link SdlNative#SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT}
+     * and {@link SdlNative#SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT}
+     * (added in v9 step-5) are NOT queried by the v9 probe — we don't
+     * sample depth in v9, so the stencil bits would be wasted. When the
+     * chunk renderer adds a shadow pass, extend the probe chain to
+     * include the {@code _S8_UINT} variants in driver-preferred order.
      */
     public int preferredDepthStencilFormat() {
         return preferredDepthStencilFormat;
@@ -360,10 +368,11 @@ public final class SdlGpuDevice implements AutoCloseable {
      * @param colorFormat        {@link SdlNative#SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM}
      *                           for swapchain rendering; other formats deferred
      * @param depthStencilFormat one of {@link SdlNative#SDL_GPU_TEXTUREFORMAT_D16_UNORM},
-     *                           {@link SdlNative#SDL_GPU_TEXTUREFORMAT_D24_UNORM}, or
-     *                           {@link SdlNative#SDL_GPU_TEXTUREFORMAT_D32_FLOAT}; pass
-     *                           {@link #preferredDepthStencilFormat()} for the
-     *                           driver-preferred value
+     *                           {@link SdlNative#SDL_GPU_TEXTUREFORMAT_D24_UNORM},
+     *                           {@link SdlNative#SDL_GPU_TEXTUREFORMAT_D32_FLOAT}, or one
+     *                           of the {@code _S8_UINT} variants for shadow-pass render
+     *                           targets; pass {@link #preferredDepthStencilFormat()} for
+     *                           the driver-preferred value
      * @param vertexShader       live {@link SdlGpuShader}
      * @param fragmentShader     live {@link SdlGpuShader}
      * @return a fresh {@link SdlGpuGraphicsPipeline}; must be released

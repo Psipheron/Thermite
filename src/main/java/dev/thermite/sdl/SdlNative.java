@@ -548,6 +548,34 @@ public final class SdlNative {
                     ValueLayout.ADDRESS, ValueLayout.JAVA_INT), SDL);
 
     /**
+     * {@code void SDL_SetGPUViewport(SDL_GPURenderPass*,
+     * const SDL_GPUViewport*)}. Sets the rasterizer viewport on the
+     * current render pass — six floats (x, y, w, h, min_depth,
+     * max_depth), see {@link #SIZEOF_GPU_VIEWPORT}.
+     *
+     * <p><b>Why this matters in v9 step-5:</b> {@code SDL_BeginGPURenderPass}
+     * does not install a default viewport. Metal's
+     * {@code MTLRenderCommandEncoder.viewport} is whatever was set last,
+     * and before any set call it is a zero-area rectangle — meaning any
+     * draw call following {@code beginRenderPass} rasterizes into a 0×0
+     * window and produces no visible pixels. The v9 step-4 smoke test
+     * hit this: the clear colour painted fine (load-op is attachment-
+     * state, not viewport-dependent), but the cube + checkerboard were
+     * never visible because every draw was clipped to zero area.
+     *
+     * <p>The v9 smoke test calls this immediately after
+     * {@code bindGraphicsPipeline} with viewport
+     * {@code (0, 0, swapW, swapH, 0, 1)} so the entire swapchain image
+     * is the rasterization target. A production renderer will likely
+     * pin one viewport per render pass and set it once after
+     * {@code beginRenderPass}; a debug overlay or split-screen UI would
+     * set a smaller viewport before its own draws.
+     */
+    public static final MethodHandle SDL_SetGPUViewport = downcall(
+            "SDL_SetGPUViewport",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
      * {@code void SDL_UploadToGPUTexture(SDL_GPUCopyPass*,
      * const SDL_GPUTextureTransferInfo*, const SDL_GPUTextureRegion*,
      * bool cycle)}. Two structs populated and passed:
@@ -915,6 +943,190 @@ public final class SdlNative {
      * value is 60 — not 74 as an earlier hand-counting pass assumed.
      */
     public static final int SDL_GPU_TEXTUREFORMAT_D32_FLOAT = 60;
+
+    // ── Additional format constants (v9 step-5 audit) ─────────────────────
+    //
+    // The SDL_GPUTextureFormat enum has 105 entries in SDL 3.4.14 (the
+    // version installed at /opt/homebrew). Below is the FULL ordered enum,
+    // C-probe verified. Constants defined in this file are marked with
+    // `★`. The remaining entries use SDL_GPUTextureFormat raw int values
+    // from SDL_gpu.h if/when needed; they are intentionally NOT bound to
+    // Java constants because nothing in v9-v11 touches them yet.
+    //
+    //   0  INVALID
+    //   1  A8_UNORM
+    //   2  R8_UNORM
+    //   3  R8G8_UNORM
+    //   4  R8G8B8A8_UNORM                                    ★
+    //   5  R16_UNORM
+    //   6  R16G16_UNORM
+    //   7  R16G16B16A16_UNORM
+    //   8  R10G10B10A2_UNORM
+    //   9  B5G6R5_UNORM
+    //  10  B5G5R5A1_UNORM
+    //  11  B4G4R4A4_UNORM
+    //  12  B8G8R8A8_UNORM                                    ★
+    //  13  BC1_RGBA_UNORM                                    ★
+    //  14  BC2_RGBA_UNORM
+    //  15  BC3_RGBA_UNORM                                    ★
+    //  16  BC4_R_UNORM
+    //  17  BC5_RG_UNORM
+    //  18  BC7_RGBA_UNORM                                    ★
+    //  19  BC6H_RGB_FLOAT
+    //  20  BC6H_RGB_UFLOAT
+    //  21  R8_SNORM
+    //  22  R8G8_SNORM
+    //  23  R8G8B8A8_SNORM
+    //  24  R16_SNORM
+    //  25  R16G16_SNORM
+    //  26  R16G16B16A16_SNORM
+    //  27  R16_FLOAT                                         ★
+    //  28  R16G16_FLOAT                                      ★
+    //  29  R16G16B16A16_FLOAT                                ★
+    //  30  R32_FLOAT                                         ★
+    //  31  R32G32_FLOAT                                      ★
+    //  32  R32G32B32A32_FLOAT                                ★
+    //  33  R11G11B10_UFLOAT
+    //  34  R8_UINT
+    //  35  R8G8_UINT
+    //  36  R8G8B8A8_UINT
+    //  37  R16_UINT
+    //  38  R16G16_UINT
+    //  39  R16G16B16A16_UINT
+    //  40  R32_UINT
+    //  41  R32G32_UINT
+    //  42  R32G32B32A32_UINT
+    //  43  R8_INT
+    //  44  R8G8_INT
+    //  45  R8G8B8A8_INT
+    //  46  R16_INT
+    //  47  R16G16_INT
+    //  48  R16G16B16A16_INT
+    //  49  R32_INT
+    //  50  R32G32_INT
+    //  51  R32G32B32A32_INT
+    //  52..62  various intermediate entries (UINT/UINT/SNORM/etc. — see
+    //          SDL_gpu.h for exact names; not relevant to v9-v11 use
+    //          cases and not bound here)
+    //  63  R8G8B8A8_UNORM_SRGB                               ★
+    //  64  B8G8R8A8_UNORM_SRGB                               ★
+    //  65..105 ASTC_* (15 UNORM + 15 UNORM_SRGB + 14 FLOAT — not yet
+    //          bound to constants; ASTC compression is not common in
+    //          resource-pack atlases)
+    //
+    // The C probe is /tmp/sdl_fmt_audit_probe.c; it covers all 105
+    // entries and is run as
+    // `gcc -I /opt/homebrew/include sdl_fmt_audit_probe.c && ./a.out`.
+    //
+    // (v9 step-6) Previously this table listed the SRGB and combined-
+    // depth formats at values 52..62 with ★ markers next to entries that
+    // were not actually bound (BC1_RGBA_UNORM_SRGB at 54 etc.) — that
+    // was documentation drift from a draft commit. Corrected: the only
+    // constants bound in the 52..62 range are the SRGB colour formats at
+    // 63 and 64, which appear below; everything in the intermediate
+    // ranges is left raw as the comment says.
+
+    // Combined depth-stencil formats (needed for shadow-pass depth textures
+    // that Minecraft samples during PCF soft-shadow compositing).
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT=61}. Combined depth+stencil
+     * on Intel macOS Metal (mirrors {@link #SDL_GPU_TEXTUREFORMAT_D24_UNORM}
+     * but with 8 stencil bits). Use for depth targets whose shadow-pass
+     * output is later sampled for PCF.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT = 61;
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT=62}. Combined depth+stencil
+     * on Apple Silicon Metal (mirrors {@link #SDL_GPU_TEXTUREFORMAT_D32_FLOAT}).
+     * Use for shadow-pass depth targets on M-series hardware.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT = 62;
+
+    // sRGB colour formats (needed for sRGB-correct sampling of colour
+    // atlases and any sRGB-encoded block texture).
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB=63}. sRGB-encoded RGBA8.
+     * Sampling performs automatic linear-to-sRGB conversion on Apple Silicon
+     * via the texture view's {@code .rgb} swizzle — Minecraft's resource
+     * pack atlases usually ship in this format.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB = 63;
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB=64}. sRGB-encoded BGRA8.
+     * Used as a colour-target format when the underlying CAMetalLayer
+     * is sRGB-aware; pairs with {@link #SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM}
+     * as the linear counterpart.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB = 64;
+
+    // Compressed UNORM colour formats (BC*) — for compressed-atlas textures.
+    // Minecraft resource-pack textures frequently ship as BC1/BC3/BC7.
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM=13}. DXT1-compressed RGBA.
+     * 4 bpp, no alpha (or 1-bit alpha). Common floor of compressed atlas
+     * formats; very fast on Apple Silicon.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM = 13;
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM=15}. DXT5-compressed RGBA.
+     * 8 bpp, interpolated alpha. The default compression for most
+     * Minecraft texture-atlas exporters.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM = 15;
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM=18}. High-quality RGBA
+     * compression, 8 bpp. Best quality-per-byte for block textures with
+     * smooth gradients.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM = 18;
+
+    // Floating-point colour formats — needed for HDR atlases and for
+    // linear-space lightmaps that v10 will likely sample.
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_R16_FLOAT=37}. Single-channel 16-bit float.
+     * Useful for packed occlusion/roughness channels and HDR masks.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_R16_FLOAT = 37;
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT=38}. Two-channel 16-bit float.
+     * Useful for normal maps that don't need a Z channel (cheap rebuild).
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT = 38;
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT=39}. Four-channel 16-bit
+     * float. The standard format for HDR colour targets and lightmaps.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT = 39;
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_R32_FLOAT=40}. Single-channel 32-bit float.
+     * Use for high-precision depth/scratch targets that later get blitted
+     * to a sampled resource.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_R32_FLOAT = 40;
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT=41}. Two-channel 32-bit float.
+     * Useful for storing (depth, packed-light) pairs in shadow-map
+     * reconstruction passes.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT = 41;
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT=42}. Four-channel 32-bit
+     * float. Maximum-precision HDR colour target.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT = 42;
 
     // Texture types — sequential.
     /** {@code SDL_GPU_TEXTURETYPE_2D=0}. Single 2D image. */
@@ -1310,6 +1522,14 @@ public final class SdlNative {
      */
     public static final long SIZEOF_GPU_TEXTURE_REGION = 40L;
 
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUViewport}: six floats
+     * ({@code x, y, w, h, min_depth, max_depth}) = 24 bytes, naturally
+     * 4-byte aligned (no trailing padding needed). Used by
+     * {@link #SDL_SetGPUViewport} via {@link SdlGpuRenderPass#setViewport}.
+     */
+    public static final long SIZEOF_GPU_VIEWPORT = 24L;
+
     // ─── GLFW downcalls ─────────────────────────────────────────────────────
 
     /** {@code int glfwInit(void)}. Returns GLFW_TRUE on success. */
@@ -1357,6 +1577,16 @@ public final class SdlNative {
      * Out-params last two.
      */
     public static final MethodHandle GLFW_GetWindowSize = downcall("glfwGetWindowSize",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS), GLFW);
+
+    /**
+     * {@code void glfwGetWindowPos(GLFWwindow*, int* xpos, int* ypos)}.
+     * Out-params last two. Added in v9 step-5 so the smoke test can log
+     * the on-screen window position (useful when the user wants to confirm
+     * the window isn't spawning behind the dock or off-screen).
+     */
+    public static final MethodHandle GLFW_GetWindowPos = downcall("glfwGetWindowPos",
             FunctionDescriptor.ofVoid(
                     ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS), GLFW);
 

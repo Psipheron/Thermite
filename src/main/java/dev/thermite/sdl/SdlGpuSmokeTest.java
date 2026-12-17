@@ -38,8 +38,8 @@ import static dev.thermite.sdl.SdlNative.*;
  *       {@link SdlGpuRenderPass#bindIndexBuffer} +
  *       {@link SdlGpuRenderPass#bindGraphicsPipeline} +
  *       {@link SdlGpuRenderPass#drawIndexedPrimitives} + end. Render
- *       loop runs 60 frames so the cube visibly rotates 360° around Y
- *       before exit.</li>
+ *       loop runs 600 frames (~10s at 60Hz) so the cube visibly rotates
+ *       360° around Y before exit.</li>
  *   <li>{@link SdlGpuCommandBuffer#submit()}.</li>
  * </ol>
  *
@@ -477,10 +477,13 @@ public final class SdlGpuSmokeTest {
         // dimensions change. Created lazily on first acquire. Lives for
         // the duration of this phase; closed in the finally block below.
         SdlGpuTexture[] depthHolder = new SdlGpuTexture[1];
-        // v9 step-4: how many frames to render. 60 frames is roughly 1
-        // second of real time on a 60Hz display, which is enough to
-        // visibly see the cube spin before the smoke test exits.
-        final int maxFrames = 60;
+        // v9 step-5: how many frames to render. 600 frames at 60Hz is
+        // 10 seconds of real time — long enough that the user can sit
+        // and watch the cube spin and confirm the swapchain is actually
+        // being written (vs. just sitting at a solid clear colour).
+        // The earlier 60-frame budget (~1 second) was too short for
+        // a human to react and look at the window.
+        final int maxFrames = 600;
         try {
             for (int frame = 0; frame < maxFrames; frame++) {
                 GLFW_PollEvents.invokeExact();
@@ -536,8 +539,13 @@ public final class SdlGpuSmokeTest {
                         // back faces get culled by CULLMODE_BACK.
                         SdlGpuRenderPass pass = cmdbuf.beginRenderPass(
                                 new SdlGpuRenderPass.ColorTargetInfo[]{
+                                        // Sky-blue clear. Distinct from the
+                                        // checkerboard red so even on a single
+                                        // frame the user can tell the clear
+                                        // path is executing (background fills)
+                                        // versus the draw path (cube + texture).
                                         SdlGpuRenderPass.ColorTargetInfo.forClear(
-                                                tex.texture(), 0.1f, 0.1f, 0.1f, 1.0f),
+                                                tex.texture(), 0.2f, 0.4f, 0.6f, 1.0f),
                                 },
                                 SdlGpuRenderPass.DepthStencilTargetInfo.forClearDepth(
                                         depth.handle(), 1.0f));
@@ -545,6 +553,18 @@ public final class SdlGpuSmokeTest {
                             pass.bindVertexBuffers(0, vertexBuffer);
                             pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
                             pass.bindGraphicsPipeline(pipeline.handle());
+                            // (v9 step-5) Install a full-window viewport.
+                            // Without this every draw rasterizes into a
+                            // 0×0 region and is clipped to nothing — the
+                            // clear colour still paints (it's attachment
+                            // state, not viewport-dependent), but the cube
+                            // and checkerboard never appear. SDL_GPU does
+                            // not install a default viewport on
+                            // SDL_BeginGPURenderPass; you have to call
+                            // this yourself.
+                            pass.setViewport(0f, 0f,
+                                    (float) tex.width(), (float) tex.height(),
+                                    0f, 1f);
                             // (v9 textured cube) Bind the checkerboard texture
                             // + NEAREST/CLAMP sampler to fragment slot 0.
                             // The fragment shader's `[[texture(0)]]` /
@@ -578,6 +598,27 @@ public final class SdlGpuSmokeTest {
                         System.out.println("[Smoke] swapchain acquired on frame " + frame
                                 + ": " + swapW + "x" + swapH
                                 + ", depth texture=" + depthHolder[0].width() + "x" + depthHolder[0].height());
+                        // (v9 step-5) Log the window's on-screen position
+                        // once at startup. If the user can't see anything
+                        // (and the stdout says frames are being drawn), the
+                        // window may have spawned behind the dock or off-
+                        // screen on a multi-monitor setup — the x/y here
+                        // tells them where to look / drag it back from.
+                        try (Arena posArena = Arena.ofConfined()) {
+                            MemorySegment xSlot = posArena.allocate(ValueLayout.JAVA_INT);
+                            MemorySegment ySlot = posArena.allocate(ValueLayout.JAVA_INT);
+                            GLFW_GetWindowPos.invokeExact(glfwWindow, xSlot, ySlot);
+                            int wx = xSlot.get(ValueLayout.JAVA_INT, 0);
+                            int wy = ySlot.get(ValueLayout.JAVA_INT, 0);
+                            System.out.println("[Smoke] GLFW window on-screen position: (" + wx + ", " + wy + ")");
+                        }
+                    } else if (frame % 60 == 0) {
+                        // (v9 step-5) Progress log every 60 frames so the
+                        // user can see in real time that frames are
+                        // actually being rendered. Each line corresponds
+                        // to one second of wall-clock at 60Hz.
+                        System.out.println("[Smoke] frame " + frame + "/" + maxFrames
+                                + " (" + (frame * 100 / maxFrames) + "%)");
                     } else if (frame == maxFrames - 1) {
                         System.out.println("[Smoke] final frame " + frame
                                 + " rendered (" + swapW + "x" + swapH + ")");
@@ -666,8 +707,16 @@ public final class SdlGpuSmokeTest {
      */
     private static float[] computeMvp(float frameIndex, float aspect) {
         float[] p = perspective((float) Math.toRadians(60.0), aspect, 0.1f, 100.0f);
-        float[] v = view(0f, 0f, 3f);
-        float theta = (frameIndex / 60f) * 2f * (float) Math.PI;
+        // Camera pulled in from z=3 to z=2.2 — at z=3 the cube only
+        // occupies ~30% of the viewport and the rotation is barely
+        // visible; z=2.2 fills ~60% so the checkerboard moves clearly.
+        float[] v = view(0f, 0f, 2.2f);
+        // 600 frames per full rotation (was 60). With maxFrames=600
+        // the cube completes exactly one 360° spin over the loop, at
+        // ~36°/s if the frame rate hits 60Hz. The earlier 60-frame
+        // /-rotation made the spin impossible to watch (one full
+        // turn in one second).
+        float theta = (frameIndex / 600f) * 2f * (float) Math.PI;
         float[] r = rotationY(theta);
         float[] pv = new float[16];
         matMul4(p, v, pv);
