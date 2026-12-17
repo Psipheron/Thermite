@@ -25,6 +25,10 @@ import static dev.thermite.sdl.SdlNative.*;
  *   <li>{@link #uploadToTexture(SdlGpuTransferBuffer, int, SdlGpuTexture, int, int, int, int)} —
  *       encode a CPU-staging → GPU-texture copy of a tightly-packed
  *       {@code width×height} 2D region at the given mip/level.</li>
+ *   <li>{@link #downloadFromTexture(SdlGpuTexture, SdlGpuTransferBuffer, int, int, int, int, int)} —
+ *       encode a GPU-texture → CPU-staging copy, for reading rendered pixels
+ *       back. Asynchronous: the data is only valid once the submit fence
+ *       signals.</li>
  *   <li>{@link #end()} — close the copy pass.</li>
  * </ul>
  *
@@ -34,7 +38,6 @@ import static dev.thermite.sdl.SdlNative.*;
  *   <li>{@code SDL_CopyGPUBufferToBuffer} — GPU → GPU buffer copy.</li>
  *   <li>{@code SDL_DownloadFromGPUBuffer} — GPU → transfer-buffer copy.</li>
  *   <li>{@code SDL_BlitGPUTexture} — texture-to-texture region blit.</li>
- *   <li>{@code SDL_DownloadFromGPUTexture} — readback.</li>
  * </ul>
  *
  * <p>{@code SDL_UploadToGPUTexture} (texture upload) is wired by
@@ -231,6 +234,82 @@ public final class SdlGpuCopyPass {
             region.set(ValueLayout.JAVA_INT, 36, 1);
 
             SDL_UploadToGPUTexture.invokeExact(handle, ti, region, false);
+        }
+    }
+
+    /**
+     * Encodes a download from a GPU texture region into a CPU-visible
+     * transfer buffer. The mirror of
+     * {@link #uploadToTexture(SdlGpuTransferBuffer, int, SdlGpuTexture, int, int, int, int)},
+     * and note the argument order of the underlying SDL3 call is reversed:
+     * {@code SDL_DownloadFromGPUTexture(pass, region, transfer)}.
+     *
+     * <p><b>The data is not readable yet.</b> SDL3 performs the copy on the
+     * GPU timeline, so the transfer buffer's contents are undefined until
+     * the command buffer's fence signals. The required sequence is:
+     *
+     * <ol>
+     *   <li>encode the download in a copy pass, {@link #end()} the pass;</li>
+     *   <li>submit with
+     *       {@link SdlGpuCommandBuffer#submitAndAcquireFence()} and await
+     *       the fence;</li>
+     *   <li>then {@code map()} the transfer buffer and read the texels.</li>
+     * </ol>
+     *
+     * <p>The downloaded bytes are tightly packed when
+     * {@code pixels_per_row}/{@code rows_per_layer} are left 0, i.e.
+     * {@code width * height * bytesPerPixel}, with no row padding.
+     *
+     * @param source         the texture to read from; must have been created
+     *                       with an appropriate usage (a swapchain texture
+     *                       qualifies — SDL3 keeps a copy path for it)
+     * @param transfer       destination transfer buffer, created with
+     *                       {@link SdlNative#SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD}
+     * @param transferOffset byte offset within the transfer buffer
+     * @param mipLevel       mip level to read
+     * @param layer          array layer to read (0 for a plain 2D texture)
+     * @param width          width of the region in pixels (must be positive)
+     * @param height         height of the region in pixels (must be positive)
+     * @throws IllegalStateException if this pass has already been ended
+     * @throws IllegalArgumentException if any dimension is not positive
+     */
+    public void downloadFromTexture(SdlGpuTexture source, SdlGpuTransferBuffer transfer,
+                                    int transferOffset, int mipLevel, int layer,
+                                    int width, int height) throws Throwable {
+        checkLive();
+        if (width <= 0) {
+            throw new IllegalArgumentException("width must be positive: " + width);
+        }
+        if (height <= 0) {
+            throw new IllegalArgumentException("height must be positive: " + height);
+        }
+        if (mipLevel < 0) {
+            throw new IllegalArgumentException("mipLevel must be >= 0: " + mipLevel);
+        }
+        if (layer < 0) {
+            throw new IllegalArgumentException("layer must be >= 0: " + layer);
+        }
+        try (Arena tmp = Arena.ofConfined()) {
+            // SDL_GPUTextureRegion: 40 bytes. Source side here.
+            MemorySegment region = tmp.allocate(SdlNative.SIZEOF_GPU_TEXTURE_REGION);
+            region.set(ValueLayout.ADDRESS, 0, source.handle());
+            region.set(ValueLayout.JAVA_INT, 8, mipLevel);
+            region.set(ValueLayout.JAVA_INT, 12, layer);
+            region.set(ValueLayout.JAVA_INT, 16, 0);          // x
+            region.set(ValueLayout.JAVA_INT, 20, 0);          // y
+            region.set(ValueLayout.JAVA_INT, 24, 0);          // z
+            region.set(ValueLayout.JAVA_INT, 28, width);
+            region.set(ValueLayout.JAVA_INT, 32, height);
+            region.set(ValueLayout.JAVA_INT, 36, 1);          // d
+
+            // SDL_GPUTextureTransferInfo: 24 bytes. Destination side.
+            MemorySegment ti = tmp.allocate(SdlNative.SIZEOF_GPU_TEXTURE_TRANSFER_INFO);
+            ti.set(ValueLayout.ADDRESS, 0, transfer.handle());
+            ti.set(ValueLayout.JAVA_INT, 8, transferOffset);
+            ti.set(ValueLayout.JAVA_INT, 12, 0);              // pixels_per_row: packed
+            ti.set(ValueLayout.JAVA_INT, 16, 0);              // rows_per_layer: packed
+
+            SDL_DownloadFromGPUTexture.invokeExact(handle, region, ti);
         }
     }
 

@@ -267,6 +267,35 @@ public final class SdlNative {
             FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS), SDL);
 
     /**
+     * {@code SDL_GPUFence* SDL_SubmitGPUCommandBufferAndAcquireFence(
+     * SDL_GPUCommandBuffer*)}. Submits and returns a fence that is signalled
+     * once the GPU has finished the work. Returns NULL on failure.
+     *
+     * <p>Required before reading back the result of a copy pass: SDL_GPU's
+     * downloads are asynchronous, and the transfer buffer's contents are
+     * undefined until the fence signals. Release the fence with
+     * {@link #SDL_ReleaseGPUFence}.
+     */
+    public static final MethodHandle SDL_SubmitGPUCommandBufferAndAcquireFence = downcall(
+            "SDL_SubmitGPUCommandBufferAndAcquireFence",
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code bool SDL_WaitForGPUFences(SDL_GPUDevice*, bool wait_all,
+     * SDL_GPUFence *const *fences, Uint32 num_fences)}.
+     */
+    public static final MethodHandle SDL_WaitForGPUFences = downcall(
+            "SDL_WaitForGPUFences",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_BOOLEAN,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT), SDL);
+
+    /** {@code void SDL_ReleaseGPUFence(SDL_GPUDevice*, SDL_GPUFence*)}. */
+    public static final MethodHandle SDL_ReleaseGPUFence = downcall(
+            "SDL_ReleaseGPUFence",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
      * {@code const char* SDL_GetError(void)}. Owned by SDL3 and overwritten
      * on the next error — copy if you need to keep the string. Read via
      * {@link #readError}.
@@ -294,6 +323,42 @@ public final class SdlNative {
     /** {@code void SDL_DestroyWindow(SDL_Window*)}. */
     public static final MethodHandle SDL_DestroyWindow = downcall("SDL_DestroyWindow",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code bool SDL_ShowWindow(SDL_Window*)}. Returns true on success.
+     *
+     * <p>Necessary, not optional: SDL3 sets {@code SDL_WINDOW_HIDDEN} on every
+     * window at creation and only clears it if the caller <em>didn't</em> ask
+     * for hidden — but for windows SDL creates itself in a host process that
+     * already owns an app, nothing else maps it onto the screen. Without this
+     * call the window exists, claims a swapchain, and presents into a surface
+     * that is never composited.
+     */
+    public static final MethodHandle SDL_ShowWindow = downcall("SDL_ShowWindow",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code bool SDL_SyncWindow(SDL_Window*)}. Blocks until the window manager
+     * has processed every pending window request, so a {@code ShowWindow}
+     * followed by this returns with the window actually on screen.
+     *
+     * <p>Returns false if the window has not been created or the app lacks
+     * permission to control it — treat as advisory rather than fatal.
+     */
+    public static final MethodHandle SDL_SyncWindow = downcall("SDL_SyncWindow",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code bool SDL_GetWindowSizeInPixels(SDL_Window*, int *w, int *h)}.
+     * Writes the drawable size in <em>pixels</em> (not points) to the two
+     * out-params and returns true on success. Differs from the point size on
+     * Retina displays by the backing scale factor.
+     */
+    public static final MethodHandle SDL_GetWindowSizeInPixels = downcall(
+            "SDL_GetWindowSizeInPixels",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
+            SDL);
 
     /**
      * {@code bool SDL_ClaimWindowForGPUDevice(SDL_GPUDevice*, SDL_Window*)}.
@@ -600,6 +665,22 @@ public final class SdlNative {
             FunctionDescriptor.ofVoid(
                     ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                     ValueLayout.ADDRESS, ValueLayout.JAVA_BOOLEAN), SDL);
+
+    /**
+     * {@code void SDL_DownloadFromGPUTexture(SDL_GPUCopyPass*,
+     * const SDL_GPUTextureRegion*, const SDL_GPUTextureTransferInfo*)}.
+     * The mirror image of {@link #SDL_UploadToGPUTexture}: copies texels from
+     * a texture into a transfer buffer on the GPU timeline.
+     *
+     * <p>The data is not valid on the CPU until the command buffer's fence
+     * signals — see {@link #SDL_SubmitGPUCommandBufferAndAcquireFence}. Note
+     * the argument order is (region, transfer) here, the reverse of the
+     * upload call.
+     */
+    public static final MethodHandle SDL_DownloadFromGPUTexture = downcall(
+            "SDL_DownloadFromGPUTexture",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
 
     /**
      * {@code bool SDL_GPUTextureSupportsFormat(SDL_GPUDevice*,

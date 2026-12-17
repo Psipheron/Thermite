@@ -246,6 +246,61 @@ public final class SdlGpuCommandBuffer {
     }
 
     /**
+     * Submits this command buffer and returns a fence that signals when the
+     * GPU has finished the submitted work. Like {@link #submit()}, the buffer
+     * is invalid afterwards.
+     *
+     * <p>This is the only correct way to submit a command buffer whose copy
+     * pass performs a download: {@code SDL_DownloadFromGPUTexture} runs on the
+     * GPU timeline, so the transfer buffer's contents are undefined until the
+     * fence signals. Use {@link #waitForFence(MemorySegment)} to block on it.
+     *
+     * <p>The caller owns the returned fence and must release it with
+     * {@link SdlNative#SDL_ReleaseGPUFence}; leaking fences leaks GPU memory.
+     *
+     * @return the {@code SDL_GPUFence*}, never null
+     * @throws IllegalStateException if submission fails
+     */
+    public MemorySegment submitAndAcquireFence() throws Throwable {
+        checkLive();
+        MemorySegment fence = (MemorySegment) SDL_SubmitGPUCommandBufferAndAcquireFence
+                .invokeExact(handle);
+        submitted = true;
+        if (fence.equals(MemorySegment.NULL)) {
+            throw SdlNative.fail("SDL_SubmitGPUCommandBufferAndAcquireFence",
+                    "device=" + device.driver());
+        }
+        return fence;
+    }
+
+    /**
+     * Blocks until {@code fence} signals, i.e. until the GPU has finished the
+     * work submitted alongside it.
+     *
+     * <p>Blocking the render thread stalls the frame, so this is only
+     * appropriate for diagnostic readback (the in-game window demo uses it to
+     * prove pixels really were written) and for the occasional screenshot —
+     * not for a steady-state render path.
+     *
+     * @param fence the fence previously returned by {@link #submitAndAcquireFence()}
+     * @throws IllegalStateException if the wait fails
+     */
+    public void waitForFence(MemorySegment fence) throws Throwable {
+        if (fence == null || fence.equals(MemorySegment.NULL)) {
+            throw new IllegalArgumentException("fence is null");
+        }
+        try (Arena tmp = Arena.ofConfined()) {
+            // SDL_WaitForGPUFences takes an array of fence pointers.
+            MemorySegment fenceArray = tmp.allocate(ValueLayout.ADDRESS);
+            fenceArray.set(ValueLayout.ADDRESS, 0, fence);
+            if (!(boolean) SDL_WaitForGPUFences.invokeExact(
+                    device.handle(), true, fenceArray, 1)) {
+                throw SdlNative.fail("SDL_WaitForGPUFences", "num_fences=1");
+            }
+        }
+    }
+
+    /**
      * Begins a render pass with the given colour targets and an optional
      * depth/stencil target. The convenience overload
      * {@link #beginRenderPass(SdlGpuRenderPass.ColorTargetInfo[])} calls

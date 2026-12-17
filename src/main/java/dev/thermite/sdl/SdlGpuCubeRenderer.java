@@ -135,18 +135,12 @@ public final class SdlGpuCubeRenderer implements AutoCloseable {
         if (closed) {
             throw new IllegalStateException("renderer is closed");
         }
-        pushMvp(frame, phase);
-
         SdlGpuRenderPass pass = frame.beginRenderPass(
                 SdlGpuCubeScene.CLEAR_R, SdlGpuCubeScene.CLEAR_G,
                 SdlGpuCubeScene.CLEAR_B, SdlGpuCubeScene.CLEAR_A);
         boolean ended = false;
         try {
-            pass.bindGraphicsPipeline(pipeline.handle());
-            pass.setViewport(0f, 0f, (float) frame.width(), (float) frame.height(), 0f, 1f);
-            pass.bindFragmentSamplers(0, new SdlGpuRenderPass.TextureSamplerBinding(checkerboard, sampler));
-            mesh.bind(pass);
-            mesh.draw(pass);
+            drawIntoPass(pass, frame.width(), frame.height(), phase);
             pass.end();
             ended = true;
         } finally {
@@ -161,17 +155,47 @@ public final class SdlGpuCubeRenderer implements AutoCloseable {
     }
 
     /**
+     * Draws the cube into an already-open render pass, for callers that manage
+     * their own colour target — an offscreen texture, a secondary viewport, or
+     * a test harness that reads the pixels back afterwards.
+     *
+     * <p>The pass must already have been begun with a colour target of the
+     * format this renderer was created for. This method pushes the MVP, binds
+     * the pipeline and sampler, and draws; it does <b>not</b> begin or end the
+     * pass, so the caller retains control of the load/store ops.
+     *
+     * @param pass   an open render pass targeting a texture of this renderer's format
+     * @param width  the target's width in pixels, for the viewport and aspect
+     * @param height the target's height in pixels
+     * @param phase  rotation phase in {@code [0,1)}
+     */
+    public void drawIntoPass(SdlGpuRenderPass pass, int width, int height, double phase)
+            throws Throwable {
+        if (closed) {
+            throw new IllegalStateException("renderer is closed");
+        }
+        pushMvp(pass.commandBuffer(), width, height, phase);
+        pass.bindGraphicsPipeline(pipeline.handle());
+        pass.setViewport(0f, 0f, (float) width, (float) height, 0f, 1f);
+        pass.bindFragmentSamplers(0,
+                new SdlGpuRenderPass.TextureSamplerBinding(checkerboard, sampler));
+        mesh.bind(pass);
+        mesh.draw(pass);
+    }
+
+    /**
      * Pushes the MVP for {@code phase} to the vertex stage's uniform slot 0.
      * The uniform is consumed at submit time, so pushing before the pass
      * (as here) or inside it are both valid.
      */
-    private static void pushMvp(SdlGpuSwapchain.Frame frame, double phase) throws Throwable {
-        float aspect = (float) frame.width() / (float) frame.height();
+    private static void pushMvp(SdlGpuCommandBuffer cmdbuf, int width, int height,
+                                double phase) throws Throwable {
+        float aspect = (float) width / (float) height;
         float[] mvp = SdlGpuCubeScene.mvp(aspect, phase);
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment dst = arena.allocate(16L * Float.BYTES);
             MemorySegment.copy(mvp, 0, dst, ValueLayout.JAVA_FLOAT, 0, 16);
-            frame.commandBuffer().pushVertexUniformData(0, dst, 16 * Float.BYTES);
+            cmdbuf.pushVertexUniformData(0, dst, 16 * Float.BYTES);
         }
     }
 
