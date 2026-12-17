@@ -241,23 +241,83 @@ public final class SdlGpuDevice implements AutoCloseable {
         if (winProps == 0) {
             throw SdlNative.fail("SDL_CreateProperties", "window");
         }
-        setPointerProp(winProps, SDL_PROP_WINDOW_CREATE_COCOA_WINDOW_POINTER, nswindow);
+        try {
+            setPointerProp(winProps, SDL_PROP_WINDOW_CREATE_COCOA_WINDOW_POINTER, nswindow);
 
-        MemorySegment sdlWindow;
-        try (Arena tmp = Arena.ofConfined()) {
-            // The properties ID's underlying memory is freed by
-            // SDL_DestroyProperties(winProps) below; the confined arena
-            // holds only the property name pointer allocations which are
-            // not needed after SDL_CreateWindowWithProperties returns.
-            sdlWindow = (MemorySegment) SDL_CreateWindowWithProperties.invokeExact(winProps);
+            // The properties ID is freed by the finally block; the confined
+            // arena holds only the property-name allocations, which are not
+            // needed once SDL_CreateWindowWithProperties has returned.
+            MemorySegment sdlWindow =
+                    (MemorySegment) SDL_CreateWindowWithProperties.invokeExact(winProps);
+            return bindAndClaim(sdlWindow, "nswindow");
+        } finally {
+            SDL_DestroyProperties.invokeExact(winProps);
         }
+    }
+
+    /**
+     * Creates an SDL-owned window and claims it for this device.
+     *
+     * <p>Unlike {@link #claimWindow}, this path does not adopt anyone else's
+     * {@code NSWindow*}: SDL allocates the window itself. That makes it safe to
+     * run inside a host process that already draws with another API — the new
+     * window is independent, and claiming attaches a {@code CAMetalLayer}
+     * only to <em>its</em> content view. Used to prove the device/swapchain/
+     * submit path in-process before touching anything the host owns.
+     *
+     * <p>Requires {@code SDL_Init(SDL_INIT_VIDEO)} to have succeeded on this
+     * thread.
+     *
+     * @param title  window title; must be non-empty
+     * @param width  client width in points
+     * @param height client height in points
+     * @return the new {@link SdlGpuWindow} bound to this device
+     * @throws IllegalStateException if SDL3 fails to create or claim the window
+     */
+    public SdlGpuWindow createWindow(String title, int width, int height) throws Throwable {
+        int winProps = (int) SDL_CreateProperties.invokeExact();
+        if (winProps == 0) {
+            throw SdlNative.fail("SDL_CreateProperties", "window");
+        }
+        try {
+            setStringProp(winProps, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
+            setBoolProp(winProps, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+
+            // Numeric properties are set through the same generic
+            // SDL_SetNumberProperty the string/bool helpers wrap. SDL3 has no
+            // dedicated Java-side helper here yet, so go through the raw
+            // downcall with a confined arena for the property name.
+            try (Arena tmp = Arena.ofConfined()) {
+                MemorySegment wName = tmp.allocateFrom(SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER);
+                MemorySegment hName = tmp.allocateFrom(SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER);
+                if (!(boolean) SDL_SetNumberProperty.invokeExact(winProps, wName, (long) width)) {
+                    throw SdlNative.fail("SDL_SetNumberProperty", "width=" + width);
+                }
+                if (!(boolean) SDL_SetNumberProperty.invokeExact(winProps, hName, (long) height)) {
+                    throw SdlNative.fail("SDL_SetNumberProperty", "height=" + height);
+                }
+            }
+
+            MemorySegment sdlWindow = (MemorySegment) SDL_CreateWindowWithProperties.invokeExact(winProps);
+            return bindAndClaim(sdlWindow, "title=" + title);
+        } finally {
+            SDL_DestroyProperties.invokeExact(winProps);
+        }
+    }
+
+    /**
+     * Shared tail of every window-creation path: a NULL window means SDL
+     * refused the properties; otherwise claim it for this device, destroying
+     * the window again if the claim fails so a failed claim leaks nothing.
+     */
+    private SdlGpuWindow bindAndClaim(MemorySegment sdlWindow, String describedBy) throws Throwable {
         if (sdlWindow.equals(MemorySegment.NULL)) {
-            throw SdlNative.fail("SDL_CreateWindowWithProperties", "nswindow");
+            throw SdlNative.fail("SDL_CreateWindowWithProperties", describedBy);
         }
         if (!(boolean) SDL_ClaimWindowForGPUDevice.invokeExact(handle, sdlWindow)) {
             // Best-effort cleanup of the orphan window before throwing.
             SDL_DestroyWindow.invokeExact(sdlWindow);
-            throw SdlNative.fail("SDL_ClaimWindowForGPUDevice", "window");
+            throw SdlNative.fail("SDL_ClaimWindowForGPUDevice", "window(" + describedBy + ")");
         }
         return new SdlGpuWindow(this, sdlWindow);
     }

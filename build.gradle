@@ -15,6 +15,18 @@ loom {
 			sourceSet sourceSets.main
 		}
 	}
+
+	runs {
+		client {
+			// Opt-in in-game experiment: render the cube into an SDL-owned
+			// window from the client thread. Enable with
+			//   ./gradlew runClient -PthermiteDemoWindow
+			// Off by default so a normal run behaves like vanilla.
+			if (project.hasProperty('thermiteDemoWindow')) {
+				property 'thermite.demoWindow', 'true'
+			}
+		}
+	}
 }
 
 sourceSets {

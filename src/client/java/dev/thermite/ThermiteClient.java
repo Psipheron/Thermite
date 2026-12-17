@@ -29,10 +29,15 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Steps 1–6 are read-only. Step 6 creates and immediately destroys a
  * {@code SDL_GPUDevice}; that holds no claim on the window, so it is safe.
- * Claiming the window — {@code SDL_ClaimWindowForGPUDevice} — is deliberately
- * <b>not</b> done: it would attach a CAMetalLayer to the content view that
- * Minecraft's live OpenGL context is drawing into, breaking the game's own
- * rendering.
+ * Claiming the game's window — {@code SDL_ClaimWindowForGPUDevice} — is
+ * deliberately <b>not</b> done here: it would attach a CAMetalLayer to the
+ * content view that Minecraft's live OpenGL context draws into, which breaks
+ * the game's own rendering.
+ *
+ * <p>What <em>can</em> be done safely is exercising the same path against a
+ * window SDL owns, since that touches none of Minecraft's state. That is
+ * {@link SdlGpuWindowDemo}, which runs only when
+ * {@code -Dthermite.demoWindow=true} is passed.
  *
  * <p><b>Why the probe runs on {@code CLIENT_STARTED}.</b>
  * {@code onInitializeClient} runs before {@code Minecraft.getWindow()} has been
@@ -62,6 +67,15 @@ public class ThermiteClient implements ClientModInitializer {
                 // A probe failure must never take the game down; the player is
                 // here to play Minecraft, not to run our experiments.
                 LOGGER.error("Thermite: capability probe failed unexpectedly", t);
+            }
+
+            // Opt-in, off by default: proves the full claim→render→present path
+            // in this process, using a window SDL owns rather than the game's.
+            if (SdlGpuWindowDemo.enabled()) {
+                SdlGpuWindowDemo.run(LOGGER);
+            } else {
+                LOGGER.debug("Thermite: window demo disabled (pass -D{}=true to run it)",
+                        SdlGpuWindowDemo.ENABLE_PROPERTY);
             }
         });
     }

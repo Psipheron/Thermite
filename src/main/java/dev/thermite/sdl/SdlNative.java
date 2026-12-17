@@ -101,6 +101,23 @@ public final class SdlNative {
      */
     public static final String SDL_PROP_GPU_DEVICE_CREATE_NAME = "SDL.gpu.device.create.name";
 
+    /** Property name for {@code SDL_CreateWindowWithProperties}: window title. */
+    public static final String SDL_PROP_WINDOW_CREATE_TITLE_STRING = "SDL.window.create.title";
+
+    /** Property name for {@code SDL_CreateWindowWithProperties}: width in pixels. */
+    public static final String SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER = "SDL.window.create.width";
+
+    /** Property name for {@code SDL_CreateWindowWithProperties}: height in pixels. */
+    public static final String SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER = "SDL.window.create.height";
+
+    /**
+     * Property name for {@code SDL_CreateWindowWithProperties}: allocate a
+     * Retina-resolution drawable. Without this the swapchain comes back at
+     * point resolution (half of pixel resolution on a 2× display).
+     */
+    public static final String SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN =
+            "SDL.window.create.high_pixel_density";
+
     /**
      * Property name for the SDL3 device-creation API: debug-mode enable.
      * Boolean. Surfaces Metal validation layers and the SDL_GPU debug
@@ -172,6 +189,15 @@ public final class SdlNative {
     public static final MethodHandle SDL_SetPointerProperty = downcall("SDL_SetPointerProperty",
             FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN,
                     ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code bool SDL_SetNumberProperty(SDL_PropertiesID, const char*, Sint64)}.
+     * Returns true on success. Used for window width/height, which SDL3 takes
+     * as {@code Sint64} properties rather than through a dedicated setter.
+     */
+    public static final MethodHandle SDL_SetNumberProperty = downcall("SDL_SetNumberProperty",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN,
+                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG), SDL);
 
     /** {@code void SDL_DestroyProperties(SDL_PropertiesID)}. */
     public static final MethodHandle SDL_DestroyProperties = downcall("SDL_DestroyProperties",
