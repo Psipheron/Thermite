@@ -10,56 +10,40 @@ import java.lang.invoke.MethodHandle;
 import java.nio.file.Path;
 
 /**
- * Production FFM bindings to SDL3 and GLFW.
+ * Production FFM bindings to SDL3.
  *
  * <p>Static utility that owns:
  *
  * <ul>
- *   <li>Library loading: SDL3 + GLFW dylibs via shared {@link Arena}s (kept
- *       open for the lifetime of the JVM; {@link SymbolLookup#libraryLookup}
- *       requires the lookup arena to be live).</li>
- *   <li>All {@link MethodHandle} downcall handles for the SDL3 + GLFW
- *       functions used by the renderer. Each field is the entry point to a
- *       single native function; signatures match the C headers in
- *       {@code /opt/homebrew/include/SDL3/} and {@code /opt/homebrew/include/GLFW/}.</li>
+ *   <li>SDL3 library loading via a shared {@link SymbolLookup}, kept open for
+ *       the lifetime of the JVM.</li>
+ *   <li>All {@link MethodHandle} downcall handles for the SDL3 functions used
+ *       by the renderer. Signatures match the C headers in
+ *       {@code /opt/homebrew/include/SDL3/}.</li>
  *   <li>High-level helpers that wrap the FFM footguns:
  *       {@link #setBoolProp}, {@link #setStringProp}, {@link #setPointerProp},
  *       {@link #readCString}, {@link #readError}.</li>
- *   <li>Magic constants whose values are not exposed by the C headers
- *       (the SDL3 {@code SDL_INIT_VIDEO} value, GLFW {@code GLFW_NO_API},
- *       the {@code SDL_PROP_*} property-name strings).</li>
+ *   <li>Magic constants whose values are not exposed by the C headers (the
+ *       {@code SDL_INIT_VIDEO} value, the {@code SDL_PROP_*} property names).</li>
  * </ul>
  *
- * <p>What this class does <b>not</b> do:
+ * <p><b>GLFW lives elsewhere.</b> GLFW bindings are in {@link SdlGlfw}, which
+ * only the standalone smoke tests reference. Inside Minecraft the game already
+ * has LWJGL's GLFW loaded and we reach it through LWJGL's Java bindings, so
+ * nothing on the mod's code path initialises {@link SdlGlfw} — and therefore
+ * nothing can accidentally load a second {@code libglfw}. See that class for
+ * why a duplicate is dangerous rather than merely wasteful.
  *
- * <ul>
- *   <li>No instance state. Two {@link SymbolLookup} fields and the two
- *       shared arenas are the only state, and they are immutable.</li>
- *   <li>No business logic. The smoke test, the future {@code SdlGpuDevice},
- *       {@code SdlGpuWindow}, {@code SdlGpuCommandEncoder} classes all call
- *       into this layer for the FFM downcalls; they own the orchestration
- *       (allocation lifetimes, threading, error semantics).</li>
- *   <li>No resource cleanup. The shared arenas stay open until the JVM
- *       exits. That is by design: native libraries cannot be unloaded while
- *       any {@link MemorySegment} backed by their symbols is still in use,
- *       and the renderer will hold such segments for its entire lifetime.</li>
- * </ul>
- *
- * <p><b>Hardcoded paths.</b> The dylib paths
- * ({@code /opt/homebrew/lib/libSDL3.dylib} and
- * {@code /opt/homebrew/lib/libglfw.3.dylib}) are dev-machine assumptions.
- * The production native-bundling work (extract dylibs from
- * {@code src/main/resources/native/<os>/<arch>/} at startup) will replace
- * these constants. Until then, the smoke test and any user of {@link SdlNative}
- * must run on a machine with both Homebrew installs.
+ * <p><b>Library loading.</b> SDL3 is always loaded by us, from
+ * {@link NativeLibraries}: Minecraft has no SDL3 of its own, so there is
+ * nothing to borrow in either environment.
  *
  * <p><b>Threading.</b> Every downcall listed here is a direct call. SDL3's
  * macOS Cocoa backend requires that {@link #SDL_Init}, {@link #SDL_CreateWindowWithProperties},
- * and {@link #SDL_ClaimWindowForGPUDevice} run on the JVM main thread (which
- * becomes the macOS main thread under {@code -XstartOnFirstThread}). The
- * rest of the API is documented as thread-safe; the FFM {@code MethodHandle}
- * calls don't introduce additional restrictions beyond what the underlying
- * C function already enforces.
+ * and {@link #SDL_ClaimWindowForGPUDevice} run on the JVM main thread. Inside
+ * Minecraft that means the render thread. The rest of the API is documented as
+ * thread-safe; the FFM {@code MethodHandle} calls don't introduce additional
+ * restrictions beyond what the underlying C function already enforces.
  */
 public final class SdlNative {
 
@@ -69,28 +53,12 @@ public final class SdlNative {
      * Shared arena for SDL3 symbols. {@link SymbolLookup#libraryLookup}
      * requires the lookup arena to remain live; closing it would invalidate
      * the symbols the {@link MethodHandle}s resolve to.
+     *
+     * <p>Owned by {@link NativeLibraries}. SDL3 is always loaded by us from
+     * Homebrew: Minecraft ships no SDL3, so there is no existing copy to
+     * borrow in either environment.
      */
-    public static final Arena SDL_ARENA = Arena.ofShared();
-
-    /**
-     * SDL3 native library, loaded from the Homebrew install. See the class
-     * javadoc on the hardcoded-paths caveat.
-     */
-    public static final SymbolLookup SDL = SymbolLookup.libraryLookup(
-            Path.of("/opt/homebrew/lib/libSDL3.dylib"), SDL_ARENA);
-
-    /**
-     * Shared arena for GLFW symbols. Decoupled from {@link #SDL_ARENA} so
-     * teardown of one library is independent of the other.
-     */
-    public static final Arena GLFW_ARENA = Arena.ofShared();
-
-    /**
-     * GLFW native library, loaded from the Homebrew install (GLFW 3.5.1 as
-     * of this writing; the API surface used here has been stable since 3.0).
-     */
-    public static final SymbolLookup GLFW = SymbolLookup.libraryLookup(
-            Path.of("/opt/homebrew/lib/libglfw.3.dylib"), GLFW_ARENA);
+    public static final SymbolLookup SDL = NativeLibraries.sdl();
 
     /**
      * The single {@link Linker} used to construct every downcall handle in
@@ -126,19 +94,6 @@ public final class SdlNative {
      * the smoke test; documented here so the production code does not regress.
      */
     public static final int SDL_INIT_VIDEO = 0x20;
-
-    /**
-     * {@code GLFW_NO_API=0}. Tells GLFW not to create a GL context for new
-     * windows — required when SDL_GPU is going to attach a CAMetalLayer to
-     * the content view via {@code SDL_ClaimWindowForGPUDevice}.
-     */
-    public static final int GLFW_NO_API = 0;
-
-    /**
-     * {@code GLFW_CLIENT_API=0x00022001}. The hint ID passed to
-     * {@link #GLFW_WindowHint} to select the GL/ES/NO client API.
-     */
-    public static final int GLFW_CLIENT_API = 0x00022001;
 
     /**
      * Property name for the SDL3 device-creation API: the driver name hint
@@ -1591,66 +1546,6 @@ public final class SdlNative {
      * {@link #SDL_SetGPUViewport} via {@link SdlGpuRenderPass#setViewport}.
      */
     public static final long SIZEOF_GPU_VIEWPORT = 24L;
-
-    // ─── GLFW downcalls ─────────────────────────────────────────────────────
-
-    /** {@code int glfwInit(void)}. Returns GLFW_TRUE on success. */
-    public static final MethodHandle GLFW_Init = downcall("glfwInit",
-            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN), GLFW);
-
-    /** {@code void glfwTerminate(void)}. */
-    public static final MethodHandle GLFW_Terminate = downcall("glfwTerminate",
-            FunctionDescriptor.ofVoid(), GLFW);
-
-    /** {@code void glfwWindowHint(int hint, int value)}. */
-    public static final MethodHandle GLFW_WindowHint = downcall("glfwWindowHint",
-            FunctionDescriptor.ofVoid(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT), GLFW);
-
-    /**
-     * {@code GLFWwindow* glfwCreateWindow(int w, int h, const char* title,
-     * GLFWmonitor* monitor, GLFWwindow* share)}. Returns NULL on failure.
-     */
-    public static final MethodHandle GLFW_CreateWindow = downcall("glfwCreateWindow",
-            FunctionDescriptor.of(ValueLayout.ADDRESS,
-                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
-                    ValueLayout.ADDRESS, ValueLayout.ADDRESS), GLFW);
-
-    /** {@code void glfwDestroyWindow(GLFWwindow*)}. */
-    public static final MethodHandle GLFW_DestroyWindow = downcall("glfwDestroyWindow",
-            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS), GLFW);
-
-    /** {@code void glfwPollEvents(void)}. */
-    public static final MethodHandle GLFW_PollEvents = downcall("glfwPollEvents",
-            FunctionDescriptor.ofVoid(), GLFW);
-
-    /** {@code int glfwWindowShouldClose(GLFWwindow*)}. */
-    public static final MethodHandle GLFW_WindowShouldClose = downcall("glfwWindowShouldClose",
-            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS), GLFW);
-
-    /**
-     * {@code id glfwGetCocoaWindow(GLFWwindow*)}. Returns the {@code NSWindow}
-     * cast to {@code void*}. Borrowed — GLFW owns the lifetime.
-     */
-    public static final MethodHandle GLFW_GetCocoaWindow = downcall("glfwGetCocoaWindow",
-            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS), GLFW);
-
-    /**
-     * {@code void glfwGetWindowSize(GLFWwindow*, int* width, int* height)}.
-     * Out-params last two.
-     */
-    public static final MethodHandle GLFW_GetWindowSize = downcall("glfwGetWindowSize",
-            FunctionDescriptor.ofVoid(
-                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS), GLFW);
-
-    /**
-     * {@code void glfwGetWindowPos(GLFWwindow*, int* xpos, int* ypos)}.
-     * Out-params last two. Added in v9 step-5 so the smoke test can log
-     * the on-screen window position (useful when the user wants to confirm
-     * the window isn't spawning behind the dock or off-screen).
-     */
-    public static final MethodHandle GLFW_GetWindowPos = downcall("glfwGetWindowPos",
-            FunctionDescriptor.ofVoid(
-                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS), GLFW);
 
     // ─── High-level helpers ─────────────────────────────────────────────────
 

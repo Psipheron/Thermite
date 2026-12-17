@@ -3,6 +3,7 @@ package dev.thermite.sdl;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 
+import static dev.thermite.sdl.SdlGlfw.*;
 import static dev.thermite.sdl.SdlNative.*;
 
 /**
