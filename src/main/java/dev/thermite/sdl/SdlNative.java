@@ -1,0 +1,1301 @@
+package dev.thermite.sdl;
+
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.SymbolLookup;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.nio.file.Path;
+
+/**
+ * Production FFM bindings to SDL3 and GLFW.
+ *
+ * <p>Static utility that owns:
+ *
+ * <ul>
+ *   <li>Library loading: SDL3 + GLFW dylibs via shared {@link Arena}s (kept
+ *       open for the lifetime of the JVM; {@link SymbolLookup#libraryLookup}
+ *       requires the lookup arena to be live).</li>
+ *   <li>All {@link MethodHandle} downcall handles for the SDL3 + GLFW
+ *       functions used by the renderer. Each field is the entry point to a
+ *       single native function; signatures match the C headers in
+ *       {@code /opt/homebrew/include/SDL3/} and {@code /opt/homebrew/include/GLFW/}.</li>
+ *   <li>High-level helpers that wrap the FFM footguns:
+ *       {@link #setBoolProp}, {@link #setStringProp}, {@link #setPointerProp},
+ *       {@link #readCString}, {@link #readError}.</li>
+ *   <li>Magic constants whose values are not exposed by the C headers
+ *       (the SDL3 {@code SDL_INIT_VIDEO} value, GLFW {@code GLFW_NO_API},
+ *       the {@code SDL_PROP_*} property-name strings).</li>
+ * </ul>
+ *
+ * <p>What this class does <b>not</b> do:
+ *
+ * <ul>
+ *   <li>No instance state. Two {@link SymbolLookup} fields and the two
+ *       shared arenas are the only state, and they are immutable.</li>
+ *   <li>No business logic. The smoke test, the future {@code SdlGpuDevice},
+ *       {@code SdlGpuWindow}, {@code SdlGpuCommandEncoder} classes all call
+ *       into this layer for the FFM downcalls; they own the orchestration
+ *       (allocation lifetimes, threading, error semantics).</li>
+ *   <li>No resource cleanup. The shared arenas stay open until the JVM
+ *       exits. That is by design: native libraries cannot be unloaded while
+ *       any {@link MemorySegment} backed by their symbols is still in use,
+ *       and the renderer will hold such segments for its entire lifetime.</li>
+ * </ul>
+ *
+ * <p><b>Hardcoded paths.</b> The dylib paths
+ * ({@code /opt/homebrew/lib/libSDL3.dylib} and
+ * {@code /opt/homebrew/lib/libglfw.3.dylib}) are dev-machine assumptions.
+ * The production native-bundling work (extract dylibs from
+ * {@code src/main/resources/native/<os>/<arch>/} at startup) will replace
+ * these constants. Until then, the smoke test and any user of {@link SdlNative}
+ * must run on a machine with both Homebrew installs.
+ *
+ * <p><b>Threading.</b> Every downcall listed here is a direct call. SDL3's
+ * macOS Cocoa backend requires that {@link #SDL_Init}, {@link #SDL_CreateWindowWithProperties},
+ * and {@link #SDL_ClaimWindowForGPUDevice} run on the JVM main thread (which
+ * becomes the macOS main thread under {@code -XstartOnFirstThread}). The
+ * rest of the API is documented as thread-safe; the FFM {@code MethodHandle}
+ * calls don't introduce additional restrictions beyond what the underlying
+ * C function already enforces.
+ */
+public final class SdlNative {
+
+    // ─── Library loading ────────────────────────────────────────────────────
+
+    /**
+     * Shared arena for SDL3 symbols. {@link SymbolLookup#libraryLookup}
+     * requires the lookup arena to remain live; closing it would invalidate
+     * the symbols the {@link MethodHandle}s resolve to.
+     */
+    public static final Arena SDL_ARENA = Arena.ofShared();
+
+    /**
+     * SDL3 native library, loaded from the Homebrew install. See the class
+     * javadoc on the hardcoded-paths caveat.
+     */
+    public static final SymbolLookup SDL = SymbolLookup.libraryLookup(
+            Path.of("/opt/homebrew/lib/libSDL3.dylib"), SDL_ARENA);
+
+    /**
+     * Shared arena for GLFW symbols. Decoupled from {@link #SDL_ARENA} so
+     * teardown of one library is independent of the other.
+     */
+    public static final Arena GLFW_ARENA = Arena.ofShared();
+
+    /**
+     * GLFW native library, loaded from the Homebrew install (GLFW 3.5.1 as
+     * of this writing; the API surface used here has been stable since 3.0).
+     */
+    public static final SymbolLookup GLFW = SymbolLookup.libraryLookup(
+            Path.of("/opt/homebrew/lib/libglfw.3.dylib"), GLFW_ARENA);
+
+    /**
+     * The single {@link Linker} used to construct every downcall handle in
+     * this class. {@link Linker#nativeLinker()} returns a process-wide
+     * singleton; storing the reference here is purely for readability.
+     */
+    public static final Linker LINKER = Linker.nativeLinker();
+
+    private SdlNative() {}
+
+    /**
+     * Constructs a {@link MethodHandle} downcall handle for a symbol in one
+     * of the loaded libraries.
+     *
+     * @throws IllegalStateException if the symbol is not present (typically
+     *                               because the dylib was built without that
+     *                               feature, or the path is wrong).
+     */
+    public static MethodHandle downcall(String name, FunctionDescriptor desc, SymbolLookup lib) {
+        return LINKER.downcallHandle(lib.find(name).orElseThrow(
+                () -> new IllegalStateException("symbol not found: " + name)), desc);
+    }
+
+    // ─── Magic constants ────────────────────────────────────────────────────
+
+    /**
+     * {@code SDL_INIT_VIDEO=0x20} in SDL3's {@code SDL_init.h}. <b>Do not</b>
+     * confuse with the SDL2 value ({@code 0x10}) — SDL3 renumbered the flags
+     * because video now implies events, and events moved up to {@code 0x4000}.
+     * Passing the SDL2 value here silently initialises the audio subsystem
+     * instead and {@code SDL_CreateGPUDeviceWithProperties} then correctly
+     * reports {@code "Video subsystem not initialized"}. Verified in v3 of
+     * the smoke test; documented here so the production code does not regress.
+     */
+    public static final int SDL_INIT_VIDEO = 0x20;
+
+    /**
+     * {@code GLFW_NO_API=0}. Tells GLFW not to create a GL context for new
+     * windows — required when SDL_GPU is going to attach a CAMetalLayer to
+     * the content view via {@code SDL_ClaimWindowForGPUDevice}.
+     */
+    public static final int GLFW_NO_API = 0;
+
+    /**
+     * {@code GLFW_CLIENT_API=0x00022001}. The hint ID passed to
+     * {@link #GLFW_WindowHint} to select the GL/ES/NO client API.
+     */
+    public static final int GLFW_CLIENT_API = 0x00022001;
+
+    /**
+     * Property name for the SDL3 device-creation API: the driver name hint
+     * (e.g. {@code "metal"}). Read by {@code SDL_CreateGPUDeviceWithProperties}.
+     */
+    public static final String SDL_PROP_GPU_DEVICE_CREATE_NAME = "SDL.gpu.device.create.name";
+
+    /**
+     * Property name for the SDL3 device-creation API: debug-mode enable.
+     * Boolean. Surfaces Metal validation layers and the SDL_GPU debug
+     * callback.
+     */
+    public static final String SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE = "SDL.gpu.device.create.debugmode";
+
+    /** Property name: enable SPIR-V shader acceptance. */
+    public static final String SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV = "SDL.gpu.device.create.shaders.spirv";
+
+    /** Property name: enable MSL shader acceptance. */
+    public static final String SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL = "SDL.gpu.device.create.shaders.msl";
+
+    /** Property name: enable {@code .metallib} shader acceptance. */
+    public static final String SDL_PROP_GPU_DEVICE_CREATE_SHADERS_METALLIB = "SDL.gpu.device.create.shaders.metallib";
+
+    /**
+     * Property name for {@code SDL_CreateWindowWithProperties}: a caller-
+     * supplied Cocoa {@code NSWindow*} that SDL3 should adopt instead of
+     * allocating its own. The renderer passes GLFW's NSWindow via this
+     * property to keep GLFW as the window system while getting SDL_GPU's
+     * CAMetalLayer integration. Verified by inspection of
+     * {@code SDL_video.h} line 1438 in SDL3.4.14.
+     */
+    public static final String SDL_PROP_WINDOW_CREATE_COCOA_WINDOW_POINTER = "SDL.window.create.cocoa.window";
+
+    // ─── SDL3 downcalls ─────────────────────────────────────────────────────
+
+    /** {@code bool SDL_Init(Uint32 flags)}. Returns true on success. */
+    public static final MethodHandle SDL_Init = downcall("SDL_Init",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.JAVA_INT), SDL);
+
+    /** {@code void SDL_Quit(void)}. Tears down all initialised subsystems. */
+    public static final MethodHandle SDL_Quit = downcall("SDL_Quit",
+            FunctionDescriptor.ofVoid(), SDL);
+
+    /**
+     * {@code Uint32 SDL_WasInit(Uint32 flags)}. Bitmask of initialised
+     * subsystems. Used to assert that {@code SDL_Init(SDL_INIT_VIDEO)}
+     * actually initialised the video subsystem.
+     */
+    public static final MethodHandle SDL_WasInit = downcall("SDL_WasInit",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT), SDL);
+
+    /** {@code SDL_PropertiesID SDL_CreateProperties(void)}. Returns 0 on failure. */
+    public static final MethodHandle SDL_CreateProperties = downcall("SDL_CreateProperties",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT), SDL);
+
+    /**
+     * {@code bool SDL_SetStringProperty(SDL_PropertiesID, const char*, const char*)}.
+     * Returns true on success.
+     */
+    public static final MethodHandle SDL_SetStringProperty = downcall("SDL_SetStringProperty",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN,
+                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code bool SDL_SetBooleanProperty(SDL_PropertiesID, const char*, bool)}.
+     * Returns true on success.
+     */
+    public static final MethodHandle SDL_SetBooleanProperty = downcall("SDL_SetBooleanProperty",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN,
+                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_BOOLEAN), SDL);
+
+    /**
+     * {@code bool SDL_SetPointerProperty(SDL_PropertiesID, const char*, void*)}.
+     * Returns true on success. Used for the Cocoa window-pointer handoff.
+     */
+    public static final MethodHandle SDL_SetPointerProperty = downcall("SDL_SetPointerProperty",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN,
+                    ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /** {@code void SDL_DestroyProperties(SDL_PropertiesID)}. */
+    public static final MethodHandle SDL_DestroyProperties = downcall("SDL_DestroyProperties",
+            FunctionDescriptor.ofVoid(ValueLayout.JAVA_INT), SDL);
+
+    /**
+     * {@code SDL_GPUDevice* SDL_CreateGPUDeviceWithProperties(SDL_PropertiesID props)}.
+     * Returns NULL on failure; consult {@link #SDL_GetError} in that case.
+     */
+    public static final MethodHandle SDL_CreateGPUDeviceWithProperties = downcall(
+            "SDL_CreateGPUDeviceWithProperties",
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_INT), SDL);
+
+    /**
+     * {@code const char* SDL_GetGPUDeviceDriver(SDL_GPUDevice*)}. Owned by
+     * SDL3; do not free. Returns NULL on bad device handle.
+     */
+    public static final MethodHandle SDL_GetGPUDeviceDriver = downcall("SDL_GetGPUDeviceDriver",
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /** {@code void SDL_DestroyGPUDevice(SDL_GPUDevice*)}. */
+    public static final MethodHandle SDL_DestroyGPUDevice = downcall("SDL_DestroyGPUDevice",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice*)}.
+     * Returns NULL if a command buffer is not available; consult {@link #SDL_GetError}.
+     */
+    public static final MethodHandle SDL_AcquireGPUCommandBuffer = downcall(
+            "SDL_AcquireGPUCommandBuffer",
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code void SDL_InsertGPUDebugLabel(SDL_GPUCommandBuffer*, const char*)}.
+     * Diagnostic only; appears in Metal's GPU capture and SDL's debug log.
+     */
+    public static final MethodHandle SDL_InsertGPUDebugLabel = downcall("SDL_InsertGPUDebugLabel",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code bool SDL_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer*)}. Returns
+     * true on success; the command buffer is invalid afterwards either way.
+     */
+    public static final MethodHandle SDL_SubmitGPUCommandBuffer = downcall(
+            "SDL_SubmitGPUCommandBuffer",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code const char* SDL_GetError(void)}. Owned by SDL3 and overwritten
+     * on the next error — copy if you need to keep the string. Read via
+     * {@link #readError}.
+     */
+    public static final MethodHandle SDL_GetError = downcall("SDL_GetError",
+            FunctionDescriptor.of(ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code int SDL_GetVersion(void)}. Returns the SDL3 version number
+     * encoded via {@code SDL_VERSIONNUM} (e.g. {@code 3.4.14 → 3004014}).
+     * Returns 0 on error. <b>Not</b> a string pointer — the smoke test
+     * learned this the hard way in v1.
+     */
+    public static final MethodHandle SDL_GetVersion = downcall("SDL_GetVersion",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT), SDL);
+
+    /**
+     * {@code SDL_Window* SDL_CreateWindowWithProperties(SDL_PropertiesID props)}.
+     * Returns NULL on failure.
+     */
+    public static final MethodHandle SDL_CreateWindowWithProperties = downcall(
+            "SDL_CreateWindowWithProperties",
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_INT), SDL);
+
+    /** {@code void SDL_DestroyWindow(SDL_Window*)}. */
+    public static final MethodHandle SDL_DestroyWindow = downcall("SDL_DestroyWindow",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code bool SDL_ClaimWindowForGPUDevice(SDL_GPUDevice*, SDL_Window*)}.
+     * Returns true on success. Sets up CAMetalLayer on the window's content
+     * view's layer when run on Cocoa.
+     */
+    public static final MethodHandle SDL_ClaimWindowForGPUDevice = downcall(
+            "SDL_ClaimWindowForGPUDevice",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code bool SDL_AcquireGPUSwapchainTexture(SDL_GPUCommandBuffer*,
+     * SDL_Window*, SDL_GPUTexture**, Uint32*, Uint32*)}. Out-params last
+     * three. Returns false on resize/swapchain-not-ready; the out-params are
+     * left in an undefined state on failure.
+     */
+    public static final MethodHandle SDL_AcquireGPUSwapchainTexture = downcall(
+            "SDL_AcquireGPUSwapchainTexture",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code bool SDL_WaitAndAcquireGPUSwapchainTexture(SDL_GPUCommandBuffer*,
+     * SDL_Window*, SDL_GPUTexture**, Uint32*, Uint32*)}. Same signature as
+     * {@link #SDL_AcquireGPUSwapchainTexture} but <b>blocks</b> until the
+     * swapchain is ready (the GPU has consumed the previous frame), which
+     * gives clean per-frame pacing on the caller side — perfect for a
+     * render loop that wants one frame per iteration.
+     *
+     * <p>Still returns {@code true} + NULL texture out-param when the
+     * window is minimised / occluded / the device has actually run out
+     * of swapchain images. The caller distinguishes "real error" (false
+     * return + SDL_GetError set) from "wait state" (true return + NULL
+     * texture) the same way as the non-waiting variant.
+     *
+     * <p>Used by the v9 step-4 smoke test's 60-frame render loop; the
+     * non-waiting variant was returning null on every frame past the
+     * first because the renderer was outpacing the swapchain.
+     */
+    public static final MethodHandle SDL_WaitAndAcquireGPUSwapchainTexture = downcall(
+            "SDL_WaitAndAcquireGPUSwapchainTexture",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code SDL_GPURenderPass* SDL_BeginGPURenderPass(SDL_GPUCommandBuffer*,
+     * const SDL_GPUColorTargetInfo*, Uint32 num_color_targets,
+     * const SDL_GPUDepthStencilTargetInfo*)}. Returns NULL on failure.
+     *
+     * <p>The {@code SDL_GPUColorTargetInfo*} points at a contiguous array of
+     * {@link #SIZEOF_GPU_COLOR_TARGET_INFO} byte structs laid out in
+     * {@link SdlGpuRenderPass.ColorTargetInfo}'s order. The depth/stencil
+     * target pointer is nullable; pass {@link MemorySegment#NULL} when
+     * there is no depth attachment.
+     */
+    public static final MethodHandle SDL_BeginGPURenderPass = downcall("SDL_BeginGPURenderPass",
+            FunctionDescriptor.of(ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS), SDL);
+
+    /** {@code void SDL_EndGPURenderPass(SDL_GPURenderPass*)}. */
+    public static final MethodHandle SDL_EndGPURenderPass = downcall("SDL_EndGPURenderPass",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code void SDL_BindGPUGraphicsPipeline(SDL_GPURenderPass*,
+     * SDL_GPUGraphicsPipeline*)}. The pipeline argument may be NULL to
+     * unbind; we expose the raw handle so the smoke test can call this
+     * with NULL as a placeholder until {@code SdlGpuGraphicsPipeline} is
+     * scaffolded.
+     */
+    public static final MethodHandle SDL_BindGPUGraphicsPipeline = downcall(
+            "SDL_BindGPUGraphicsPipeline",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code void SDL_DrawGPUPrimitives(SDL_GPURenderPass*, Uint32 num_vertices,
+     * Uint32 num_instances, Uint32 first_vertex, Uint32 first_instance)}.
+     */
+    public static final MethodHandle SDL_DrawGPUPrimitives = downcall("SDL_DrawGPUPrimitives",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT), SDL);
+
+    /**
+     * {@code SDL_GPUShader* SDL_CreateGPUShader(SDL_GPUDevice*,
+     * const SDL_GPUShaderCreateInfo*)}. Returns NULL on failure; consult
+     * {@link #SDL_GetError} in that case.
+     *
+     * <p>The {@code SDL_GPUShaderCreateInfo*} points at a struct of size
+     * {@link #SIZEOF_GPU_SHADER_CREATE_INFO} bytes. See {@link SdlGpuShader}
+     * for the layout.
+     */
+    public static final MethodHandle SDL_CreateGPUShader = downcall("SDL_CreateGPUShader",
+            FunctionDescriptor.of(ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /** {@code void SDL_ReleaseGPUShader(SDL_GPUDevice*, SDL_GPUShader*)}. */
+    public static final MethodHandle SDL_ReleaseGPUShader = downcall("SDL_ReleaseGPUShader",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code SDL_GPUGraphicsPipeline* SDL_CreateGPUGraphicsPipeline(SDL_GPUDevice*,
+     * const SDL_GPUGraphicsPipelineCreateInfo*)}. Returns NULL on failure;
+     * consult {@link #SDL_GetError} in that case.
+     *
+     * <p>The {@code SDL_GPUGraphicsPipelineCreateInfo*} points at a struct
+     * of size {@link #SIZEOF_GPU_GRAPHICS_PIPELINE_CREATE_INFO} bytes.
+     * See {@link SdlGpuGraphicsPipeline} for the layout.
+     */
+    public static final MethodHandle SDL_CreateGPUGraphicsPipeline = downcall(
+            "SDL_CreateGPUGraphicsPipeline",
+            FunctionDescriptor.of(ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /** {@code void SDL_ReleaseGPUGraphicsPipeline(SDL_GPUDevice*, SDL_GPUGraphicsPipeline*)}. */
+    public static final MethodHandle SDL_ReleaseGPUGraphicsPipeline = downcall(
+            "SDL_ReleaseGPUGraphicsPipeline",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code SDL_GPUBuffer* SDL_CreateGPUBuffer(SDL_GPUDevice*,
+     * const SDL_GPUBufferCreateInfo*)}. Returns NULL on failure.
+     *
+     * <p>The {@code SDL_GPUBufferCreateInfo*} points at a struct of size
+     * {@link #SIZEOF_GPU_BUFFER_CREATE_INFO} bytes.
+     */
+    public static final MethodHandle SDL_CreateGPUBuffer = downcall("SDL_CreateGPUBuffer",
+            FunctionDescriptor.of(ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /** {@code void SDL_ReleaseGPUBuffer(SDL_GPUDevice*, SDL_GPUBuffer*)}. */
+    public static final MethodHandle SDL_ReleaseGPUBuffer = downcall("SDL_ReleaseGPUBuffer",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code SDL_GPUTransferBuffer* SDL_CreateGPUTransferBuffer(SDL_GPUDevice*,
+     * const SDL_GPUTransferBufferCreateInfo*)}. Returns NULL on failure.
+     *
+     * <p>The {@code SDL_GPUTransferBufferCreateInfo*} points at a struct of
+     * size {@link #SIZEOF_GPU_TRANSFER_BUFFER_CREATE_INFO} bytes.
+     */
+    public static final MethodHandle SDL_CreateGPUTransferBuffer = downcall(
+            "SDL_CreateGPUTransferBuffer",
+            FunctionDescriptor.of(ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /** {@code void SDL_ReleaseGPUTransferBuffer(SDL_GPUDevice*, SDL_GPUTransferBuffer*)}. */
+    public static final MethodHandle SDL_ReleaseGPUTransferBuffer = downcall(
+            "SDL_ReleaseGPUTransferBuffer",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code void* SDL_MapGPUTransferBuffer(SDL_GPUDevice*, SDL_GPUTransferBuffer*,
+     * bool cycle)}. Returns a pointer to the transfer buffer's storage,
+     * or NULL on failure. {@code cycle=true} lets SDL3 reuse the buffer
+     * for future uploads; we want {@code cycle=false} for one-shot uploads.
+     */
+    public static final MethodHandle SDL_MapGPUTransferBuffer = downcall(
+            "SDL_MapGPUTransferBuffer",
+            FunctionDescriptor.of(ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_BOOLEAN), SDL);
+
+    /** {@code void SDL_UnmapGPUTransferBuffer(SDL_GPUDevice*, SDL_GPUTransferBuffer*)}. */
+    public static final MethodHandle SDL_UnmapGPUTransferBuffer = downcall(
+            "SDL_UnmapGPUTransferBuffer",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code SDL_GPUTexture* SDL_CreateGPUTexture(SDL_GPUDevice*,
+     * const SDL_GPUTextureCreateInfo*)}. Returns NULL on failure; consult
+     * {@link #SDL_GetError} in that case.
+     *
+     * <p>The {@code SDL_GPUTextureCreateInfo*} points at a struct of size
+     * {@link #SIZEOF_GPU_TEXTURE_CREATE_INFO} bytes. See {@link SdlGpuTexture}
+     * for the layout. The v9 step-3 (depth target) smoke test uses
+     * {@link SdlGpuDevice#createTexture2DDepth} as the convenience
+     * entry point, which calls this downcall with a {@code usage} of
+     * {@link #SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET} and
+     * {@code format} of {@link #SDL_GPU_TEXTUREFORMAT_D32_FLOAT}.
+     *
+     * <p>The texture must be released with {@link #SDL_ReleaseGPUTexture}
+     * before the {@link SdlGpuDevice} that created it; SDL3 does not
+     * cascade destruction through dependent resources.
+     */
+    public static final MethodHandle SDL_CreateGPUTexture = downcall("SDL_CreateGPUTexture",
+            FunctionDescriptor.of(ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /** {@code void SDL_ReleaseGPUTexture(SDL_GPUDevice*, SDL_GPUTexture*)}. */
+    public static final MethodHandle SDL_ReleaseGPUTexture = downcall("SDL_ReleaseGPUTexture",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code bool SDL_GPUTextureSupportsFormat(SDL_GPUDevice*,
+     * SDL_GPUTextureFormat format, SDL_GPUTextureType type,
+     * SDL_GPUTextureUsageFlags usage)}. Returns true if the format/type/
+     * usage combination is supported by the device's driver.
+     *
+     * <p>Used at startup to choose a depth-stencil format: SDL3 docs
+     * (<code>SDL_gpu.h</code>) state that for {@code DEPTH_STENCIL_TARGET}
+     * usage "either (but not necessarily both!) {@code D24_UNORM} or
+     * {@code D32_FLOAT}" is supported — typically the Apple Silicon
+     * Metal backend prefers {@code D32_FLOAT}, the Intel macOS Metal
+     * backend prefers {@code D24_UNORM}. The smoke test queries both
+     * and picks the first match. {@code D16_UNORM} is universally
+     * supported but has 1/65536 precision at the far plane, which
+     * produces noticeable z-fighting for close-to-the-camera geometry.
+     */
+    public static final MethodHandle SDL_GPUTextureSupportsFormat = downcall(
+            "SDL_GPUTextureSupportsFormat",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT), SDL);
+
+    /**
+     * {@code SDL_GPUCopyPass* SDL_BeginGPUCopyPass(SDL_GPUCommandBuffer*)}.
+     * Returns NULL on failure. The pass is invalid after
+     * {@link #SDL_EndGPUCopyPass}.
+     */
+    public static final MethodHandle SDL_BeginGPUCopyPass = downcall("SDL_BeginGPUCopyPass",
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /** {@code void SDL_EndGPUCopyPass(SDL_GPUCopyPass*)}. */
+    public static final MethodHandle SDL_EndGPUCopyPass = downcall("SDL_EndGPUCopyPass",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code void SDL_UploadToGPUBuffer(SDL_GPUCopyPass*,
+     * const SDL_GPUTransferBufferLocation*, const SDL_GPUBufferRegion*,
+     * bool cycle)}. See {@link #SIZEOF_GPU_TRANSFER_BUFFER_LOCATION} and
+     * {@link #SIZEOF_GPU_BUFFER_REGION} for struct sizes.
+     */
+    public static final MethodHandle SDL_UploadToGPUBuffer = downcall("SDL_UploadToGPUBuffer",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_BOOLEAN), SDL);
+
+    /**
+     * {@code void SDL_BindGPUVertexBuffers(SDL_GPURenderPass*, Uint32 first_slot,
+     * const SDL_GPUBufferBinding*, Uint32 num_bindings)}. The bindings
+     * array is an {@code SDL_GPUBufferBinding[num_bindings]} contiguous
+     * block of {@link #SIZEOF_GPU_BUFFER_BINDING}-byte structs.
+     */
+    public static final MethodHandle SDL_BindGPUVertexBuffers = downcall(
+            "SDL_BindGPUVertexBuffers",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT), SDL);
+
+    /**
+     * {@code void SDL_BindGPUIndexBuffer(SDL_GPURenderPass*,
+     * const SDL_GPUBufferBinding*, SDL_GPUIndexElementSize)}. The binding
+     * is a single {@link #SIZEOF_GPU_BUFFER_BINDING}-byte struct (pointer
+     * + offset Uint32 + padding). The element-size enum is passed by
+     * value; {@link #SDL_GPU_INDEXELEMENTSIZE_16BIT} is the only one we
+     * wire in the v9 scaffolding.
+     */
+    public static final MethodHandle SDL_BindGPUIndexBuffer = downcall("SDL_BindGPUIndexBuffer",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT), SDL);
+
+    /**
+     * {@code void SDL_DrawGPUIndexedPrimitives(SDL_GPURenderPass*,
+     * Uint32 num_indices, Uint32 num_instances, Uint32 first_index,
+     * Int32 first_vertex, Uint32 first_instance)}.
+     *
+     * <p><b>Note</b>: {@code first_vertex} is the only {@code Int32}
+     * parameter on the indexed-draw path. It's added to each fetched
+     * vertex's index to allow mixing indexed draws with multiple vertex
+     * buffers (the v9 cube's per-attribute-in-different-buffer case
+     * uses {@code first_vertex=0}). Easy to miss when wiring the FFM
+     * signature.
+     */
+    public static final MethodHandle SDL_DrawGPUIndexedPrimitives = downcall(
+            "SDL_DrawGPUIndexedPrimitives",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                    ValueLayout.JAVA_INT), SDL);
+
+    /**
+     * {@code void SDL_PushGPUVertexUniformData(SDL_GPUCommandBuffer*,
+     * Uint32 slot, const void *data, Uint32 length)}. Pushes a small
+     * block of constant data to the vertex stage, addressed by the
+     * {@code slot} index in the shader's uniform-buffer list.
+     *
+     * <p>SDL3 owns the storage; the caller's {@code data} pointer only
+     * needs to be valid for the duration of this call. The data is
+     * consumed at submit time, not push time, so the push can happen
+     * anywhere between acquire and submit on the same command buffer.
+     *
+     * <p>The shader must declare a matching slot
+     * ({@code [[buffer(0)]]} for slot 0, etc.) AND the corresponding
+     * {@code SDL_GPUShaderCreateInfo.num_uniform_buffers} must be set
+     * to at least {@code slot + 1} at shader-creation time. Otherwise
+     * SDL3 debug-mode validation trips an assertion and the Metal
+     * pipeline creation fails.
+     *
+     * <p>For a column-major MVP matrix (16 floats = 64 bytes),
+     * SDL3 requires no explicit alignment beyond what the FFM segment
+     * already provides.
+     */
+    public static final MethodHandle SDL_PushGPUVertexUniformData = downcall(
+            "SDL_PushGPUVertexUniformData",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT), SDL);
+
+    // ─── Render-pass enum constants ──────────────────────────────────────────
+
+    /** {@code SDL_GPU_LOADOP_LOAD=0}. Preserve previous texture contents. */
+    public static final int SDL_GPU_LOADOP_LOAD = 0;
+
+    /** {@code SDL_GPU_LOADOP_CLEAR=1}. Clear to the colour target's clear_color. */
+    public static final int SDL_GPU_LOADOP_CLEAR = 1;
+
+    /** {@code SDL_GPU_LOADOP_DONT_CARE=2}. Contents will be undefined. */
+    public static final int SDL_GPU_LOADOP_DONT_CARE = 2;
+
+    /** {@code SDL_GPU_STOREOP_STORE=0}. Write render-pass results to memory. */
+    public static final int SDL_GPU_STOREOP_STORE = 0;
+
+    /** {@code SDL_GPU_STOREOP_DONT_CARE=1}. Results may be discarded. */
+    public static final int SDL_GPU_STOREOP_DONT_CARE = 1;
+
+    /** {@code SDL_GPU_STOREOP_RESOLVE=2}. Multisample → non-multisample. */
+    public static final int SDL_GPU_STOREOP_RESOLVE = 2;
+
+    /** {@code SDL_GPU_STOREOP_RESOLVE_AND_STORE=3}. */
+    public static final int SDL_GPU_STOREOP_RESOLVE_AND_STORE = 3;
+
+    /** {@code SDL_GPU_PRIMITIVETYPE_TRIANGLELIST=0}. */
+    public static final int SDL_GPU_PRIMITIVETYPE_TRIANGLELIST = 0;
+
+    /** {@code SDL_GPU_PRIMITIVETYPE_TRIANGLESTRIP=1}. */
+    public static final int SDL_GPU_PRIMITIVETYPE_TRIANGLESTRIP = 1;
+
+    /** {@code SDL_GPU_PRIMITIVETYPE_LINELIST=2}. */
+    public static final int SDL_GPU_PRIMITIVETYPE_LINELIST = 2;
+
+    /** {@code SDL_GPU_PRIMITIVETYPE_LINESTRIP=3}. */
+    public static final int SDL_GPU_PRIMITIVETYPE_LINESTRIP = 3;
+
+    /** {@code SDL_GPU_PRIMITIVETYPE_POINTLIST=4}. */
+    public static final int SDL_GPU_PRIMITIVETYPE_POINTLIST = 4;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUColorTargetInfo}, including
+     * trailing padding. Verified against SDL3.4.14 {@code SDL_gpu.h}; if
+     * SDL3 adds fields this constant must be updated to match. The
+     * {@link SdlGpuRenderPass.ColorTargetInfo} {@code writeTo} method uses
+     * this for its memory allocation.
+     */
+    public static final long SIZEOF_GPU_COLOR_TARGET_INFO = 64L;
+
+    // ─── Shader / pipeline constants ────────────────────────────────────────
+
+    // Shader formats are bit-flags (note: not sequential — see SDL_gpu.h).
+    /** {@code SDL_GPU_SHADERFORMAT_INVALID=0}. */
+    public static final int SDL_GPU_SHADERFORMAT_INVALID = 0;
+
+    /** {@code SDL_GPU_SHADERFORMAT_SPIRV=(1u << 1)=2}. SPIR-V for Vulkan. */
+    public static final int SDL_GPU_SHADERFORMAT_SPIRV = 1 << 1;
+
+    /** {@code SDL_GPU_SHADERFORMAT_MSL=(1u << 4)=16}. MSL for Metal. */
+    public static final int SDL_GPU_SHADERFORMAT_MSL = 1 << 4;
+
+    /** {@code SDL_GPU_SHADERFORMAT_METALLIB=(1u << 5)=32}. Precompiled metallib. */
+    public static final int SDL_GPU_SHADERFORMAT_METALLIB = 1 << 5;
+
+    // Shader stages are sequential.
+    /** {@code SDL_GPU_SHADERSTAGE_VERTEX=0}. */
+    public static final int SDL_GPU_SHADERSTAGE_VERTEX = 0;
+
+    /** {@code SDL_GPU_SHADERSTAGE_FRAGMENT=1}. */
+    public static final int SDL_GPU_SHADERSTAGE_FRAGMENT = 1;
+
+    // Sample counts — sequential.
+    /** {@code SDL_GPU_SAMPLECOUNT_1=0}. No multisampling. */
+    public static final int SDL_GPU_SAMPLECOUNT_1 = 0;
+
+    // Fill mode — sequential.
+    /** {@code SDL_GPU_FILLMODE_FILL=0}. */
+    public static final int SDL_GPU_FILLMODE_FILL = 0;
+
+    // Cull mode — sequential.
+    /** {@code SDL_GPU_CULLMODE_NONE=0}. No culling. */
+    public static final int SDL_GPU_CULLMODE_NONE = 0;
+
+    /** {@code SDL_GPU_CULLMODE_FRONT=1}. */
+    public static final int SDL_GPU_CULLMODE_FRONT = 1;
+
+    /** {@code SDL_GPU_CULLMODE_BACK=2}. */
+    public static final int SDL_GPU_CULLMODE_BACK = 2;
+
+    // Front face — sequential.
+    /** {@code SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE=0}. */
+    public static final int SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE = 0;
+
+    /** {@code SDL_GPU_FRONTFACE_CLOCKWISE=1}. */
+    public static final int SDL_GPU_FRONTFACE_CLOCKWISE = 1;
+
+    // Compare ops.
+    /** {@code SDL_GPU_COMPAREOP_INVALID=0}. */
+    public static final int SDL_GPU_COMPAREOP_INVALID = 0;
+
+    /** {@code SDL_GPU_COMPAREOP_LESS_OR_EQUAL=4}. Used by v9 step-3 depth test. */
+    public static final int SDL_GPU_COMPAREOP_LESS_OR_EQUAL = 4;
+
+    /** {@code SDL_GPU_COMPAREOP_ALWAYS=8}. */
+    public static final int SDL_GPU_COMPAREOP_ALWAYS = 8;
+
+    // Blend factors.
+    /** {@code SDL_GPU_BLENDFACTOR_INVALID=0}. */
+    public static final int SDL_GPU_BLENDFACTOR_INVALID = 0;
+
+    /** {@code SDL_GPU_BLENDFACTOR_ZERO=1}. */
+    public static final int SDL_GPU_BLENDFACTOR_ZERO = 1;
+
+    /** {@code SDL_GPU_BLENDFACTOR_ONE=2}. */
+    public static final int SDL_GPU_BLENDFACTOR_ONE = 2;
+
+    // Blend ops.
+    /** {@code SDL_GPU_BLENDOP_INVALID=0}. */
+    public static final int SDL_GPU_BLENDOP_INVALID = 0;
+
+    /** {@code SDL_GPU_BLENDOP_ADD=1}. */
+    public static final int SDL_GPU_BLENDOP_ADD = 1;
+
+    // Vertex input rate.
+    /** {@code SDL_GPU_VERTEXINPUTRATE_VERTEX=0}. */
+    public static final int SDL_GPU_VERTEXINPUTRATE_VERTEX = 0;
+
+    // Texture formats — only the ones we currently need.
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM=12}. The standard swapchain
+     * format on Windows + Linux; SDL3 maps macOS CAMetalLayer BGRA to this
+     * format regardless of physical pixel order. Computed by counting enum
+     * members from {@code INVALID=0} in {@code SDL_gpu.h} (A8=1, R8=2,
+     * R8G8=3, R8G8B8A8=4, R16=5, R16G16=6, R16G16B16A16=7, R10G10B10A2=8,
+     * B5G6R5=9, B5G5R5A1=10, B4G4R4A4=11, B8G8R8A8=12).
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM = 12;
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_D16_UNORM=58}. Universally supported as
+     * a depth-stencil target on macOS 10.12+ per SDL3's
+     * {@code METAL_SupportsTextureFormat}; last-choice fallback when
+     * neither {@code D24_UNORM} nor {@code D32_FLOAT} is supported.
+     * 16-bit precision produces noticeable z-fighting for close-to-camera
+     * geometry; prefer the 24/32-bit alternatives whenever available.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_D16_UNORM = 58;
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_D24_UNORM=59}. Internally maps to
+     * Metal's {@code Depth24Unorm_Stencil8} pixel format (combined
+     * depth+stencil, even if the stencil bits aren't used).
+     * {@code METAL_SupportsTextureFormat} returns true only when
+     * {@code [MTLDevice isDepth24Stencil8PixelFormatSupported]} is true;
+     * that predicate is {@code false} on Apple Silicon and true on most
+     * Intel macOS devices. So this format is the preferred depth format
+     * on Intel macOS Metal but unsupported on Apple Silicon Metal.
+     * Selected by {@link SdlGpuDevice#preferredDepthStencilFormat()}.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_D24_UNORM = 59;
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_D32_FLOAT=60}. Maps to Metal's
+     * {@code Depth32Float} pixel format. {@code METAL_SupportsTextureFormat}
+     * returns true (falls through to {@code default: return true}) on
+     * every Apple Silicon device. Preferred depth format on Apple
+     * Silicon Metal. Selected by
+     * {@link SdlGpuDevice#preferredDepthStencilFormat()}.
+     *
+     * <p>Counted from {@code INVALID=0}; the depth formats live in the
+     * 58-62 range, after the unsigned colour formats (~0..12), BC*~13..18,
+     * SNORM/FLOAT/etc.~19..53, and SRGB variants ~54..57. The enum
+     * value is 60 — not 74 as an earlier hand-counting pass assumed.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_D32_FLOAT = 60;
+
+    // Texture types — sequential.
+    /** {@code SDL_GPU_TEXTURETYPE_2D=0}. Single 2D image. */
+    public static final int SDL_GPU_TEXTURETYPE_2D = 0;
+
+    /** {@code SDL_GPU_TEXTURETYPE_2D_ARRAY=1}. (Deferred.) */
+    public static final int SDL_GPU_TEXTURETYPE_2D_ARRAY = 1;
+
+    /** {@code SDL_GPU_TEXTURETYPE_3D=2}. (Deferred.) */
+    public static final int SDL_GPU_TEXTURETYPE_3D = 2;
+
+    /** {@code SDL_GPU_TEXTURETYPE_CUBE=3}. (Deferred; needed for cubemaps.) */
+    public static final int SDL_GPU_TEXTURETYPE_CUBE = 3;
+
+    /** {@code SDL_GPU_TEXTURETYPE_CUBE_ARRAY=4}. (Deferred.) */
+    public static final int SDL_GPU_TEXTURETYPE_CUBE_ARRAY = 4;
+
+    // Texture usage flags — bit-flags (see SDL_gpu.h).
+    /** {@code SDL_GPU_TEXTUREUSAGE_SAMPLER=(1u << 0)=1}. Texture supports sampling. */
+    public static final int SDL_GPU_TEXTUREUSAGE_SAMPLER = 1 << 0;
+
+    /** {@code SDL_GPU_TEXTUREUSAGE_COLOR_TARGET=(1u << 1)=2}. Texture is a color render target. */
+    public static final int SDL_GPU_TEXTUREUSAGE_COLOR_TARGET = 1 << 1;
+
+    /**
+     * {@code SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET=(1u << 2)=4}. Texture is
+     * a depth/stencil render target. The v9 step-3 depth texture uses only
+     * this flag.
+     */
+    public static final int SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET = 1 << 2;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUShaderCreateInfo}, including
+     * trailing padding. Layout (SDL_gpu.h):
+     *
+     * <pre>
+     * offset  field                       layout
+     *      0  code_size                   JAVA_LONG (8)
+     *      8  code                       ADDRESS (8)
+     *     16  entrypoint                 ADDRESS (8)
+     *     24  format                     JAVA_INT (4)
+     *     28  stage                      JAVA_INT (4)
+     *     32  num_samplers               JAVA_INT (4)
+     *     36  num_storage_textures       JAVA_INT (4)
+     *     40  num_storage_buffers        JAVA_INT (4)
+     *     44  num_uniform_buffers        JAVA_INT (4)
+     *     48  props                      JAVA_INT (4)
+     *     52..55 trailing padding to 8-byte alignment
+     * </pre>
+     *
+     * Total 56 bytes.
+     */
+    public static final long SIZEOF_GPU_SHADER_CREATE_INFO = 56L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPURasterizerState}, including
+     * trailing padding. Layout (SDL_gpu.h):
+     *
+     * <pre>
+     * offset  field                       layout
+     *      0  fill_mode                   JAVA_INT (4)
+     *      4  cull_mode                   JAVA_INT (4)
+     *      8  front_face                  JAVA_INT (4)
+     *     12  depth_bias_constant_factor  JAVA_FLOAT (4)
+     *     16  depth_bias_clamp            JAVA_FLOAT (4)
+     *     20  depth_bias_slope_factor     JAVA_FLOAT (4)
+     *     24  enable_depth_bias           JAVA_BOOLEAN (1)
+     *     25  enable_depth_clip           JAVA_BOOLEAN (1)
+     *     26  padding1                    JAVA_BYTE (1)
+     *     27  padding2                    JAVA_BYTE (1)
+     *     28..31 trailing padding to 8-byte alignment
+     * </pre>
+     *
+     * Total 32 bytes.
+     */
+    public static final long SIZEOF_GPU_RASTERIZER_STATE = 32L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUMultisampleState}, including
+     * trailing padding. Layout (SDL_gpu.h):
+     *
+     * <pre>
+     * offset  field                       layout
+     *      0  sample_count                JAVA_INT (4)
+     *      4  sample_mask                 JAVA_INT (4)
+     *      8  enable_mask                 JAVA_BOOLEAN (1)
+     *      9  enable_alpha_to_coverage    JAVA_BOOLEAN (1)
+     *     10  padding2                    JAVA_BYTE (1)
+     *     11  padding3                    JAVA_BYTE (1)
+     *     12..15 trailing padding to 8-byte alignment
+     * </pre>
+     *
+     * Total 16 bytes.
+     */
+    public static final long SIZEOF_GPU_MULTISAMPLE_STATE = 16L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUDepthStencilState}, including
+     * trailing padding. Layout (SDL_gpu.h):
+     *
+     * <pre>
+     * offset  field                       layout
+     *      0  compare_op                  JAVA_INT (4)
+     *      4  back_stencil_state          StencilOpState (16) — inline struct
+     *     20  front_stencil_state         StencilOpState (16)
+     *     36  compare_mask                JAVA_BYTE (1)
+     *     37  write_mask                  JAVA_BYTE (1)
+     *     38  enable_depth_test           JAVA_BOOLEAN (1)
+     *     39  enable_depth_write          JAVA_BOOLEAN (1)
+     *     40  enable_stencil_test         JAVA_BOOLEAN (1)
+     *     41  padding1                    JAVA_BYTE (1)
+     *     42  padding2                    JAVA_BYTE (1)
+     *     43  padding3                    JAVA_BYTE (1)
+     *     44..47 trailing padding to 8-byte alignment
+     * </pre>
+     *
+     * Total 48 bytes.
+     */
+    public static final long SIZEOF_GPU_DEPTH_STENCIL_STATE = 48L;
+
+    /** Size of the inner {@code SDL_GPUStencilOpState} struct: 4 enums × 4 bytes = 16. */
+    public static final long SIZEOF_GPU_STENCIL_OP_STATE = 16L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUColorTargetBlendState}. Eight
+     * enums × 4 bytes = 32 bytes. No trailing padding (already 8-byte aligned).
+     */
+    public static final long SIZEOF_GPU_COLOR_TARGET_BLEND_STATE = 32L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUColorTargetDescription}:
+     * format (4) + blend_state (32) + 4 bytes trailing padding = 40.
+     */
+    public static final long SIZEOF_GPU_COLOR_TARGET_DESCRIPTION = 40L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUGraphicsPipelineTargetInfo}.
+     * Layout (SDL_gpu.h):
+     *
+     * <pre>
+     * offset  field                       layout
+     *      0  color_target_descriptions   ADDRESS (8)
+     *      8  num_color_targets           JAVA_INT (4)
+     *     12  depth_stencil_format        JAVA_INT (4)
+     *     16  has_depth_stencil_target    JAVA_BOOLEAN (1)
+     *     17  padding1                    JAVA_BYTE (1)
+     *     18  padding2                    JAVA_BYTE (1)
+     *     19  padding3                    JAVA_BYTE (1)
+     *     20..31 trailing padding to 8-byte alignment
+     * </pre>
+     *
+     * Total 32 bytes.
+     */
+    public static final long SIZEOF_GPU_GRAPHICS_PIPELINE_TARGET_INFO = 32L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUVertexInputState}:
+     * two pointer+uint32 pairs (32 bytes), no trailing padding.
+     */
+    public static final long SIZEOF_GPU_VERTEX_INPUT_STATE = 32L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUGraphicsPipelineCreateInfo},
+     * including trailing padding. Layout (SDL_gpu.h):
+     *
+     * <pre>
+     * offset  field                       layout
+     *      0  vertex_shader               ADDRESS (8)
+     *      8  fragment_shader             ADDRESS (8)
+     *     16  vertex_input_state          VertexInputState (32)
+     *     48  primitive_type              JAVA_INT (4)
+     *     52..55 padding to align rasterizer_state
+     *     56  rasterizer_state            RasterizerState (32)
+     *     88  multisample_state           MultisampleState (16)
+     *    104  depth_stencil_state         DepthStencilState (48)
+     *    152  target_info                 PipelineTargetInfo (32)
+     *    184  props                       JAVA_INT (4)
+     *    188..191 trailing padding
+     * </pre>
+     *
+     * Total 192 bytes.
+     */
+    public static final long SIZEOF_GPU_GRAPHICS_PIPELINE_CREATE_INFO = 192L;
+
+    // ─── Buffer / transfer constants ─────────────────────────────────────────
+
+    // Buffer usage flags are bit-flags (note: not sequential).
+    /** {@code SDL_GPU_BUFFERUSAGE_VERTEX=(1u << 0)=1}. */
+    public static final int SDL_GPU_BUFFERUSAGE_VERTEX = 1 << 0;
+
+    /** {@code SDL_GPU_BUFFERUSAGE_INDEX=(1u << 1)=2}. */
+    public static final int SDL_GPU_BUFFERUSAGE_INDEX = 1 << 1;
+
+    /** {@code SDL_GPU_BUFFERUSAGE_INDIRECT=(1u << 2)=4}. */
+    public static final int SDL_GPU_BUFFERUSAGE_INDIRECT = 1 << 2;
+
+    /** {@code SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ=(1u << 3)=8}. */
+    public static final int SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ = 1 << 3;
+
+    /** {@code SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ=(1u << 4)=16}. */
+    public static final int SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ = 1 << 4;
+
+    /** {@code SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE=(1u << 5)=32}. */
+    public static final int SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE = 1 << 5;
+
+    // Transfer buffer usage — sequential.
+    /** {@code SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD=0}. CPU → GPU. */
+    public static final int SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD = 0;
+
+    /** {@code SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD=1}. GPU → CPU. */
+    public static final int SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD = 1;
+
+    // Vertex element format — NOT sequential (see SDL_gpu.h):
+    //   INVALID=0, INT=1, INT2=2, INT3=3, INT4=4,
+    //   UINT=5, UINT2=6, UINT3=7, UINT4=8,
+    //   FLOAT=9, FLOAT2=10, FLOAT3=11, FLOAT4=12.
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2=10}. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2 = 10;
+
+    /**
+     * {@code SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3=11}. Three 32-bit floats (12
+     * bytes per attribute, 12 bytes per vertex when only one attribute).
+     * Used by the v9 step-4 cube mesh (8 vertices × float3).
+     */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3 = 11;
+
+    // Index element size — sequential.
+    /** {@code SDL_GPU_INDEXELEMENTSIZE_16BIT=0}. */
+    public static final int SDL_GPU_INDEXELEMENTSIZE_16BIT = 0;
+
+    /** {@code SDL_GPU_INDEXELEMENTSIZE_32BIT=1}. Deferred (not used by v9 cube). */
+    public static final int SDL_GPU_INDEXELEMENTSIZE_32BIT = 1;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUBufferCreateInfo}:
+     * usage (4) + size (4) + props (4) + 4 bytes trailing padding = 16.
+     */
+    public static final long SIZEOF_GPU_BUFFER_CREATE_INFO = 16L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUTransferBufferCreateInfo}:
+     * same layout as {@code SDL_GPUBufferCreateInfo} (usage + size + props + 4 pad) = 16.
+     */
+    public static final long SIZEOF_GPU_TRANSFER_BUFFER_CREATE_INFO = 16L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUBufferBinding}:
+     * buffer pointer (8) + offset Uint32 (4) + 4 bytes trailing padding = 16.
+     */
+    public static final long SIZEOF_GPU_BUFFER_BINDING = 16L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUTransferBufferLocation}:
+     * transfer_buffer pointer (8) + offset Uint32 (4) + 4 bytes trailing
+     * padding = 16.
+     */
+    public static final long SIZEOF_GPU_TRANSFER_BUFFER_LOCATION = 16L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUBufferRegion}:
+     * buffer pointer (8) + offset Uint32 (4) + size Uint32 (4) = 16.
+     * No trailing padding (already 8-byte aligned).
+     */
+    public static final long SIZEOF_GPU_BUFFER_REGION = 16L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUVertexBufferDescription}:
+     * four Uint32 fields (slot, pitch, input_rate, instance_step_rate) = 16.
+     */
+    public static final long SIZEOF_GPU_VERTEX_BUFFER_DESCRIPTION = 16L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUVertexAttribute}:
+     * four Uint32 fields (location, buffer_slot, format, offset) = 16.
+     */
+    public static final long SIZEOF_GPU_VERTEX_ATTRIBUTE = 16L;
+
+    // ─── Texture / depth-stencil struct sizes ────────────────────────────────
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUTextureCreateInfo}:
+     * nine Uint32 fields (type, format, usage, width, height, layer_count_or_depth,
+     * num_levels, sample_count, props). No trailing padding (already 4-byte aligned).
+     *
+     * <pre>
+     * offset  field                       layout
+     *      0  type                        JAVA_INT (4)
+     *      4  format                      JAVA_INT (4)
+     *      8  usage                       JAVA_INT (4)
+     *     12  width                       JAVA_INT (4)
+     *     16  height                      JAVA_INT (4)
+     *     20  layer_count_or_depth        JAVA_INT (4)
+     *     24  num_levels                  JAVA_INT (4)
+     *     28  sample_count                JAVA_INT (4)
+     *     32  props                       JAVA_INT (4)
+     * </pre>
+     *
+     * Total 36 bytes.
+     */
+    public static final long SIZEOF_GPU_TEXTURE_CREATE_INFO = 36L;
+
+    /**
+     * Size in bytes of the C struct {@code SDL_GPUDepthStencilTargetInfo}.
+     * Layout (SDL_gpu.h):
+     *
+     * <pre>
+     * offset  field                       layout
+     *      0  texture                     ADDRESS (8)
+     *      8  clear_depth                 JAVA_FLOAT (4)
+     *     12  load_op                     JAVA_INT (4)
+     *     16  store_op                    JAVA_INT (4)
+     *     20  stencil_load_op             JAVA_INT (4)
+     *     24  stencil_store_op            JAVA_INT (4)
+     *     28  cycle                       JAVA_BOOLEAN (1)
+     *     29  clear_stencil               JAVA_BYTE (1)
+     *     30  mip_level                   JAVA_BYTE (1)
+     *     31  layer                       JAVA_BYTE (1)
+     * </pre>
+     *
+     * Total 32 bytes. (Note: SDL3's struct field order interleaves the byte
+     * fields at the end after the cycle bool — see SDL_gpu.h. Total is
+     * naturally 8-byte aligned with no extra padding needed.)
+     */
+    public static final long SIZEOF_GPU_DEPTH_STENCIL_TARGET_INFO = 32L;
+
+    // ─── GLFW downcalls ─────────────────────────────────────────────────────
+
+    /** {@code int glfwInit(void)}. Returns GLFW_TRUE on success. */
+    public static final MethodHandle GLFW_Init = downcall("glfwInit",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN), GLFW);
+
+    /** {@code void glfwTerminate(void)}. */
+    public static final MethodHandle GLFW_Terminate = downcall("glfwTerminate",
+            FunctionDescriptor.ofVoid(), GLFW);
+
+    /** {@code void glfwWindowHint(int hint, int value)}. */
+    public static final MethodHandle GLFW_WindowHint = downcall("glfwWindowHint",
+            FunctionDescriptor.ofVoid(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT), GLFW);
+
+    /**
+     * {@code GLFWwindow* glfwCreateWindow(int w, int h, const char* title,
+     * GLFWmonitor* monitor, GLFWwindow* share)}. Returns NULL on failure.
+     */
+    public static final MethodHandle GLFW_CreateWindow = downcall("glfwCreateWindow",
+            FunctionDescriptor.of(ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS), GLFW);
+
+    /** {@code void glfwDestroyWindow(GLFWwindow*)}. */
+    public static final MethodHandle GLFW_DestroyWindow = downcall("glfwDestroyWindow",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS), GLFW);
+
+    /** {@code void glfwPollEvents(void)}. */
+    public static final MethodHandle GLFW_PollEvents = downcall("glfwPollEvents",
+            FunctionDescriptor.ofVoid(), GLFW);
+
+    /** {@code int glfwWindowShouldClose(GLFWwindow*)}. */
+    public static final MethodHandle GLFW_WindowShouldClose = downcall("glfwWindowShouldClose",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS), GLFW);
+
+    /**
+     * {@code id glfwGetCocoaWindow(GLFWwindow*)}. Returns the {@code NSWindow}
+     * cast to {@code void*}. Borrowed — GLFW owns the lifetime.
+     */
+    public static final MethodHandle GLFW_GetCocoaWindow = downcall("glfwGetCocoaWindow",
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS), GLFW);
+
+    /**
+     * {@code void glfwGetWindowSize(GLFWwindow*, int* width, int* height)}.
+     * Out-params last two.
+     */
+    public static final MethodHandle GLFW_GetWindowSize = downcall("glfwGetWindowSize",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS), GLFW);
+
+    // ─── High-level helpers ─────────────────────────────────────────────────
+
+    /**
+     * Reads a UTF-8 C string out of a native pointer.
+     *
+     * <p><b>Two-step protocol.</b>
+     *
+     * <ol>
+     *   <li><b>{@link MemorySegment#reinterpret(long)}</b>: bare pointer-
+     *       returning downcalls produce a segment with {@code byteSize == 0};
+     *       any read against it IOOBEs. {@code reinterpret(maxBytes)} shares
+     *       the address but with a defined size for the read window.</li>
+     *   <li><b>Byte-by-byte reads</b>: use {@link ValueLayout#JAVA_BYTE}
+     *       rather than {@code segment.getString(0)} because {@code getString}
+     *       does 8-byte-aligned reads internally; SDL3's {@code __cstring}
+     *       section has 1-byte alignment (verified via {@code otool -l}).
+     *       Byte-by-byte reads have no alignment requirement and are
+     *       negligibly more expensive for the diagnostic strings we read.</li>
+     * </ol>
+     *
+     * @param ptr      the SDL3-owned pointer; must be non-null for a real
+     *                 read; null returns the sentinel {@code "(null)"}.
+     * @param maxBytes upper bound on the read length, also the size given to
+     *                 {@code reinterpret}. Prevents a malformed pointer from
+     *                 running off into unmapped memory.
+     * @return the decoded string, or one of the sentinels {@code "(null)"} or
+     *         {@code "(empty)"} if those edge cases were hit.
+     */
+    public static String readCString(MemorySegment ptr, int maxBytes) {
+        if (ptr.equals(MemorySegment.NULL)) return "(null)";
+        MemorySegment sized = ptr.reinterpret(maxBytes);
+        StringBuilder sb = new StringBuilder(64);
+        for (int i = 0; i < maxBytes; i++) {
+            byte b = sized.get(ValueLayout.JAVA_BYTE, i);
+            if (b == 0) break;
+            sb.append((char) (b & 0xff));
+        }
+        return sb.length() == 0 ? "(empty)" : sb.toString();
+    }
+
+    /**
+     * Reads SDL3's last-error string. Must be called before any other SDL3
+     * call after the failure — the next SDL3 call overwrites the buffer.
+     *
+     * @throws Throwable any FFM downcall failure on the {@code SDL_GetError}
+     *                   invocation itself (extremely rare; only happens if the
+     *                   dylib is corrupted).
+     */
+    public static String readError() throws Throwable {
+        MemorySegment errPtr = (MemorySegment) SDL_GetError.invokeExact();
+        return readCString(errPtr, 256);
+    }
+
+    /**
+     * Sets an SDL boolean property and asserts the call returned true.
+     *
+     * <p><b>Polymorphic-signature footgun.</b> The {@code (boolean)} cast on
+     * the {@code invokeExact} result is not just for the {@code if} check —
+     * it is required to give the compiler a {@code boolean} target type for
+     * the polymorphic {@code MethodHandle.invokeExact} call site. Without it,
+     * javac picks the {@code void}-returning overload of {@code invokeExact},
+     * and the runtime then throws {@link java.lang.invoke.WrongMethodTypeException}
+     * because the downcall handle's actual method type is
+     * {@code (int, MemorySegment, boolean) → boolean}. This is specific to
+     * FFM downcall handles whose {@link FunctionDescriptor} returns
+     * {@link ValueLayout#JAVA_BOOLEAN}; FFM doesn't surface the method type
+     * in the field declaration, so the compiler can only infer it from the
+     * call-site context. Wrapping the call in this helper means every caller
+     * gets the cast for free.
+     *
+     * <p>Allocates a short-lived {@link Arena#ofConfined()} for the property
+     * name. Callers that want to batch many property sets under a single
+     * arena should drop down to the raw {@link #SDL_SetBooleanProperty}
+     * downcall and pre-allocate the name string themselves.
+     */
+    public static void setBoolProp(int props, String name, boolean value) throws Throwable {
+        try (Arena tmp = Arena.ofConfined()) {
+            MemorySegment nameStr = tmp.allocateFrom(name);
+            boolean ok = (boolean) SDL_SetBooleanProperty.invokeExact(props, nameStr, value);
+            if (!ok) {
+                throw new IllegalStateException(
+                        "SDL_SetBooleanProperty(" + name + "=" + value + ") failed: " + readError());
+            }
+        }
+    }
+
+    /**
+     * Sets an SDL string property; see {@link #setBoolProp} for the cast
+     * rationale and the per-call arena trade-off.
+     */
+    public static void setStringProp(int props, String name, String value) throws Throwable {
+        try (Arena tmp = Arena.ofConfined()) {
+            MemorySegment nameStr = tmp.allocateFrom(name);
+            MemorySegment valueStr = tmp.allocateFrom(value);
+            boolean ok = (boolean) SDL_SetStringProperty.invokeExact(props, nameStr, valueStr);
+            if (!ok) {
+                throw new IllegalStateException(
+                        "SDL_SetStringProperty(" + name + "=\"" + value + "\") failed: " + readError());
+            }
+        }
+    }
+
+    /**
+     * Sets an SDL pointer property (e.g. for the Cocoa window-pointer
+     * handoff). The value is an opaque native pointer — no UTF-8 conversion.
+     * See {@link #setBoolProp} for the cast rationale.
+     */
+    public static void setPointerProp(int props, String name, MemorySegment value) throws Throwable {
+        try (Arena tmp = Arena.ofConfined()) {
+            MemorySegment nameStr = tmp.allocateFrom(name);
+            boolean ok = (boolean) SDL_SetPointerProperty.invokeExact(props, nameStr, value);
+            if (!ok) {
+                throw new IllegalStateException(
+                        "SDL_SetPointerProperty(" + name + ") failed: " + readError());
+            }
+        }
+    }
+
+    /**
+     * Decodes an SDL3 {@code SDL_VERSIONNUM}-encoded version integer (e.g.
+     * {@code 3004014} for {@code 3.4.14}) into {@code [major, minor, micro]}.
+     * Convenience for log lines.
+     */
+    public static int[] decodeVersion(int encoded) {
+        return new int[] {
+                encoded / 1_000_000,
+                (encoded / 1_000) % 1_000,
+                encoded % 1_000
+        };
+    }
+
+    /**
+     * Throws an {@link IllegalStateException} with the SDL3 last-error string
+     * appended. Use as the failure path for any SDL3 downcall that returns
+     * a non-null/true on success.
+     *
+     * <p>Static method rather than constructor so the call site reads
+     * {@code throw SdlNative.fail("SDL_Func", "context")} without an extra
+     * import line.
+     */
+    public static IllegalStateException fail(String op, String detail) throws Throwable {
+        return new IllegalStateException(op + " " + detail + ": " + readError());
+    }
+}

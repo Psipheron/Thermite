@@ -48,3 +48,8 @@ nanocoder-chat-*.md
 
 # Testing materials
 test-shaderpacks
+
+# Vendored Iris source — see reference/README.md. Clone into vendor/iris/, copy
+# what we need into src/iris/, then drop the vendor dir. Vendor is never
+# tracked; what we copy/modify is.
+vendor/iris/

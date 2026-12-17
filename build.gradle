@@ -4,50 +4,7 @@ plugins {
 }
 
 repositories {
-	// Loom adds the Minecraft repositories. lwjgl-bgfx is not mirrored on
-	// libraries.minecraft.net, so it has to come from Central.
 	mavenCentral()
-	// Sodium is not on Maven Central or Modrinth's maven; CaffeineMC publishes
-	// the only official artifacts. Declared as exclusiveContent because Loom
-	// injects libraries.minecraft.net ahead of everything else and Gradle
-	// otherwise tries that mirror first, where the artifact does not exist (a
-	// HEAD that times out rather than 404s, which stalls the whole resolve).
-	exclusiveContent {
-		forRepository {
-			maven {
-				name = 'CaffeineMC'
-				url = 'https://maven.caffeinemc.net/releases'
-			}
-		}
-		filter {
-			includeGroup 'net.caffeinemc'
-		}
-	}
-	// JUnit 5 is not on libraries.minecraft.net either, and the same mirror-first
-	// behaviour defeats the `mavenCentral()` above: the resolve fails against
-	// https://libraries.minecraft.net/org/junit/junit-bom/ and never falls back to
-	// Central. `exclusiveContent` both *selects* the repository for these groups
-	// and *removes* them from every other one, so the mirror is not consulted.
-	//
-	// The URL is spelled out rather than reusing `mavenCentral()` inside
-	// `forRepository` so the repository this resolves against is unambiguous — a
-	// second failed run costs more than the duplication.
-	//
-	// Groups: org.junit (the BOM), org.junit.jupiter / org.junit.platform (the
-	// artifacts), plus the two transitive libraries the Jupiter API depends on.
-	exclusiveContent {
-		forRepository {
-			maven {
-				name = 'MavenCentralForTests'
-				url = 'https://repo1.maven.org/maven2'
-			}
-		}
-		filter {
-			includeGroupByRegex 'org\\.junit.*'
-			includeGroup 'org.opentest4j'
-			includeGroup 'org.apiguardian'
-		}
-	}
 }
 
 loom {
@@ -56,105 +13,11 @@ loom {
 	mods {
 		"thermite" {
 			sourceSet sourceSets.main
-			sourceSet sourceSets.client
 		}
 	}
 }
 
-// Build-time only. Never shipped: this source set is not part of the mod jar,
-// and the shaderc/spvc natives below are compile-time artifacts.
 sourceSets {
-	prewarm {
-		java.srcDirs = ['src/prewarm/java']
-	}
-	// Tests cover the prewarm pipeline (GlslPrep, ShaderCompiler) because that is
-	// where the shader translation decisions live. Deliberately *not* wired to the
-	// client source set: a test that needs a Minecraft classpath, a GL context or
-	// a window is an integration test wearing a unit test's clothes, and those
-	// fail for environment reasons and get ignored. The prewarm tool is reflective
-	// by design so it can be exercised headlessly; the tests hold it to that.
-	test {
-		java.srcDirs = ['src/test/java']
-	}
-}
-
-// Match the LWJGL native classifier to the build host. Only the build machine
-// needs these, so this never has to describe an end-user platform.
-def lwjgl_natives = {
-	def os = org.gradle.internal.os.OperatingSystem.current()
-	def arch = System.getProperty('os.arch')
-	if (os.macOsX) {
-		return arch.contains('aarch64') ? 'macos-arm64' : 'macos'
-	}
-	if (os.windows) {
-		return arch.contains('aarch64') ? 'windows-arm64' : 'windows'
-	}
-	return arch.contains('aarch64') ? 'linux-arm64' : 'linux'
-}()
-
-dependencies {
-	// shaderc (glslang) and spvc (SPIRV-Cross) run on the build host only.
-	prewarmImplementation "org.lwjgl:lwjgl:3.4.3"
-	prewarmImplementation "org.lwjgl:lwjgl-shaderc:3.4.3"
-	prewarmImplementation "org.lwjgl:lwjgl-spvc:3.4.3"
-	prewarmRuntimeOnly "org.lwjgl:lwjgl:3.4.3:natives-${lwjgl_natives}"
-	prewarmRuntimeOnly "org.lwjgl:lwjgl-shaderc:3.4.3:natives-${lwjgl_natives}"
-	prewarmRuntimeOnly "org.lwjgl:lwjgl-spvc:3.4.3:natives-${lwjgl_natives}"
-
-	// The tests exercise the real translator end to end, so they need the same
-	// shaderc/spvc stack the prewarm tool uses — including the natives, which are
-	// what actually turn GLSL into SPIR-V. Without them the compile tests would
-	// pass by never running the code they claim to test.
-	testImplementation sourceSets.prewarm.output
-	testImplementation "org.lwjgl:lwjgl:3.4.3"
-	testImplementation "org.lwjgl:lwjgl-shaderc:3.4.3"
-	testImplementation "org.lwjgl:lwjgl-spvc:3.4.3"
-	testRuntimeOnly "org.lwjgl:lwjgl:3.4.3:natives-${lwjgl_natives}"
-	testRuntimeOnly "org.lwjgl:lwjgl-shaderc:3.4.3:natives-${lwjgl_natives}"
-	testRuntimeOnly "org.lwjgl:lwjgl-spvc:3.4.3:natives-${lwjgl_natives}"
-
-	testImplementation platform('org.junit:junit-bom:5.11.4')
-	testImplementation 'org.junit.jupiter:junit-jupiter'
-	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
-}
-
-tasks.named('test', Test) {
-	useJUnitPlatform()
-	// Shader compilation is the slow part (a few hundred ms per GLSL->SPIR-V
-	// round trip). Nothing here is timing-sensitive, so let the classes share a
-	// JVM rather than paying fork cost per class.
-	maxParallelForks = 1
-	testLogging {
-		events 'passed', 'failed', 'skipped'
-		exceptionFormat = 'full'
-	}
-	// glslang and SPIRV-Cross print to stdout on success paths too; keep them out
-	// of the report unless a test fails.
-	systemProperty 'org.slf4j.simpleLogger.defaultLogLevel', 'warn'
-}
-
-/**
- * The prewarm tool is fully reflective, so it needs the game classes only at
- * runtime. We hand it the vanilla client jar plus the mapped client classes so
- * `RenderPipelines` can be initialised headlessly.
- */
-tasks.register('prewarmShaders', JavaExec) {
-	group = 'thermite'
-	description = 'Cross-compiles Minecraft GLSL to target shader source (+ metallib)'
-	dependsOn 'clientClasses'
-	classpath = sourceSets.prewarm.runtimeClasspath + sourceSets.client.runtimeClasspath + sourceSets.client.output
-	mainClass = 'dev.thermite.prewarm.Prewarm'
-	jvmArgs '-Xmx2G'
-	systemProperty 'java.awt.headless', 'true'
-	args = [
-		layout.buildDirectory.file('mc-client.jar').get().asFile.absolutePath,
-		layout.buildDirectory.dir('prewarm').get().asFile.absolutePath,
-		String.valueOf(java.lang.Runtime.getRuntime().availableProcessors()),
-	]
-	// --metallib is opt-in: it needs Xcode and is macOS-only.
-	if (project.hasProperty('metallib')) {
-		args '--metallib'
-	}
 }
 
 dependencies {
@@ -165,151 +28,45 @@ dependencies {
 
 	// Fabric API. This is technically optional, but you probably want it anyway.
 	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
-
-	// No graphics binding dependency: bgfx is called through java.lang.foreign
-	// (see dev.thermite.client.bgfx.ffm), and libbgfx ships as a resource under
-	// src/client/resources/native/<os>/<arch>/. Minecraft's LWJGL is untouched.
-
-	// Sodium, compile-time only. The integration classes under
-	// dev.thermite.client.sodium link against Sodium's types, so they need it on
-	// the compile classpath, but nothing is redistributed: Sodium is PolyForm
-	// Shield 1.0.0, so it must be installed by the user and never bundled.
-	// `modCompileOnly` remaps to intermediary like any other mod dependency, so
-	// the signatures match at runtime instead of being Mojmap names that do not
-	// exist in the shipped Sodium jar.
-	modCompileOnly "net.caffeinemc:sodium-fabric:${project.sodium_version}"
-
-	// Optional dev runtime, off by default, enabled with `-PsodiumRuntime`.
-	//
-	// It cannot be on by default yet: with Sodium loaded the client aborts at
-	// startup inside Sodium's own mixin, which calls GL32C.glFenceSync directly
-	// (MinecraftMixin.handler$...$sodium$postRender). There is no GL context under
-	// GLFW_NO_API, so the JVM takes SIGABRT before the first frame. Nothing in
-	// this mod can prevent that without patching Sodium's mixin, which is the next
-	// step rather than a stub. See Compat for the full measurement.
-	//
-	// Not `include`: that would shade Sodium into the jar, which the licence
-	// forbids.
-	if (project.hasProperty('sodiumRuntime')) {
-		modRuntimeOnly "net.caffeinemc:sodium-fabric:${project.sodium_version}"
-	}
 }
 
-/**
- * Compiles a shader pack's entry points instead of the vanilla corpus.
- *
- * <p>Run with {@code ./gradlew prewarmPack -PpackDir=/path/to/pack}. Output goes
- * to {@code build/prewarm-pack/} so it cannot be confused with, or silently
- * copied over, the vanilla artifacts that ship.
- *
- * <p>Deliberately separate from {@code prewarmShaders}: that task needs
- * {@code clientClasses} on the classpath so {@code PipelineCensus} can enumerate
- * {@code RenderPipelines}. A pack declares none of those constants, so this task
- * runs the prewarm tool alone — which is also why it can be exercised before the
- * shader transpiler is finished.
- */
-tasks.register('prewarmPack', JavaExec) {
+java {
+	withSourcesJar()
+
+	sourceCompatibility = JavaVersion.VERSION_25
+	targetCompatibility = JavaVersion.VERSION_25
+}
+
+tasks.withType(JavaCompile).configureEach {
+	// SDL_GPU smoke test relies on `java.lang.foreign` and the JDK 25 FFM
+	// surface. FFM is final since JDK 22 (JEP 454), so no --enable-preview
+	// is required; just compile and run on 25. Bumping release to 25 is
+	// safe for the mod too: class files written at version 69 still load
+	// on older runtimes via Loom's per-source-set classpath shenanigans,
+	// and the smoke test specifically needs JDK 25 features.
+	it.options.release = 25
+}
+
+// One-shot probe for SDL_GPU on this host.
+//
+// Loads libSDL3 from the system path (Homebrew install at
+// /opt/homebrew/lib/libSDL3.dylib), creates a debug-mode Metal-capable
+// SDL_GPUDevice, prints the driver name SDL3 picked, and exits. Throws on any
+// failure path with a specific message.
+//
+// Temporary. Will become a JUnit test once the production renderer lands.
+// The hardcoded dylib path is acceptable here because the smoke test runs
+// on the dev machine, not in a packaged mod.
+//
+// Reads stdout for the success line and stderr for failures. Exit code 0 =
+// device created, exit code 1 = failure (with stack trace on stderr).
+tasks.register('runSmokeTest', JavaExec) {
 	group = 'thermite'
-	description = 'Compiles a shader pack (OptiFine/Iris) to bgfx artifacts'
-	// The prewarm tool is reflective and a pack needs no game classes, so this
-	// does not depend on clientClasses and can run on a clean checkout.
-	classpath = sourceSets.prewarm.runtimeClasspath
-	mainClass = 'dev.thermite.prewarm.Prewarm'
-	// Start from an empty output tree. The cache key is (entry label, defines,
-	// CACHE_FORMAT) and carries no pack identity — it cannot, because the runtime
-	// must recompute it from the artifact files alone and a shipped jar holds one
-	// pack. Two packs therefore produce identical filenames for the same entry, so
-	// prewarming Bliss into a tree that already holds Complementary's artifacts
-	// silently reuses them: measured, Bliss reported "81 cached" of 123 stages and
-	// inherited Complementary's shaders. The frame then renders the wrong pack with
-	// no error anywhere, which is indistinguishable from a transpiler bug.
-	//
-	// A captured java.io.File and `deleteDir()`, not `delete(...)` or
-	// `project.delete(...)`: both of those reach back into the script or the
-	// project at execution time, which the configuration cache rejects.
-	def packOutputDir = layout.buildDirectory.dir('prewarm-pack').get().asFile
-	doFirst {
-		packOutputDir.deleteDir()
-	}
-	jvmArgs '-Xmx2G'
-	// LWJGL allocates shaderc's source string on its own thread-local memory
-	// stack, which defaults to 64 KB. A pack shader is not a vanilla one:
-	// `gbuffers_terrain.vsh` flattens to 404 KB across 94 includes, against 917
-	// bytes for vanilla's largest. Without this the compile fails with
-	// "OutOfMemoryError: Out of stack space" from inside
-	// shaderc_compile_into_spv, which reads as a shaderc bug rather than a
-	// sizing one.
-	//
-	// 128 KB, and NOT more. This is a per-thread allocation, so it is 128 KB per
-	// compile thread rather than one big buffer, and 131072 compiles all 96 pack
-	// artifacts in seconds. 4 MB throws the very OutOfMemoryError it is meant to
-	// prevent — on this JDK/LWJGL pair the large value fails where the small one
-	// succeeds — so this is pinned to a measured value. It was 4194304, which
-	// meant prewarmPack could never succeed.
-	jvmArgs '-Dorg.lwjgl.system.stackSize=131072'
-	systemProperty 'java.awt.headless', 'true'
-	if (!project.hasProperty('packDir')) {
-		doFirst {
-			throw new GradleException(
-					"prewarmPack needs -PpackDir=/path/to/shaderpack (the directory containing shaders/)")
-		}
-	}
-	args = [
-		'--pack', project.findProperty('packDir') ?: '',
-		'--out', layout.buildDirectory.dir('prewarm-pack').get().asFile.absolutePath,
-		// Standard, not Identity. Identity is the *control* — it deliberately
-		// leaves every compatibility-profile builtin for the compiler to name, and
-		// compiles a fraction of a pack. It is the right default for the diagnostic
-		// (differencing the two localises a fault to the rewrite) but the wrong
-		// default for producing artifacts to ship. Without this flag the task
-		// succeeded and wrote mostly-unusable shaders with no indication why.
-		'--transpiler', project.findProperty('transpiler')?.toString() ?: 'standard',
-	]
-	if (project.hasProperty('backend')) {
-		args '--backend', project.property('backend').toString()
-	}
-	if (project.hasProperty('metallib')) {
-		args '--metallib'
-	}
-}
-
-/**
- * Ships the prewarm output inside the client jar.
- *
- * <p>{@code BgfxPipelineResolver} looks shaders up as classpath resources under
- * {@code /prewarm/msl/}, so without this wiring the whole draw path silently
- * degrades to "no program, skip the draw" — which looks identical to a broken
- * shader. The directory is generated, so it is added as a resource source rather
- * than checked in.
- */
-tasks.named('processClientResources') {
-	from(layout.buildDirectory.dir('prewarm/msl')) {
-		into 'prewarm/msl'
-	}
-	// Pack artifacts live under a second root, /prewarm/pack/, so the vanilla
-	// corpus and an optional pack never shadow one another. `PackPipelineMap`
-	// probes that root and falls back to vanilla shaders when it is absent, which
-	// is the normal case: a build without a pack must still be a working build.
-	//
-	// Shipped ONLY when `-PwithPack` is passed, and that is not a preference. The
-	// artifacts under build/prewarm-pack/ are the compiled output of whichever pack
-	// was last run through `prewarmPack` — a third-party shader pack under its own
-	// licence — and the cache key cannot tell packs apart (see prewarmPack's
-	// deleteDir note). A plain `./gradlew build` on a machine that has ever
-	// prewarmed Complementary would otherwise bundle Complementary's compiled
-	// shaders into the jar: a licensing problem, and a silent correctness one,
-	// because that jar then behaves differently from a clean checkout with nothing
-	// in the log to say why.
-	//
-	// `from()` on a directory that does not exist contributes nothing, so a
-	// vanilla-only build needs no further guard. Guarding on `isDirectory()` would
-	// evaluate at configuration time and break
-	// `./gradlew prewarmPack jar -PwithPack` in a single invocation.
-	if (project.hasProperty('withPack')) {
-		from(layout.buildDirectory.dir('prewarm-pack/msl')) {
-			into 'prewarm/pack'
-		}
-	}
+	description = 'Run the SDL_GPU smoke test end-to-end (GLFW window + cube render).'
+	dependsOn 'compileJava'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = 'dev.thermite.sdl.SdlGpuSmokeTest'
+	jvmArgs '-XstartOnFirstThread'
 }
 
 processResources {
@@ -319,265 +76,12 @@ processResources {
 	filesMatching("fabric.mod.json") {
 		expand "version": version
 	}
-
-	// The jar bundles libbgfx, which statically links bgfx, bx, bimg (all
-	// BSD-2-Clause) and ASTCENC (Apache-2.0). Both licenses require their notice
-	// to accompany a binary distribution, so the notices must travel inside the
-	// jar rather than only sitting in the repository.
-	//
-	// LICENSE is not added here: the `jar` task below already copies it as
-	// LICENSE_<project>, and doing both would put two copies in the archive.
-	from("THIRD_PARTY_NOTICES.md") { into "" }
-}
-
-java {
-	// Pin the whole build to Java 21. Preview features are tied to the exact
-	// class-file version, so compiling with a newer JDK and --release 21 is
-	// rejected outright ("invalid source release 21 with --enable-preview").
-	toolchain {
-		languageVersion = JavaLanguageVersion.of(21)
-	}
-}
-
-tasks.withType(JavaCompile).configureEach {
-	it.options.release = 21
-}
-
-// java.lang.foreign reached its final API in Java 22 (JEP 454); Minecraft 1.21.11
-// requires Java 21, where it is still preview. Only the client source set uses it,
-// so only the client is compiled and launched with --enable-preview.
-tasks.named('compileClientJava') {
-	// --enable-preview cannot be combined with --release; the toolchain already
-	// pins 21, so dropping release is equivalent.
-	options.release = null
-	options.compilerArgs += ['--enable-preview']
-}
-
-tasks.matching { it.name == 'runClient' }.configureEach {
-	jvmArgs '--enable-preview'
-	// Opt-in GC logging, for measuring allocation rate: -PgcLog
-	// The heap sawtooth is a *rate* question — MB/s of garbage — which a heap
-	// monitor cannot answer because it only shows the post-collection level.
-	// A gc log shows allocation stalls, young-gen size and collection frequency,
-	// which is what distinguishes "allocating a lot" from "holding on to memory".
-	// Written to build/reports/gc.log so it does not pollute the project root.
-	if (project.hasProperty('gcLog')) {
-		// Absolute path: runClient's working directory is run/, so a relative path
-		// relative to the project root does not exist from there and the JVM refuses
-		// to start ("Error opening log file ... No such file or directory").
-		jvmArgs "-Xlog:gc*:file=${layout.buildDirectory.get().asFile.absolutePath}/gc.log:time,uptime,level,tags"
-	}
-	// Native-memory diagnostics: -PmemDiag
-	//
-	// Answers the question the GC log structurally cannot. A GC log covers only
-	// the Java heap; a process reporting 4-5 GB of RSS against a 2 GB `-Xmx` is
-	// mostly NOT heap, and the categories that make up the rest — direct buffers,
-	// thread stacks, GC metadata, code cache, and bgfx/Metal's own allocations —
-	// are invisible to it. NMT breaks RSS down per category, so "which of these is
-	// the 2 GB" stops being arithmetic over log lines.
-	//
-	// `summary` rather than `detail`: detail tracks every call site, costs a large
-	// amount of throughput, and changes the very timings being measured. Summary is
-	// cheap enough to leave on for a full play session.
-	//
-	// Read the result WHILE THE CLIENT IS RUNNING (or during its shutdown hook):
-	//
-	//   jcmd <pid> VM.native_memory summary
-	//
-	// The pid is printed on the first line of the run log. Categories to compare:
-	// "Java Heap" (should be <= Xmx), "Class", "Thread", "Code", "GC", and — the one
-	// that matters here — "Other"/"Internal", which is where direct ByteBuffers and
-	// the graphics driver's own allocations surface. Anything large in "Other" that
-	// does not fall back after a resize or a world unload is the leak.
-	//
-	// `-XX:MaxDirectMemorySize` is pinned deliberately rather than left at its
-	// default (which is the value of -Xmx). Left implicit, exhausting direct memory
-	// either throws `OutOfMemoryError: Direct buffer memory` or silently triggers
-	// repeated full GCs trying to reclaim it, and the second reads as a multi-second
-	// freeze with NOTHING in the GC log to explain it. Pinning it makes the failure
-	// loud and localises it to one category in the NMT report.
-	if (project.hasProperty('memDiag')) {
-		// `PrintNMTStatistics` is a *diagnostic* flag, so it is rejected outright
-		// without the unlock: "VM option 'PrintNMTStatistics' is diagnostic and
-		// must be enabled via -XX:+UnlockDiagnosticVMOptions". Measured on the JBR
-		// 21 the client runs on, omitting this does not degrade the diagnostic, it
-		// kills the JVM before main with "Could not create the Java Virtual
-		// Machine" — an `-PmemDiag` run that never starts. Order matters too: the
-		// unlock has to precede the flag it enables.
-		jvmArgs '-XX:+UnlockDiagnosticVMOptions'
-		jvmArgs '-XX:NativeMemoryTracking=summary'
-		// Dumps the NMT summary to stdout at JVM exit. Without this, reading the
-		// report needs `jcmd <pid> VM.native_memory summary` against the LIVE
-		// process — and that attach fails with "state is not ready to participate
-		// in attach handshake" when the client is launched under a JDK whose
-		// attach mechanism differs from the one `jcmd` came from (the client runs
-		// on the Gradle-provisioned JBR 21, while `jcmd` on PATH is typically the
-		// machine JDK). Printing at exit sidesteps version skew entirely; the
-		// numbers are taken at quit, which is exactly when "was anything still
-		// holding memory" is the interesting question.
-		jvmArgs '-XX:+PrintNMTStatistics'
-		def direct = project.findProperty('maxDirectMemory') ?: '1G'
-		jvmArgs "-XX:MaxDirectMemorySize=${direct}"
-		// Heap headroom. The measured live set oscillates 1.3-1.9 GB against a 2 GB
-		// cap, which leaves G1 no room to collect young generations cheaply and
-		// escalates to full-heap collections that stall 40-100 ms. This is a
-		// mitigation, not a fix, but with the NMT report alongside it the two are
-		// distinguishable: if the pauses vanish and NMT shows heap as the large
-		// category, it was heap pressure.
-		//
-		// 3G, NOT 6G, and that is a ceiling set by the machine, not a preference.
-		// The dev host has 8 GB of RAM and, during a client run, 5.6 GB of swap in
-		// use. A 6G cap lets G1 grow the heap to 3 GB (observed as a 3040M capacity
-		// in the gc log) on top of that, and the two together exceed physical RAM.
-		// Every object copied by a young collection then risks a page fault, so the
-		// collection runs at disk speed and the pauses get *worse* the more headroom
-		// is given. Measured with 6G:
-		//
-		//   GC(42) Pause Young (Mixed) 606M->316M(668M) 1154.854ms
-		//   GC(43) Pause Young (Normal) 592M->276M(668M)  751.217ms
-		//
-		// 668 MB of young gen taking 1.15 s to collect ~290 MB is far slower than a
-		// young evacuation on a resident heap, which is the inference that points at
-		// swap rather than at GC itself. That first pause is confirmed as a cause of
-		// a perceived freeze, not merely correlated: GC(42) is 1154.854 ms long and
-		// the client's `window worst cpuSubmit=1177.41ms` for the same window agrees
-		// to within 2%. `cpuSubmit` tracks `cpuFrame` through that window because the
-		// JVM stopped inside it, not because per-draw submission is slow — that path
-		// measures ~2 us a draw.
-		//
-		// GC does NOT explain every long frame, and the comment should not imply it
-		// does. A separate 323 ms stall was observed with `cpuSubmit=323.05ms` and
-		// no GC pause in the window at all, at a frame count of 18 draws. That one
-		// is still unattributed; see the hitch probe before concluding either way.
-		//
-		// The 2G cap was the opposite failure (21 Evacuation Failures, worst pause
-		// 670 ms). The useful range is bounded above by physical RAM, not by what
-		// the JVM will accept; 6G on an 8 GB host trades full-GC pauses for
-		// swap-thrash pauses and feels no better. Override with -PmemDiagHeap= only
-		// on a host whose RAM justifies it.
-		def heap = project.findProperty('memDiagHeap') ?: '3G'
-		jvmArgs "-Xmx${heap}"
-		println "memDiag: NMT=summary MaxDirectMemorySize=${direct} Xmx=${heap}"
-		println "memDiag: NMT summary prints to stdout at JVM exit (search for 'Native Memory Tracking')"
-		println "memDiag: or read it live with  jcmd <pid> VM.native_memory summary"
-	}
-	// Boot straight into a world, e.g. -PquickPlay="New World". Vanilla's
-	// --quickPlaySingleplayer skips the menus, which is the only way to get
-	// repeatable chunk-render measurements without driving the GUI by hand.
-	if (project.hasProperty('quickPlay')) {
-		args '--quickPlaySingleplayer', project.property('quickPlay').toString()
-	}
-	// C1-only was here on the theory that "the JBR 21 C2 compiler crashes
-	// intermittently (DebugInformationRecorder::serialize_scope_values)". That
-	// claim does not hold up: the only crash log in the repo
-	// (run/hs_err_pid45423.log) is a SIGSEGV in objc_msgSend, from
-	// bgfx::mtl::isWindowOccluded during the bgfx render thread's
-	// currentDrawableTexture() — a bgfx/Metal fault on the native thread, with no
-	// Java frame in the stack and nothing from the JIT. So the flag was paying a
-	// large, permanent throughput cost to avoid a crash it never prevented.
-	//
-	// It is also self-defeating for a renderer: C1-only leaves the per-draw Java
-	// path (uniform expansion, buffer bookkeeping) at C1 code quality forever, and
-	// that path runs 686 times a frame. Measured before/after, this is a real share
-	// of the CPU time. Restored to the default tiered mode; the JIT crash, if it
-	// ever does appear, will say so in its own hs_err log rather than be guessed at.
-	//
-	// Opt back in with -Pc1Only if a genuine C2 fault is ever identified.
-	if (project.hasProperty('c1Only')) {
-		jvmArgs '-XX:TieredStopAtLevel=1'
-	}
-	// Capture a backbuffer screenshot at the given frames, e.g.
-	// ./gradlew runClient -PcaptureFrames=200
-	if (project.hasProperty('captureFrames')) {
-		jvmArgs "-Dthermite.captureFrames=${project.property('captureFrames')}"
-	}
-	// Debug overlays are off by default: BGFX_DEBUG_TEXT runs the embedded font
-	// renderer every frame, which faults in this bgfx build.
-	if (project.hasProperty('debugText')) jvmArgs "-Dthermite.debugText=true"
-	if (project.hasProperty('samplerBinding')) jvmArgs "-Dthermite.samplerBinding=true"
-	if (project.hasProperty('deferBudget')) jvmArgs "-Dthermite.deferBudget=${project.property('deferBudget')}"
-	if (project.hasProperty('shaderSelfTest')) jvmArgs "-Dthermite.shaderSelfTest=true"
-	if (project.hasProperty('noViewClear')) jvmArgs "-Dthermite.noViewClear=true"
-	if (project.hasProperty('noSubmit')) jvmArgs "-Dthermite.noSubmit=true"
-	if (project.hasProperty('noClear')) jvmArgs "-Dthermite.noClear=true"
-	if (project.hasProperty('drawDebug')) jvmArgs "-Dthermite.drawDebug=true"
-	if (project.hasProperty("forceClear")) jvmArgs "-Dthermite.forceClear=true"
-	if (project.hasProperty("noProjFix")) jvmArgs "-Dthermite.noProjFix=true"
-	if (project.hasProperty("noScissor")) jvmArgs "-Dthermite.noScissor=true"
-	if (project.hasProperty("forceState")) jvmArgs "-Dthermite.forceState=true"
-	if (project.hasProperty("invertCull")) jvmArgs "-Dthermite.invertCull=true"
-	if (project.hasProperty("noCull")) jvmArgs "-Dthermite.noCull=true"
-	if (project.hasProperty("uniformDump")) jvmArgs "-Dthermite.uniformDump=true"
-	if (project.hasProperty("packDump")) jvmArgs "-Dthermite.packDump=true"
-	if (project.hasProperty("noRgss")) jvmArgs "-Dthermite.noRgss=true"
-	if (project.hasProperty("noPack")) jvmArgs "-Dthermite.noPack=true"
-	// Shader packs are off in the config by default (they are experimental), so a
-	// pack build has to opt in explicitly. -PwithPack both bundles the artifacts
-	// and turns substitution on here; one flag, because bundling artifacts whose
-	// every pipeline is then skipped is never what was meant.
-	if (project.hasProperty("withPack")) jvmArgs "-Dthermite.shaders=true"
-	// Skips the pack's deferred/composite chain so the raw gbuffer is presented.
-	// A/B diagnostic: the difference is only visible by looking.
-	if (project.hasProperty("noChain")) jvmArgs "-Dthermite.noChain=true"
-	if (project.hasProperty('captureBackbuffer')) jvmArgs "-Dthermite.captureBackbuffer=true"
-	if (project.hasProperty('drawProfile')) jvmArgs "-Dthermite.drawProfile=true"
-	// Frame-region timing: -Ptiming
-	//
-	// Wraps `LevelRenderer.renderLevel` (via `RenderLevelMixin`) with named regions
-	// and adds the per-frame upload count to the hitch line, so a slow frame can
-	// be attributed to "the upload pass" or "the rest of renderLevel" or "the
-	// game thread outside renderLevel". Off by default because every nanoTime
-	// call adds ~25 ns and the mixin adds six per frame — small, but only worth
-	// paying when something is going wrong.
-	if (project.hasProperty('timing')) jvmArgs "-Dthermite.timing=true"
-	// Hitch attribution threshold: -PhitchMs=120
-	//
-	// `BgfxContext` reports any frame longer than this with a breakdown of where the
-	// time went (cpuFrame vs cpuSubmit) and how much JVM collection happened in it.
-	// Default 250 ms keeps the log quiet; lowering it is how to investigate
-	// sub-100 ms stutter at the cost of more lines. 0 disables the report.
-	if (project.hasProperty('hitchMs')) jvmArgs "-Dthermite.hitchMs=${project.property('hitchMs')}"
-	if (project.hasProperty('blocksDump')) jvmArgs "-Dthermite.blocksDump=${project.property('blocksDump')}"
-	if (project.hasProperty('lightmapDump')) jvmArgs "-Dthermite.lightmapDump=${project.property('lightmapDump')}"
-	// Shadow map colour0 readback, e.g. -PshadowDump=200. Answers "did anything
-	// reach the map" separately from "is the lookup coordinate right", which the
-	// finished frame cannot distinguish — see BgfxContext's shadowDump fields.
-	if (project.hasProperty('shadowDump')) jvmArgs "-Dthermite.shadowDump=${project.property('shadowDump')}"
-	// Disables the shadow pass entirely, for A/B: if the rectangle survives with
-	// shadows off, it is not the shadow map producing it.
-	if (project.hasProperty('noShadows')) jvmArgs "-Dthermite.noShadows=true"
-	// Shadow-map ortho box size. Must match the pack's own `shadowDistance`
-	// (Complementary's lib/common.glsl, default 192.0); a mismatch makes the pack's
-	// distortFactor compress lookups relative to a box that does not exist, which
-	// shows up as a large uniformly-shadowed region. See PackShadow.
-	if (project.hasProperty('shadowDistance')) jvmArgs "-Dthermite.shadowDistance=${project.property('shadowDistance')}"
-	if (project.hasProperty('traceFrame')) jvmArgs "-Dthermite.traceFrame=${project.property('traceFrame')}"
-	if (project.hasProperty('textureTrace')) jvmArgs "-Dthermite.textureTrace=true"
-	if (project.hasProperty('clearTrace')) jvmArgs "-Dthermite.clearTrace=true"
-	if (project.hasProperty('atlasDump')) jvmArgs "-Dthermite.atlasDump=${project.property('atlasDump')}"
-	if (project.hasProperty("noFlipSpriteY")) jvmArgs "-Dthermite.noFlipSpriteY=true"
-	if (project.hasProperty("noFlipClipY")) jvmArgs "-Dthermite.noFlipClipY=true"
-	if (project.hasProperty("arenaCheck")) jvmArgs "-Dthermite.arenaCheck=true"
-	if (project.hasProperty('captureEvery')) jvmArgs "-Dthermite.captureEvery=${project.property('captureEvery')}"
-	if (project.hasProperty('itemsDump')) jvmArgs "-Dthermite.itemsDump=${project.property('itemsDump')}"
-	if (project.hasProperty('itemsDumpSeries')) jvmArgs "-Dthermite.itemsDumpSeries=${project.property('itemsDumpSeries')}"
-	if (project.hasProperty('itemsTrace')) jvmArgs '-Dthermite.itemsTrace=true'
-	if (project.hasProperty("noFlipItemAtlas")) jvmArgs "-Dthermite.noFlipItemAtlas=true"
-}
-
-java {
-	withSourcesJar()
-
-	sourceCompatibility = JavaVersion.VERSION_21
-	targetCompatibility = JavaVersion.VERSION_21
 }
 
 jar {
 	def projectName = project.name
-	inputs.property "projectName", projectName
-
 	from("LICENSE") {
-		rename { "${it}_$projectName"}
+		rename { "${it}_${projectName}" }
 	}
 }
 

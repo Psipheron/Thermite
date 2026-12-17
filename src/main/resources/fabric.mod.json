@@ -3,7 +3,7 @@
 	"id": "thermite",
 	"version": "${version}",
 	"name": "Thermite",
-	"description": "A bgfx (Metal/Vulkan/D3D11) rendering backend for Minecraft, replacing the OpenGL path.",
+	"description": "A rendering backend for Minecraft, replacing the OpenGL path.",
 	"authors": [
 		"Psipheron"
 	],
@@ -17,17 +17,10 @@
 	"entrypoints": {
 		"main": [
 			"com.example.ExampleMod"
-		],
-		"client": [
-			"com.example.client.ExampleModClient"
 		]
 	},
 	"mixins": [
-		"thermite.mixins.json",
-		{
-			"config": "thermite.client.mixins.json",
-			"environment": "client"
-		}
+		"thermite.mixins.json"
 	],
 	"depends": {
 		"fabricloader": ">=0.19.5",
@@ -36,3 +29,4 @@
 		"fabric-api": "*"
 	}
 }
+

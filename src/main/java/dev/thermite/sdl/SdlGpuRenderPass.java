@@ -1,0 +1,528 @@
+package dev.thermite.sdl;
+
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+
+import static dev.thermite.sdl.SdlNative.*;
+
+/**
+ * Java wrapper around an SDL3 {@code SDL_GPURenderPass*}.
+ *
+ * <p>Created via {@link SdlGpuCommandBuffer#beginRenderPass(SdlGpuRenderPass.ColorTargetInfo[])}
+ * or {@link SdlGpuCommandBuffer#beginRenderPass(SdlGpuRenderPass.ColorTargetInfo[], SdlGpuRenderPass.DepthStencilTargetInfo)}.
+ * Like {@link SdlGpuCommandBuffer}, a render pass is invalid after
+ * {@link #end()} per SDL3's docs; subsequent calls throw
+ * {@link IllegalStateException}. The class is <b>not</b>
+ * {@link AutoCloseable} for the same reason.
+ *
+ * <p>Available operations on a live render pass:
+ *
+ * <ul>
+ *   <li>{@link #bindGraphicsPipeline(MemorySegment)} — bind a graphics
+ *       pipeline. Takes a raw {@code SDL_GPUGraphicsPipeline*} handle;
+ *       callers that hold an {@link SdlGpuGraphicsPipeline} pass
+ *       {@link SdlGpuGraphicsPipeline#handle()}. Pass
+ *       {@link MemorySegment#NULL} to unbind.</li>
+ *   <li>{@link #bindVertexBuffers(int, SdlGpuBuffer...)} — bind vertex
+ *       buffers to the first slot and onward. Pitch, attribute formats,
+ *       and stride come from the pipeline's vertex-input state.</li>
+ *   <li>{@link #bindIndexBuffer(SdlGpuBuffer, int, int)} — bind an index
+ *       buffer with an offset and an element size ({@link SdlNative#SDL_GPU_INDEXELEMENTSIZE_16BIT}
+ *       or {@link SdlNative#SDL_GPU_INDEXELEMENTSIZE_32BIT}).</li>
+ *   <li>{@link #drawPrimitives(int, int, int, int)} — non-indexed draw.
+ *       Equivalent to {@code SDL_DrawGPUPrimitives} with named parameters.</li>
+ *   <li>{@link #drawIndexedPrimitives(int, int, int, int, int)} — indexed
+ *       draw (the smoke test uses this).</li>
+ *   <li>{@link #end()} — close the render pass. The handle is invalid
+ *       afterwards; the parent command buffer can be submitted.</li>
+ * </ul>
+ *
+ * <p><b>Layout of {@code SDL_GPUColorTargetInfo}.</b> The C struct
+ * ({@code SDL_gpu.h} lines 2020-2041 in SDL3.4.14) is 64 bytes. The
+ * {@link ColorTargetInfo} record mirrors its fields; {@link #writeTo} lays
+ * them out into native memory with the SDL3 layout, including the trailing
+ * padding bytes that SDL3 expects. The offset table:
+ *
+ * <pre>
+ * offset  field                     layout
+ *      0  texture                   ADDRESS (8)
+ *      8  mip_level                 JAVA_INT (4)
+ *     12  layer_or_depth_plane      JAVA_INT (4)
+ *     16  clear_color (SDL_FColor)  4 × JAVA_FLOAT (16)
+ *     32  load_op                   JAVA_INT (4)
+ *     36  store_op                  JAVA_INT (4)
+ *     40  resolve_texture           ADDRESS (8)
+ *     48  resolve_mip_level         JAVA_INT (4)
+ *     52  resolve_layer             JAVA_INT (4)
+ *     56  cycle                     JAVA_BOOLEAN (1)
+ *     57  cycle_resolve_texture     JAVA_BOOLEAN (1)
+ *     58  padding1                  JAVA_BYTE (1)
+ *     59  padding2                  JAVA_BYTE (1)
+ *     60..63 trailing padding to 8-byte alignment (zeroed by writeTo)
+ * </pre>
+ *
+ * <p>Threading: must be created and ended on the thread that owns the
+ * command buffer (the macOS main thread under
+ * {@code -XstartOnFirstThread}).
+ */
+public final class SdlGpuRenderPass {
+
+    private final SdlGpuCommandBuffer commandBuffer;
+    private final MemorySegment handle;
+    private boolean ended;
+    // Index buffer state. SDL3's debug-mode validation trips an
+    // assertion if you call SDL_DrawGPUIndexedPrimitives without a
+    // preceding SDL_BindGPUIndexBuffer; tracking it on the Java side
+    // gives a clear error message instead of a Metal-side abort.
+    private MemorySegment indexBufferHandle;
+    private int indexElementSize = -1;
+
+    SdlGpuRenderPass(SdlGpuCommandBuffer commandBuffer, MemorySegment handle) {
+        this.commandBuffer = commandBuffer;
+        this.handle = handle;
+    }
+
+    /**
+     * The {@link SdlGpuCommandBuffer} this render pass was begun from.
+     * Pipeline bindings and draw calls issued on this pass are recorded
+     * into that buffer's command stream.
+     */
+    public SdlGpuCommandBuffer commandBuffer() {
+        return commandBuffer;
+    }
+
+    /**
+     * The raw {@code SDL_GPURenderPass*} handle. Treat as opaque; do not
+     * free — SDL3 invalidates it after {@code SDL_EndGPURenderPass}.
+     */
+    public MemorySegment handle() {
+        return handle;
+    }
+
+    /**
+     * Binds a graphics pipeline to this render pass. Until a pipeline is
+     * bound, {@link #drawPrimitives} is undefined behaviour on SDL3's side
+     * (Metal will warn; Vulkan/D3D12 will fault). Pass
+     * {@link MemorySegment#NULL} to unbind.
+     *
+     * <p>The argument is a raw {@code SDL_GPUGraphicsPipeline*} handle.
+     * Callers that hold an {@link SdlGpuGraphicsPipeline} pass
+     * {@link SdlGpuGraphicsPipeline#handle()}.
+     *
+     * @throws IllegalStateException if this pass has already been ended.
+     */
+    public void bindGraphicsPipeline(MemorySegment pipelineHandle) throws Throwable {
+        checkLive();
+        SDL_BindGPUGraphicsPipeline.invokeExact(handle, pipelineHandle);
+    }
+
+    /**
+     * Issues a non-indexed draw of {@code numVertices} primitives.
+     * Equivalent to {@code SDL_DrawGPUPrimitives(rp, numVertices,
+     * numInstances, firstVertex, firstInstance)}.
+     *
+     * @param numVertices    vertices in the draw (3 for a triangle)
+     * @param numInstances   instance count (1 for non-instanced draws)
+     * @param firstVertex    index of the first vertex in the bound vertex buffer
+     * @param firstInstance  index of the first instance
+     * @throws IllegalStateException if this pass has already been ended.
+     */
+    public void drawPrimitives(int numVertices, int numInstances,
+                               int firstVertex, int firstInstance) throws Throwable {
+        checkLive();
+        SDL_DrawGPUPrimitives.invokeExact(handle, numVertices, numInstances,
+                firstVertex, firstInstance);
+    }
+
+    /**
+     * Binds one or more vertex buffers to this render pass at consecutive
+     * slots starting at {@code firstSlot}. Each binding is a
+     * {@link SdlGpuBuffer} (the GPU-side buffer) at offset 0 within its
+     * own storage; non-zero offsets need a per-buffer overload that hasn't
+     * landed yet.
+     *
+     * <p>Lays out a contiguous array of {@code numBindings} SDL3
+     * {@code SDL_GPUBufferBinding} structs into a short-lived confined
+     * arena and passes the array to {@code SDL_BindGPUVertexBuffers}. The
+     * struct layout per element is:
+     *
+     * <pre>
+     * offset  field      layout
+     *      0  buffer     ADDRESS (8) — the GPU buffer handle
+     *      8  offset     JAVA_INT (4) — start offset within the buffer
+     *     12..15 padding to 8-byte alignment
+     * </pre>
+     *
+     * <p>Trailing padding zeroed so SDL3's debug-mode validation does not
+     * see uninitialised memory. The v9 smoke test binds a single
+     * {@link SdlGpuBuffer} at slot 0; for the textured-cube iteration it
+     * binds the position+UV combined buffer at slot 0.
+     *
+     * @param firstSlot index of the first vertex buffer slot to bind
+     *                  (typically {@code 0})
+     * @param buffers   the GPU buffers to bind, in slot order; each
+     *                  contributes one {@code SDL_GPUBufferBinding} entry.
+     *                  Null entries throw {@link NullPointerException}.
+     * @throws IllegalStateException if this pass has already been ended
+     *         or if the SDL3 call fails.
+     */
+    public void bindVertexBuffers(int firstSlot, SdlGpuBuffer... buffers) throws Throwable {
+        checkLive();
+        if (buffers.length == 0) {
+            throw new IllegalArgumentException(
+                    "bindVertexBuffers requires at least one buffer");
+        }
+        try (Arena tmp = Arena.ofConfined()) {
+            MemorySegment array = tmp.allocate(
+                    SdlNative.SIZEOF_GPU_BUFFER_BINDING * buffers.length);
+            for (int i = 0; i < buffers.length; i++) {
+                writeBinding(array, i, buffers[i], 0);
+            }
+            SDL_BindGPUVertexBuffers.invokeExact(
+                    handle, firstSlot, array, buffers.length);
+        }
+    }
+
+    /**
+     * Binds an index buffer to this render pass. The index buffer is a
+     * regular {@link SdlGpuBuffer} created with
+     * {@link SdlNative#SDL_GPU_BUFFERUSAGE_INDEX}; its contents are
+     * indices (Uint16 for {@link SdlNative#SDL_GPU_INDEXELEMENTSIZE_16BIT},
+     * Uint32 for {@code 32BIT}) consumed by
+     * {@link #drawIndexedPrimitives}.
+     *
+     * <p>Lays out one {@code SDL_GPUBufferBinding} struct and passes it
+     * along with the element-size enum to
+     * {@code SDL_BindGPUIndexBuffer}. The binding struct is
+     * byte-identical to the one {@link #bindVertexBuffers} uses, so we
+     * share the {@link #writeBinding} helper.
+     *
+     * <p>This state is tracked on the render pass: {@link #drawIndexedPrimitives}
+     * throws {@link IllegalStateException} if no index buffer has been
+     * bound first (avoids the Metal-side assertion that fires otherwise
+     * in debug mode).
+     *
+     * @param buffer        the index {@link SdlGpuBuffer}
+     * @param offsetBytes   starting offset within the index buffer
+     * @param elementSize   {@link SdlNative#SDL_GPU_INDEXELEMENTSIZE_16BIT}
+     *                      (only one wired up in v9)
+     * @throws IllegalStateException if this pass has already been ended
+     */
+    public void bindIndexBuffer(SdlGpuBuffer buffer, int offsetBytes, int elementSize) throws Throwable {
+        checkLive();
+        try (Arena tmp = Arena.ofConfined()) {
+            MemorySegment binding = tmp.allocate(SdlNative.SIZEOF_GPU_BUFFER_BINDING);
+            writeBinding(binding, 0, buffer, offsetBytes);
+            SDL_BindGPUIndexBuffer.invokeExact(handle, binding, elementSize);
+        }
+        // Track state so drawIndexedPrimitives can validate the call.
+        this.indexBufferHandle = buffer.handle();
+        this.indexElementSize = elementSize;
+    }
+
+    /**
+     * Issues an indexed draw of {@code numIndices} primitives. Requires
+     * a preceding {@link #bindIndexBuffer} call on this render pass.
+     *
+     * <p>{@code firstVertex} is the only {@code Int32} parameter on the
+     * indexed-draw path — it's added to each fetched vertex's index, which
+     * lets an indexed draw reference vertices starting at a non-zero
+     * offset in a combined vertex buffer. The v9 smoke test passes 0.
+     *
+     * @param numIndices      number of indices to consume from the bound
+     *                        index buffer (3 for one triangle, 36 for a
+     *                        six-faced cube)
+     * @param numInstances    instance count (1 for non-instanced draws)
+     * @param firstIndex      starting offset within the index buffer
+     *                        measured in elements (not bytes)
+     * @param firstVertex     signed offset added to each fetched vertex
+     *                        index; usually 0
+     * @param firstInstance   index of the first instance
+     * @throws IllegalStateException if this pass has already been ended
+     *         or if no index buffer was bound first
+     */
+    public void drawIndexedPrimitives(int numIndices, int numInstances,
+                                      int firstIndex, int firstVertex, int firstInstance) throws Throwable {
+        checkLive();
+        if (indexBufferHandle == null) {
+            throw new IllegalStateException(
+                    "drawIndexedPrimitives requires a preceding bindIndexBuffer call on this pass");
+        }
+        SDL_DrawGPUIndexedPrimitives.invokeExact(
+                handle, numIndices, numInstances,
+                firstIndex, firstVertex, firstInstance);
+    }
+
+    /**
+     * Writes a single {@code SDL_GPUBufferBinding} (16 bytes) into the
+     * pre-allocated {@code array} at element index {@code index}. The
+     * trailing 4 padding bytes are left zero (SDL3's debug-mode
+     * validation does not read them but a partial write could trip it).
+     *
+     * <p>Shared between {@link #bindVertexBuffers} (which writes many
+     * bindings into one array) and {@link #bindIndexBuffer} (which
+     * writes exactly one).
+     */
+    private static void writeBinding(MemorySegment array, int index,
+                                     SdlGpuBuffer buffer, int offsetBytes) {
+        long base = index * SdlNative.SIZEOF_GPU_BUFFER_BINDING;
+        // 0..7: buffer pointer (ADDRESS)
+        array.set(ValueLayout.ADDRESS, base, buffer.handle());
+        // 8..11: offset (Uint32)
+        array.set(ValueLayout.JAVA_INT, base + 8, offsetBytes);
+        // 12..15: padding to 8-byte alignment (already zero from allocate)
+    }
+
+    /**
+     * Closes the render pass. After this, the handle is invalid; the
+     * parent command buffer can be submitted. Idempotent — second and
+     * later calls throw {@link IllegalStateException} (consistent with
+     * SDL3's "the handle is dead" semantics).
+     */
+    public void end() throws Throwable {
+        checkLive();
+        SDL_EndGPURenderPass.invokeExact(handle);
+        ended = true;
+    }
+
+    private void checkLive() {
+        if (ended) {
+            throw new IllegalStateException(
+                    "render pass already ended; SDL3 invalidates the handle after end()");
+        }
+    }
+
+    /**
+     * Colour target descriptor for {@link SdlGpuCommandBuffer#beginRenderPass}.
+     * Mirrors the SDL3 {@code SDL_GPUColorTargetInfo} struct field-for-field
+     * and lays out into native memory via {@link #writeTo(Arena)}.
+     *
+     * <p>The convenience factory {@link #forClear(MemorySegment, float, float, float, float)}
+     * builds a "clear to a solid colour, then store" target, which is what
+     * most swapchain-present passes need.
+     */
+    public record ColorTargetInfo(
+            MemorySegment texture,
+            int mipLevel,
+            int layerOrDepthPlane,
+            SdlFColor clearColor,
+            int loadOp,
+            int storeOp,
+            MemorySegment resolveTexture,
+            int resolveMipLevel,
+            int resolveLayer,
+            boolean cycle,
+            boolean cycleResolveTexture) {
+
+        /**
+         * Writes this descriptor into a native-memory struct of size
+         * {@link SdlNative#SIZEOF_GPU_COLOR_TARGET_INFO} allocated from
+         * {@code arena}. Returns the struct's {@link MemorySegment}.
+         *
+         * <p>The trailing 4 bytes of the 64-byte struct (offsets 60-63)
+         * are zeroed — SDL3 doesn't read them but a partial write could
+         * trip debug-mode validation on strict drivers.
+         */
+        public MemorySegment writeTo(Arena arena) {
+            MemorySegment s = arena.allocate(SdlNative.SIZEOF_GPU_COLOR_TARGET_INFO);
+            // 0..7: texture (pointer)
+            s.set(ValueLayout.ADDRESS, 0, texture);
+            // 8..11: mip_level
+            s.set(ValueLayout.JAVA_INT, 8, mipLevel);
+            // 12..15: layer_or_depth_plane
+            s.set(ValueLayout.JAVA_INT, 12, layerOrDepthPlane);
+            // 16..31: clear_color (4 floats)
+            s.set(ValueLayout.JAVA_FLOAT, 16, clearColor.r());
+            s.set(ValueLayout.JAVA_FLOAT, 20, clearColor.g());
+            s.set(ValueLayout.JAVA_FLOAT, 24, clearColor.b());
+            s.set(ValueLayout.JAVA_FLOAT, 28, clearColor.a());
+            // 32..35: load_op
+            s.set(ValueLayout.JAVA_INT, 32, loadOp);
+            // 36..39: store_op
+            s.set(ValueLayout.JAVA_INT, 36, storeOp);
+            // 40..47: resolve_texture
+            s.set(ValueLayout.ADDRESS, 40, resolveTexture);
+            // 48..51: resolve_mip_level
+            s.set(ValueLayout.JAVA_INT, 48, resolveMipLevel);
+            // 52..55: resolve_layer
+            s.set(ValueLayout.JAVA_INT, 52, resolveLayer);
+            // 56..57: cycle + cycle_resolve_texture
+            s.set(ValueLayout.JAVA_BOOLEAN, 56, cycle);
+            s.set(ValueLayout.JAVA_BOOLEAN, 57, cycleResolveTexture);
+            // 58..59: padding bytes (zero)
+            s.set(ValueLayout.JAVA_BYTE, 58, (byte) 0);
+            s.set(ValueLayout.JAVA_BYTE, 59, (byte) 0);
+            // 60..63: trailing padding to 8-byte alignment (already zero from allocate)
+            return s;
+        }
+
+        /**
+         * Convenience factory for the common "clear to colour X, store the
+         * result" target. Pass this with the swapchain texture returned by
+         * {@link SdlGpuCommandBuffer#acquireSwapchainTexture(SdlGpuWindow)}.
+         *
+         * @param tex    the {@code SDL_GPUTexture*} to render into (typically
+         *               the swapchain image)
+         * @param r,g,b,a the clear colour (premultiplied alpha not required)
+         */
+        public static ColorTargetInfo forClear(MemorySegment tex,
+                                               float r, float g, float b, float a) {
+            return new ColorTargetInfo(
+                    tex,
+                    /* mipLevel=         */ 0,
+                    /* layerOrDepthPlane= */ 0,
+                    new SdlFColor(r, g, b, a),
+                    /* loadOp=           */ SdlNative.SDL_GPU_LOADOP_CLEAR,
+                    /* storeOp=          */ SdlNative.SDL_GPU_STOREOP_STORE,
+                    /* resolveTexture=   */ MemorySegment.NULL,
+                    /* resolveMipLevel=  */ 0,
+                    /* resolveLayer=     */ 0,
+                    /* cycle=            */ false,
+                    /* cycleResolveTexture= */ false);
+        }
+    }
+
+    /**
+     * {@code SDL_FColor} — four floats in RGBA order. Mirrors the SDL3
+     * struct so callers can build it with Java primitives.
+     */
+    public record SdlFColor(float r, float g, float b, float a) {
+        /** Opaque black. */
+        public static final SdlFColor BLACK = new SdlFColor(0f, 0f, 0f, 1f);
+        /** Opaque white. */
+        public static final SdlFColor WHITE = new SdlFColor(1f, 1f, 1f, 1f);
+        /** Transparent black. */
+        public static final SdlFColor TRANSPARENT = new SdlFColor(0f, 0f, 0f, 0f);
+    }
+
+    /**
+     * Depth/stencil target descriptor for
+     * {@link SdlGpuCommandBuffer#beginRenderPass(SdlGpuRenderPass.ColorTargetInfo[], SdlGpuRenderPass.DepthStencilTargetInfo)}.
+     * Mirrors the SDL3 {@code SDL_GPUDepthStencilTargetInfo} struct
+     * field-for-field and lays out into native memory via
+     * {@link #writeTo(Arena)}.
+     *
+     * <p>The convenience factory {@link #forClearDepth} builds a
+     * "clear to 1.0 (far), store" target — what the v9 step-3 smoke
+     * test uses. {@link #forLoad} builds a "load previous depth, store"
+     * target — what a future cube iteration will use so depth values
+     * persist across frames.
+     *
+     * <p><b>Layout of {@code SDL_GPUDepthStencilTargetInfo}.</b> The C
+     * struct (verified against SDL3.4.14 {@code SDL_gpu.h}) is 32 bytes.
+     * The field order is the same as SDL3's C struct (byte fields
+     * trailing after a 1-byte bool — packable into one 4-byte word):
+     *
+     * <pre>
+     * offset  field                       layout
+     *      0  texture                     ADDRESS (8)
+     *      8  clear_depth                 JAVA_FLOAT (4)
+     *     12  load_op                     JAVA_INT (4)
+     *     16  store_op                    JAVA_INT (4)
+     *     20  stencil_load_op             JAVA_INT (4)
+     *     24  stencil_store_op            JAVA_INT (4)
+     *     28  cycle                       JAVA_BOOLEAN (1)
+     *     29  clear_stencil               JAVA_BYTE (1)
+     *     30  mip_level                   JAVA_BYTE (1)
+     *     31  layer                       JAVA_BYTE (1)
+     * </pre>
+     *
+     * <p>Stencils are not used in v9 (no stencil buffer, {@code enable_stencil_test=false}
+     * in the pipeline). The stencil fields are wired through anyway so
+     * a future stencil-using renderer can plug them in without touching
+     * {@code writeTo}.
+     */
+    public record DepthStencilTargetInfo(
+            MemorySegment texture,
+            float clearDepth,
+            int loadOp,
+            int storeOp,
+            int stencilLoadOp,
+            int stencilStoreOp,
+            boolean cycle,
+            byte clearStencil,
+            byte mipLevel,
+            byte layer) {
+
+        /**
+         * Writes this descriptor into a native-memory struct of size
+         * {@link SdlNative#SIZEOF_GPU_DEPTH_STENCIL_TARGET_INFO} allocated
+         * from {@code arena}. Returns the struct's {@link MemorySegment}.
+         *
+         * <p>All 32 bytes are explicitly written; SDL3's debug-mode
+         * validation reads the trailing {@code mip_level}/{@code layer}
+         * bytes and a partial write could trip it.
+         */
+        public MemorySegment writeTo(Arena arena) {
+            MemorySegment s = arena.allocate(SdlNative.SIZEOF_GPU_DEPTH_STENCIL_TARGET_INFO);
+            // 0..7: texture (pointer)
+            s.set(ValueLayout.ADDRESS, 0, texture);
+            // 8..11: clear_depth (float)
+            s.set(ValueLayout.JAVA_FLOAT, 8, clearDepth);
+            // 12..15: load_op
+            s.set(ValueLayout.JAVA_INT, 12, loadOp);
+            // 16..19: store_op
+            s.set(ValueLayout.JAVA_INT, 16, storeOp);
+            // 20..23: stencil_load_op
+            s.set(ValueLayout.JAVA_INT, 20, stencilLoadOp);
+            // 24..27: stencil_store_op
+            s.set(ValueLayout.JAVA_INT, 24, stencilStoreOp);
+            // 28: cycle (bool — 1 byte on all targets; SDL3's C bool is
+            // also 1 byte)
+            s.set(ValueLayout.JAVA_BOOLEAN, 28, cycle);
+            // 29: clear_stencil
+            s.set(ValueLayout.JAVA_BYTE, 29, clearStencil);
+            // 30: mip_level
+            s.set(ValueLayout.JAVA_BYTE, 30, mipLevel);
+            // 31: layer
+            s.set(ValueLayout.JAVA_BYTE, 31, layer);
+            return s;
+        }
+
+        /**
+         * Convenience factory for the common "clear depth to 1.0, store
+         * results" target. Use this with a {@link SdlGpuTexture} created
+         * via {@link SdlGpuDevice#createTexture2DDepth}.
+         *
+         * @param tex   the depth/stencil-target texture (typically the
+         *              one returned by
+         *              {@link SdlGpuDevice#createTexture2DDepth})
+         * @param clearDepth the value to clear to (1.0 = far, 0.0 = near;
+         *                   {@code 1.0f} is what most renderers use)
+         */
+        public static DepthStencilTargetInfo forClearDepth(MemorySegment tex, float clearDepth) {
+            return new DepthStencilTargetInfo(
+                    tex,
+                    clearDepth,
+                    /* loadOp=          */ SdlNative.SDL_GPU_LOADOP_CLEAR,
+                    /* storeOp=         */ SdlNative.SDL_GPU_STOREOP_STORE,
+                    /* stencilLoadOp=   */ SdlNative.SDL_GPU_LOADOP_DONT_CARE,
+                    /* stencilStoreOp=  */ SdlNative.SDL_GPU_STOREOP_DONT_CARE,
+                    /* cycle=           */ false,
+                    /* clearStencil=    */ (byte) 0,
+                    /* mipLevel=        */ (byte) 0,
+                    /* layer=           */ (byte) 0);
+        }
+
+        /**
+         * Convenience factory for the "load previous depth, store results"
+         * target. Use this when the depth buffer should persist across
+         * frames (e.g. a future cube iteration where back faces of one
+         * frame occlude front faces of the next). Stencil is unused.
+         */
+        public static DepthStencilTargetInfo forLoad(MemorySegment tex) {
+            return new DepthStencilTargetInfo(
+                    tex,
+                    /* clearDepth=       */ 0f,
+                    /* loadOp=           */ SdlNative.SDL_GPU_LOADOP_LOAD,
+                    /* storeOp=          */ SdlNative.SDL_GPU_STOREOP_STORE,
+                    /* stencilLoadOp=    */ SdlNative.SDL_GPU_LOADOP_DONT_CARE,
+                    /* stencilStoreOp=   */ SdlNative.SDL_GPU_STOREOP_DONT_CARE,
+                    /* cycle=            */ false,
+                    /* clearStencil=     */ (byte) 0,
+                    /* mipLevel=         */ (byte) 0,
+                    /* layer=            */ (byte) 0);
+        }
+    }
+}
