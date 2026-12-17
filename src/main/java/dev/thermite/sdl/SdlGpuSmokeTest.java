@@ -122,9 +122,10 @@ public final class SdlGpuSmokeTest {
     private static void runGpuPhases(SdlGpuDevice device, SdlGpuWindow window,
                                      MemorySegment glfwWindow) throws Throwable {
         // ── Vertex data: a unit cube (8 corners × (float3 + float2)) ────
-        // Vertex indices map to (x,y,z) = (bit 0, bit 1, bit 2) sign-coded:
-        //   0 = (-,-,-)   1 = (+,-,-)   2 = (+,+,-)   3 = (-,+,-)
-        //   4 = (-,-,+)   5 = (+,-,+)   6 = (+,+,+)   7 = (-,+,+)
+        // Vertex index encoding (bit 2 = x_sign, bit 1 = y_sign, bit 0 = z_sign,
+        // with 0 = -1 and 1 = +1):
+        //   0 = (-,-,-)   1 = (-,-,+)   2 = (-,+,+)   3 = (-,+,-)
+        //   4 = (+,-,-)   5 = (+,-,+)   6 = (+,+,+)   7 = (+,+,-)
         // 12 triangles, 36 indices, CCW from outside, CULLMODE_BACK wired
         // in the pipeline so back-faces drop out.
         //
@@ -132,12 +133,12 @@ public final class SdlGpuSmokeTest {
         // aligned projections of the cube's local axes so the checkerboard
         // pattern moves with the cube as it rotates:
         //
-        //   +Z face: u = (x+1)/2, v = (y+1)/2   (verts 4, 5, 6, 7)
-        //   -Z face: u = (x+1)/2, v = (y+1)/2   (verts 0, 3, 2, 1)
-        //   +X face: u = (1-z)/2, v = (y+1)/2   (verts 1, 2, 6, 5)
-        //   -X face: u = (z+1)/2, v = (y+1)/2   (verts 4, 7, 3, 0)
-        //   +Y face: u = (x+1)/2, v = (1-z)/2   (verts 7, 6, 2, 3)
-        //   -Y face: u = (x+1)/2, v = (z+1)/2   (verts 4, 0, 1, 5)
+        //   +Z face: u = (x+1)/2, v = (y+1)/2   (verts 1, 2, 5, 6)
+        //   -Z face: u = (x+1)/2, v = (y+1)/2   (verts 0, 3, 4, 7)
+        //   +X face: u = (1-z)/2, v = (y+1)/2   (verts 4, 5, 6, 7)
+        //   -X face: u = (z+1)/2, v = (y+1)/2   (verts 0, 1, 2, 3)
+        //   +Y face: u = (x+1)/2, v = (1-z)/2   (verts 2, 3, 6, 7)
+        //   -Y face: u = (x+1)/2, v = (z+1)/2   (verts 0, 1, 4, 5)
         //
         // Layout per vertex: 5 floats (20 bytes), in order pos.x, pos.y,
         // pos.z, u, v. Vertex input state has one FLOAT3 attribute at
@@ -145,28 +146,36 @@ public final class SdlGpuSmokeTest {
         // (offset 12), both reading from slot 0.
         final float[] cubeVerts = {
                 // pos.x   pos.y   pos.z   u      v
-                /* 0 -Z,-Y,-X corner */ -1f, -1f, -1f,  0.0f, 0.0f,
-                /* 1 +Z,-Y,-X corner */ -1f, -1f, +1f,  0.0f, 1.0f,
-                /* 2 +Z,+Y,-X corner */ -1f, +1f, +1f,  1.0f, 1.0f,
-                /* 3 -Z,+Y,-X corner */ -1f, +1f, -1f,  1.0f, 0.0f,
-                /* 4 -Z,-Y,+X corner */ +1f, -1f, -1f,  0.0f, 0.0f,
-                /* 5 +Z,-Y,+X corner */ +1f, -1f, +1f,  0.0f, 1.0f,
-                /* 6 +Z,+Y,+X corner */ +1f, +1f, +1f,  1.0f, 1.0f,
-                /* 7 -Z,+Y,+X corner */ +1f, +1f, -1f,  1.0f, 0.0f,
+                /* 0 (-x,-y,-z) */ -1f, -1f, -1f,  0.0f, 0.0f,
+                /* 1 (-x,-y,+z) */ -1f, -1f, +1f,  0.0f, 1.0f,
+                /* 2 (-x,+y,+z) */ -1f, +1f, +1f,  1.0f, 1.0f,
+                /* 3 (-x,+y,-z) */ -1f, +1f, -1f,  1.0f, 0.0f,
+                /* 4 (+x,-y,-z) */ +1f, -1f, -1f,  0.0f, 0.0f,
+                /* 5 (+x,-y,+z) */ +1f, -1f, +1f,  0.0f, 1.0f,
+                /* 6 (+x,+y,+z) */ +1f, +1f, +1f,  1.0f, 1.0f,
+                /* 7 (+x,+y,-z) */ +1f, +1f, -1f,  1.0f, 0.0f,
         };
         final short[] indices = {
-                // +Z face (front)
-                4, 5, 6,   4, 6, 7,
-                // -Z face (back)
-                0, 3, 2,   0, 2, 1,
-                // +X face (right)
+                // +Z face (front) — verts 1,2,5,6 all have z=+1
                 1, 2, 6,   1, 6, 5,
-                // -X face (left)
-                4, 7, 3,   4, 3, 0,
-                // +Y face (top)
-                7, 6, 2,   7, 2, 3,
-                // -Y face (bottom)
-                4, 0, 1,   4, 1, 5,
+                // -Z face (back) — verts 0,3,4,7 all have z=-1
+                // (v9 step-6) Swapped to 0,3,7 / 0,7,4 so the triangles
+                // wind CCW when viewed from outside (-Z direction). The
+                // 0,4,7 / 0,7,3 ordering was CW from outside and got
+                // culled by CULLMODE_BACK, leaving the back of the cube
+                // invisible at every camera angle. This only matters if
+                // we ever orbit the camera past 180° to see the back,
+                // but it's the canonical winding so we fix it now
+                // rather than chase it down later.
+                0, 3, 7,   0, 7, 4,
+                // +X face (right) — verts 4,5,6,7 all have x=+1
+                4, 5, 6,   4, 6, 7,
+                // -X face (left) — verts 0,1,2,3 all have x=-1
+                0, 3, 2,   0, 2, 1,
+                // +Y face (top) — verts 2,3,6,7 all have y=+1
+                2, 3, 7,   2, 7, 6,
+                // -Y face (bottom) — verts 0,1,4,5 all have y=-1
+                0, 1, 5,   0, 5, 4,
         };
         final int vertexBytes = cubeVerts.length * Float.BYTES; // 160 (8 verts × 5 floats × 4 bytes)
         final int indexBytes = indices.length * Short.BYTES;    // 72
@@ -198,6 +207,18 @@ public final class SdlGpuSmokeTest {
             // source to MTLLibrary which expects the qualified names —
             // `unknown type name 'float4x4'` / `unknown type name
             // 'texture2d'` are the symptoms if you forget.
+            // Vertex and fragment shaders share the VOut struct. SDL_GPU
+            // (per the MSL conventions section of the SDL_CreateGPUShader
+            // docs) requires the fragment shader's [[stage_in]] struct to
+            // be the exact same type the vertex shader writes back via its
+            // return value. Earlier smoke tests used a separate FragmentIn
+            // struct, which Metal's linker rejects — the symptom was a
+            // failed SDL_CreateGPUShader (NULL handle, empty SDL_GetError)
+            // and a no-op pipeline that only ever drew the clear colour.
+            //
+            // The struct must also be defined OUTSIDE the [[stage_in]]
+            // decoration's data members (no [[attribute(N)]] on fragment
+            // inputs — that attribute only applies to vertex stages).
             String vertexMSL =
                     "struct VIn { float3 pos [[attribute(0)]];\n"
                   + "             float2 uv  [[attribute(1)]]; };\n"
@@ -211,8 +232,9 @@ public final class SdlGpuSmokeTest {
                   + "  return out;\n"
                   + "}\n";
             String fragmentMSL =
-                    "struct FragmentIn { float2 uv; };\n"
-                  + "fragment float4 fsMain(FragmentIn in [[stage_in]],\n"
+                    "struct VOut { float4 pos [[position]];\n"
+                  + "              float2 uv; };\n"
+                  + "fragment float4 fsMain(VOut in [[stage_in]],\n"
                   + "                      metal::texture2d<float> tex [[texture(0)]],\n"
                   + "                      metal::sampler s [[sampler(0)]]) {\n"
                   + "  return tex.sample(s, in.uv);\n"
@@ -550,25 +572,18 @@ public final class SdlGpuSmokeTest {
                                 SdlGpuRenderPass.DepthStencilTargetInfo.forClearDepth(
                                         depth.handle(), 1.0f));
                         try {
-                            pass.bindVertexBuffers(0, vertexBuffer);
+                                            pass.bindVertexBuffers(0, vertexBuffer);
                             pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
                             pass.bindGraphicsPipeline(pipeline.handle());
                             // (v9 step-5) Install a full-window viewport.
-                            // Without this every draw rasterizes into a
-                            // 0×0 region and is clipped to nothing — the
-                            // clear colour still paints (it's attachment
-                            // state, not viewport-dependent), but the cube
-                            // and checkerboard never appear. SDL_GPU does
-                            // not install a default viewport on
-                            // SDL_BeginGPURenderPass; you have to call
-                            // this yourself.
                             pass.setViewport(0f, 0f,
                                     (float) tex.width(), (float) tex.height(),
                                     0f, 1f);
+                            // (v9 step-6 debug) CULLMODE_NONE temporarily to
+                            // bypass the winding issue — see SdlGpuGraphicsPipeline's
+                            // cull_mode field set to NONE.
                             // (v9 textured cube) Bind the checkerboard texture
                             // + NEAREST/CLAMP sampler to fragment slot 0.
-                            // The fragment shader's `[[texture(0)]]` /
-                            // `[[sampler(0)]]` decorations match this slot.
                             pass.bindFragmentSamplers(0, checkerboard, sampler);
                             // 36 indices = 12 triangles, drawn from a
                             // single combined vertex buffer.

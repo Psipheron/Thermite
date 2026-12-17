@@ -69,6 +69,20 @@ tasks.register('runSmokeTest', JavaExec) {
 	jvmArgs '-XstartOnFirstThread'
 }
 
+// (v9 step-6 debug) Tiny vertex_id-only triangle test. Confirms whether
+// the pipeline + viewport + fragment path works in isolation, independent
+// of vertex buffer binding, MVP, depth, and culling. If this renders a
+// red triangle, the cube's invisibility must be coming from one of the
+// omitted layers — not from the bottom of the stack.
+tasks.register('runHardcodeTriangle', JavaExec) {
+	group = 'thermite'
+	description = 'Draw a single triangle using [[vertex_id]] only (no vertex buffer).'
+	dependsOn 'compileJava'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = 'dev.thermite.sdl.SdlGpuHardcodeTriangleTest'
+	jvmArgs '-XstartOnFirstThread'
+}
+
 processResources {
 	def version = project.version
 	inputs.property "version", version

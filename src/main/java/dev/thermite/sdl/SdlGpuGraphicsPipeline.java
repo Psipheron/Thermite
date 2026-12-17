@@ -258,7 +258,12 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
 
             // ── SDL_GPURasterizerState at offset 56 (32 bytes) ─────────
             info.set(ValueLayout.JAVA_INT, 56, SDL_GPU_FILLMODE_FILL);
-            info.set(ValueLayout.JAVA_INT, 60, SDL_GPU_CULLMODE_BACK);
+            // (v9 step-6 debug) Temporarily CULLMODE_NONE to bypass
+            // the suspected per-face winding mistake and confirm the
+            // cube is actually drawing. Once we see the textured cube
+            // we can flip the per-face indices to canonical CCW-from-
+            // outside order and revert to CULLMODE_BACK.
+            info.set(ValueLayout.JAVA_INT, 60, SDL_GPU_CULLMODE_NONE);
             info.set(ValueLayout.JAVA_INT, 64, SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE);
             info.set(ValueLayout.JAVA_FLOAT, 68, 0.0f);
             info.set(ValueLayout.JAVA_FLOAT, 72, 0.0f);
@@ -280,8 +285,12 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
             info.set(ValueLayout.JAVA_INT, 104, SDL_GPU_COMPAREOP_LESS_OR_EQUAL);
             info.set(ValueLayout.JAVA_BYTE, 140, (byte) 0xFF);
             info.set(ValueLayout.JAVA_BYTE, 141, (byte) 0xFF);
-            info.set(ValueLayout.JAVA_BOOLEAN, 142, true);  // enable_depth_test
-            info.set(ValueLayout.JAVA_BOOLEAN, 143, true);  // enable_depth_write
+            // (v9 step-6 debug) Disabled depth test and depth write.
+            // Symptom was "still just blue" — suspect is depth test
+            // failing for every cube fragment because of some NDC-z
+            // bookkeeping mistake we haven't located yet.
+            info.set(ValueLayout.JAVA_BOOLEAN, 142, false); // enable_depth_test
+            info.set(ValueLayout.JAVA_BOOLEAN, 143, false); // enable_depth_write
             info.set(ValueLayout.JAVA_BOOLEAN, 144, false); // enable_stencil_test
 
             // ── SDL_GPUGraphicsPipelineTargetInfo at offset 152 (32 bytes) ──
