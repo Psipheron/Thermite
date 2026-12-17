@@ -121,73 +121,84 @@ public final class SdlGpuSmokeTest {
 
     private static void runGpuPhases(SdlGpuDevice device, SdlGpuWindow window,
                                      MemorySegment glfwWindow) throws Throwable {
-        // ── Vertex data: a unit cube (8 corners × (float3 + float2)) ────
-        // Vertex index encoding (bit 2 = x_sign, bit 1 = y_sign, bit 0 = z_sign,
-        // with 0 = -1 and 1 = +1):
-        //   0 = (-,-,-)   1 = (-,-,+)   2 = (-,+,+)   3 = (-,+,-)
-        //   4 = (+,-,-)   5 = (+,-,+)   6 = (+,+,+)   7 = (+,+,-)
-        // 12 triangles, 36 indices, CCW from outside, CULLMODE_BACK wired
-        // in the pipeline so back-faces drop out.
+        // ── Vertex data: a unit cube (24 verts × (float3 + float2)) ─────
+        // Each cube corner is shared by three faces, but each face needs
+        // a different UV mapping (because the face's local u/v axes are
+        // different). The earlier 8-vertex layout forced every face to
+        // use the same UV per corner, which collapsed some faces to a
+        // single row of texels (parallel-line artifacts).
         //
-        // Each vertex carries a (u, v) UV pair in [0, 1]. UVs are face-
-        // aligned projections of the cube's local axes so the checkerboard
-        // pattern moves with the cube as it rotates:
+        // The fix is 24 vertices = 6 faces × 4 corners. Indices 0..3 are
+        // the +Z face, 4..7 are -Z, 8..11 are +X, 12..15 are -X, 16..19
+        // are +Y, 20..23 are -Y. Each face's UVs come from a different
+        // face-aligned projection of the cube's local axes:
         //
-        //   +Z face: u = (x+1)/2, v = (y+1)/2   (verts 1, 2, 5, 6)
-        //   -Z face: u = (x+1)/2, v = (y+1)/2   (verts 0, 3, 4, 7)
-        //   +X face: u = (1-z)/2, v = (y+1)/2   (verts 4, 5, 6, 7)
-        //   -X face: u = (z+1)/2, v = (y+1)/2   (verts 0, 1, 2, 3)
-        //   +Y face: u = (x+1)/2, v = (1-z)/2   (verts 2, 3, 6, 7)
-        //   -Y face: u = (x+1)/2, v = (z+1)/2   (verts 0, 1, 4, 5)
+        //   +Z face: u = (x+1)/2, v = (y+1)/2
+        //   -Z face: u = (1-x)/2, v = (y+1)/2     (X is mirrored)
+        //   +X face: u = (1-z)/2, v = (y+1)/2     (Z is mirrored)
+        //   -X face: u = (z+1)/2, v = (y+1)/2
+        //   +Y face: u = (x+1)/2, v = (z+1)/2     (looking down at top)
+        //   -Y face: u = (x+1)/2, v = (1-z)/2     (looking up at bottom)
         //
         // Layout per vertex: 5 floats (20 bytes), in order pos.x, pos.y,
-        // pos.z, u, v. Vertex input state has one FLOAT3 attribute at
-        // location 0 (offset 0) and one FLOAT2 attribute at location 1
-        // (offset 12), both reading from slot 0.
+        // pos.z, u, v. Pitch 20 bytes per vertex.
         final float[] cubeVerts = {
-                // pos.x   pos.y   pos.z   u      v
-                /* 0 (-x,-y,-z) */ -1f, -1f, -1f,  0.0f, 0.0f,
-                /* 1 (-x,-y,+z) */ -1f, -1f, +1f,  0.0f, 1.0f,
-                /* 2 (-x,+y,+z) */ -1f, +1f, +1f,  1.0f, 1.0f,
-                /* 3 (-x,+y,-z) */ -1f, +1f, -1f,  1.0f, 0.0f,
-                /* 4 (+x,-y,-z) */ +1f, -1f, -1f,  0.0f, 0.0f,
-                /* 5 (+x,-y,+z) */ +1f, -1f, +1f,  0.0f, 1.0f,
-                /* 6 (+x,+y,+z) */ +1f, +1f, +1f,  1.0f, 1.0f,
-                /* 7 (+x,+y,-z) */ +1f, +1f, -1f,  1.0f, 0.0f,
+                // +Z face (verts 0..3) — front, looking at +Z toward -Z
+                /* 0  +Z_BL */ -1f, -1f, +1f,   0.0f, 0.0f,
+                /* 1  +Z_TL */ -1f, +1f, +1f,   0.0f, 1.0f,
+                /* 2  +Z_TR */ +1f, +1f, +1f,   1.0f, 1.0f,
+                /* 3  +Z_BR */ +1f, -1f, +1f,   1.0f, 0.0f,
+                // -Z face (verts 4..7) — back, looking at -Z toward +Z
+                /* 4  -Z_BR */ +1f, -1f, -1f,   0.0f, 0.0f,
+                /* 5  -Z_TR */ +1f, +1f, -1f,   0.0f, 1.0f,
+                /* 6  -Z_TL */ -1f, +1f, -1f,   1.0f, 1.0f,
+                /* 7  -Z_BL */ -1f, -1f, -1f,   1.0f, 0.0f,
+                // +X face (verts 8..11) — right, looking at +X toward -X
+                /* 8  +X_BL */ +1f, -1f, +1f,   0.0f, 0.0f,
+                /* 9  +X_TL */ +1f, +1f, +1f,   0.0f, 1.0f,
+                /* 10 +X_TR */ +1f, +1f, -1f,   1.0f, 1.0f,
+                /* 11 +X_BR */ +1f, -1f, -1f,   1.0f, 0.0f,
+                // -X face (verts 12..15) — left, looking at -X toward +X
+                /* 12 -X_BR */ -1f, -1f, -1f,   0.0f, 0.0f,
+                /* 13 -X_TR */ -1f, +1f, -1f,   0.0f, 1.0f,
+                /* 14 -X_TL */ -1f, +1f, +1f,   1.0f, 1.0f,
+                /* 15 -X_BL */ -1f, -1f, +1f,   1.0f, 0.0f,
+                // +Y face (verts 16..19) — top, looking at +Y toward -Y
+                /* 16 +Y_BL */ -1f, +1f, +1f,   0.0f, 0.0f,
+                /* 17 +Y_TL */ -1f, +1f, -1f,   0.0f, 1.0f,
+                /* 18 +Y_TR */ +1f, +1f, -1f,   1.0f, 1.0f,
+                /* 19 +Y_BR */ +1f, +1f, +1f,   1.0f, 0.0f,
+                // -Y face (verts 20..23) — bottom, looking at -Y toward +Y
+                /* 20 -Y_BL */ -1f, -1f, -1f,   0.0f, 0.0f,
+                /* 21 -Y_TL */ -1f, -1f, +1f,   0.0f, 1.0f,
+                /* 22 -Y_TR */ +1f, -1f, +1f,   1.0f, 1.0f,
+                /* 23 -Y_BR */ +1f, -1f, -1f,   1.0f, 0.0f,
         };
         final short[] indices = {
-                // (v9 step-8) All faces wound CCW from outside.
+                // (v9 step-9) All faces wound CCW from outside.
                 //
                 // With CULLMODE_BACK + FRONTFACE_COUNTER_CLOCKWISE, only
-                // CCW-from-outside triangles render. The earlier index
-                // order had all faces wound CW from outside — confirmed
-                // by the v9 step-7 diagnostic where CULLMODE_BACK + raw
-                // NDC pass-through yielded "just blue" (all 12 triangles
-                // culled as back-facing). The fix is to reverse the
-                // vertex order of each face so the normal points OUT of
-                // the cube (the cross product (b-a) × (c-a) gives the
-                // outward normal for CCW-from-outside winding).
+                // CCW-from-outside triangles render. For each face the
+                // CCW order (as the camera outside the face sees it) is
+                // BL → BR → TR → TL. The earlier v9 step-9 fix used
+                // BL → TL → TR (clockwise), which produced -face normals
+                // (pointing into the cube) and got all faces culled.
+                // The fix is to reverse every triangle.
                 //
-                // +Z face (front) — verts 1, 2, 5, 6 all have z=+1
-                // CCW from +Z: 1 → 6 → 2 (bottom-left → top-right → top-left)
-                1, 6, 2,   1, 5, 6,
-                // -Z face (back) — verts 0, 3, 4, 7 all have z=-1
-                // CCW from -Z: 0 → 4 → 7 (bottom-right → top-right → top-left)
-                0, 4, 7,   0, 7, 3,
-                // +X face (right) — verts 4, 5, 6, 7 all have x=+1
-                // CCW from +X: 4 → 6 → 5 (bottom-back → top-back → top-front)
-                4, 6, 5,   4, 7, 6,
-                // -X face (left) — verts 0, 1, 2, 3 all have x=-1
-                // CCW from -X: 0 → 2 → 3 (bottom-front → top-front → top-back)
-                0, 2, 3,   0, 3, 1,
-                // +Y face (top) — verts 2, 3, 6, 7 all have y=+1
-                // CCW from +Y: 2 → 6 → 3 (front-right → back-right → back-left)
-                2, 6, 3,   2, 7, 6,
-                // -Y face (bottom) — verts 0, 1, 4, 5 all have y=-1
-                // CCW from -Y: 0 → 5 → 1 (back-left → back-right → front-right)
-                0, 5, 1,   0, 4, 5,
+                // +Z face (verts 0..3): 0(BL), 1(TL), 2(TR), 3(BR)
+                0, 3, 2,   0, 2, 1,
+                // -Z face (verts 4..7): 4(BR), 5(TR), 6(TL), 7(BL)
+                4, 7, 6,   4, 6, 5,
+                // +X face (verts 8..11): 8(BL), 9(TL), 10(TR), 11(BR)
+                8, 11, 10,   8, 10, 9,
+                // -X face (verts 12..15): 12(BL), 13(TL), 14(TR), 15(BR)
+                12, 15, 14,   12, 14, 13,
+                // +Y face (verts 16..19): 16(TL), 17(BL), 18(BR), 19(TR)
+                16, 17, 18,   16, 18, 19,
+                // -Y face (verts 20..23): 20(BR), 21(TR), 22(TL), 23(BL)
+                20, 23, 22,   20, 22, 21,
         };
-        final int vertexBytes = cubeVerts.length * Float.BYTES; // 160 (8 verts × 5 floats × 4 bytes)
+        final int vertexBytes = cubeVerts.length * Float.BYTES; // 480 (24 verts × 5 floats × 4 bytes)
         final int indexBytes = indices.length * Short.BYTES;    // 72
 
         // Create the GPU-side vertex + index buffers. Staging transfer
@@ -244,22 +255,15 @@ public final class SdlGpuSmokeTest {
             String fragmentMSL =
                     "struct VOut { float4 pos [[position]];\n"
                   + "              float2 uv; };\n"
-                  + "fragment float4 fsMain(VOut in [[stage_in]]) {\n"
-                  + "  // (v9 step-6 debug) Return bright green to make\n"
-                  + "  // the cube unambiguously distinguishable from the\n"
-                  + "  // sky-blue clear. If the cube is rendering at all,\n"
-                  + "  // it will now show up as a bright green object on\n"
-                  + "  // a blue background. If it stays all-blue, the\n"
-                  + "  // draw call is producing no fragments.\n"
-                  + "  // (v9 step-6) Sampler declarations removed: SDL_GPU\n"
-                  + "  // hard-asserts 'Missing fragment sampler binding!'\n"
-                  + "  // when a shader declares [[sampler(N)]] without a\n"
-                  + "  // matching bindFragmentSamplers call in the render\n"
-                  + "  // pass. We're disabling the bind call for this\n"
-                  + "  // diagnostic to test whether it was corrupting\n"
-                  + "  // draw state — so we must also drop the sampler\n"
-                  + "  // declarations from the shader or SDL_GPU aborts.\n"
-                  + "  return metal::float4(0.0, 1.0, 0.0, 1.0);\n"
+                  + "fragment float4 fsMain(VOut in [[stage_in]],\n"
+                  + "                      metal::texture2d<float> tex [[texture(0)]],\n"
+                  + "                      metal::sampler s [[sampler(0)]]) {\n"
+                  + "  // (v9 step-9) Sample the checkerboard texture using the\n"
+                  + "  // UV passed through from the vertex stage. The texture\n"
+                  + "  // + sampler are bound per-frame via pass.bindFragmentSamplers\n"
+                  + "  // (slot 0), which the SDL_GPUShaderCreateInfo declares via\n"
+                  + "  // num_samplers=1.\n"
+                  + "  return tex.sample(s, in.uv);\n"
                   + "}\n";
 
             try (SdlGpuShader vertexShader = device.createShader(
@@ -267,7 +271,7 @@ public final class SdlGpuSmokeTest {
                     vertexMSL, "vsMain");
                  SdlGpuShader fragmentShader = device.createShader(
                     SDL_GPU_SHADERFORMAT_MSL, SDL_GPU_SHADERSTAGE_FRAGMENT,
-                    fragmentMSL, "fsMain", /* numSamplers= */ 0)) {
+                    fragmentMSL, "fsMain", /* numSamplers= */ 1)) {
 
                 // Vertex input state: one buffer slot at slot 0, pitch 20
                 // bytes (one float3 + one float2 = 5 × 4 = 20 bytes),
@@ -569,6 +573,37 @@ public final class SdlGpuSmokeTest {
                                     (float) frame,
                                     (float) tex.width() / (float) tex.height());
                             MemorySegment.copy(mvpArr, 0, mvp, ValueLayout.JAVA_FLOAT, 0, 16);
+                            // (v9 step-8 debug) Print the MVP matrix on
+                            // frame 0 so we can sanity-check the values
+                            // being sent to the shader.
+                            if (frame == 0) {
+                                System.out.println("[Smoke] frame=0 MVP matrix (column-major):");
+                                for (int row = 0; row < 4; row++) {
+                                    StringBuilder sb = new StringBuilder("    ");
+                                    for (int col = 0; col < 4; col++) {
+                                        sb.append(String.format("%8.3f ", mvpArr[col * 4 + row]));
+                                    }
+                                    System.out.println(sb);
+                                }
+                                // Also compute expected NDC for cube corners
+                                // (1, 1, 1) and (-1, -1, -1) to verify
+                                // the projection is sensible.
+                                System.out.println("[Smoke] expected NDC range test:");
+                                for (float[] corner : new float[][] {
+                                        {1, 1, 1}, {1, 1, -1}, {1, -1, 1}, {-1, 1, 1}}) {
+                                    float[] p = new float[4];
+                                    for (int i = 0; i < 4; i++) {
+                                        p[i] = mvpArr[0 * 4 + i] * corner[0]
+                                             + mvpArr[1 * 4 + i] * corner[1]
+                                             + mvpArr[2 * 4 + i] * corner[2]
+                                             + mvpArr[3 * 4 + i];
+                                    }
+                                    System.out.printf("    corner=(%2.0f,%2.0f,%2.0f) clip=(%7.3f,%7.3f,%7.3f,%7.3f) NDC=(%6.3f,%6.3f,%6.3f)%n",
+                                            corner[0], corner[1], corner[2],
+                                            p[0], p[1], p[2], p[3],
+                                            p[0] / p[3], p[1] / p[3], p[2] / p[3]);
+                                }
+                            }
                             cmdbuf.pushVertexUniformData(0, mvp, 16 * Float.BYTES);
                         }
 
@@ -753,20 +788,18 @@ public final class SdlGpuSmokeTest {
      */
     private static float[] computeMvp(float frameIndex, float aspect) {
         float[] p = perspective((float) Math.toRadians(60.0), aspect, 0.1f, 100.0f);
-        // (v9 step-8 debug) Camera at z=4.0 instead of z=2.2 to test
-        // whether the previous "progress bar" pattern was a cube that
-        // was simply too big for the viewport (so we saw the front
-        // face fill most of the screen and only saw the back-face
-        // culling sweep the silhouette edge left-to-right as the cube
-        // rotated). At z=4.0 a unit cube fills ~40% of viewport.
+        // Camera at z=4.0 — the v9 step-8 camera-distance diagnostic
+        // (z=2.2 filled the viewport too much, hiding the cube edges
+        // behind the silhouette). At z=4.0 a unit cube fills ~40% of
+        // the viewport so all six faces stay visible.
         float[] v = view(0f, 0f, 4.0f);
-        // (v9 step-8 debug) NO ROTATION — fixes theta=0 to see the
-        // cube at its initial pose (camera looking at +Z face). If
-        // the cube is now fully visible, the issue was the rotation
-        // animation somehow corrupting the matrix (e.g. NaN at
-        // certain angles). After confirming this, we'll re-enable
-        // the rotation.
-        float theta = 0.0f;
+        // (v9 step-9) Re-enable rotation. One full 360° turn over
+        // 600 frames = ~0.6° per frame at 60Hz, ~36° per second.
+        // Was disabled in step-8 to isolate the MVP view-translation
+        // bug (now fixed); the matrix multiplication was correct all
+        // along — the bug was that the translation was in the wrong
+        // matrix slot.
+        float theta = (float) (frameIndex / 600.0 * 2.0 * Math.PI);
         float[] r = rotationY(theta);
         float[] pv = new float[16];
         matMul4(p, v, pv);
@@ -821,9 +854,15 @@ public final class SdlGpuSmokeTest {
         m[1 * 4 + 1] = 1f;
         m[2 * 4 + 2] = 1f;
         m[3 * 4 + 3] = 1f;
-        m[0 * 4 + 3] = -eyeX;
-        m[1 * 4 + 3] = -eyeY;
-        m[2 * 4 + 3] = -eyeZ;
+        // Translation lives in col=3 (last column) of the math matrix.
+        // In column-major storage m[col*4 + row], that means row 0..2 of
+        // column 3 = m[12], m[13], m[14]. The previous code put it at
+        // m[3], m[7], m[11] (last ROW), which made V * pos produce
+        // pos.z=pos.z and pos.w=pos.z - eyeZ — destroying the perspective
+        // divide (it cancelled with the perspective's m[2*4+3]=-1 entry).
+        m[3 * 4 + 0] = -eyeX;
+        m[3 * 4 + 1] = -eyeY;
+        m[3 * 4 + 2] = -eyeZ;
         return m;
     }
 
@@ -842,10 +881,13 @@ public final class SdlGpuSmokeTest {
         float c = (float) Math.cos(theta);
         float s = (float) Math.sin(theta);
         float[] m = new float[16];
+        // Column-major: m[col * 4 + row] = matrix[row][col].
+        // sin θ lives at matrix[row=0, col=2] → m[8]; -sin θ at
+        // matrix[row=2, col=0] → m[2]. (Earlier code had them swapped.)
         m[0 * 4 + 0] = c;
-        m[2 * 4 + 0] = -s;
+        m[0 * 4 + 2] = -s;
         m[1 * 4 + 1] = 1f;
-        m[0 * 4 + 2] = s;
+        m[2 * 4 + 0] = s;
         m[2 * 4 + 2] = c;
         m[3 * 4 + 3] = 1f;
         return m;

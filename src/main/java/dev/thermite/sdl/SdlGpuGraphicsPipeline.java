@@ -355,14 +355,21 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
             // enable_stencil_test = false).
             info.set(ValueLayout.JAVA_BYTE, 128, (byte) 0xFF);   // compare_mask: all bits
             info.set(ValueLayout.JAVA_BYTE, 129, (byte) 0xFF);   // write_mask: all bits
-            // (v9 step-8 debug) Disable depth test + write to bypass
-            // any depth-related fragment culling while we debug cube
-            // geometry. With depth test disabled all fragments pass
-            // regardless of z — so we should see the full cube
-            // silhouette even with MVP applied.
-            info.set(ValueLayout.JAVA_BOOLEAN, 130, false);      // enable_depth_test
-            info.set(ValueLayout.JAVA_BOOLEAN, 131, false);      // enable_depth_write
-            info.set(ValueLayout.JAVA_BOOLEAN, 132, false);      // enable_stencil_test
+            // (v9 step-9) Re-enable depth test + write now that the MVP
+            // view-translation bug is fixed (was at m[3]/m[7]/m[11] —
+            // last ROW instead of last COLUMN, which made V * pos put
+            // the eyeZ translation in the homogeneous W rather than the
+            // Z component, breaking the perspective divide). With a
+            // correct MVP, front-facing triangles land at smaller depth
+            // than back-facing ones, and the depth test gives us a real
+            // 3D render rather than a flat hexagon silhouette.
+            //
+            // hasDepthStencil is computed here (referenced at offsets
+            // 130/131 and 152) so both call sites agree.
+            boolean hasDepthStencil = depthStencilFormat != 0;
+            info.set(ValueLayout.JAVA_BOOLEAN, 130, hasDepthStencil);  // enable_depth_test
+            info.set(ValueLayout.JAVA_BOOLEAN, 131, hasDepthStencil);  // enable_depth_write
+            info.set(ValueLayout.JAVA_BOOLEAN, 132, false);            // enable_stencil_test
 
             // ── SDL_GPUGraphicsPipelineTargetInfo at offset 136 (24 bytes) ──
             //   offset  0  color_target_descriptions  ADDRESS (8)
@@ -379,7 +386,6 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
             // is what makes SDL3's debug validation happy at pipeline-
             // creation AND render-pass time (the matching depth texture
             // must be attached to beginRenderPass).
-            boolean hasDepthStencil = depthStencilFormat != 0;
             info.set(ValueLayout.ADDRESS, 136, colorDesc);
             info.set(ValueLayout.JAVA_INT, 144, 1);                       // num_color_targets
             info.set(ValueLayout.JAVA_INT, 148, depthStencilFormat);      // depth_stencil_format
