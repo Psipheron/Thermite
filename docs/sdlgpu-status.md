@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including three conclusions that were wrong and are
+than re-deriving it — including five conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -33,6 +33,13 @@ The backend, bottom up:
   SPIR-V), `SdlShaderCross` (FFM bindings to SDL_shadercross, SPIR-V → MSL and
   reflection → `SDL_GPUShader`), and `SdlGpuShaderCompiler` (runs both, in
   order, and wraps the result as an `SdlGpuShader`).
+- `dev.thermite.glsl.GlslPrep` — the preparation pass that turns Minecraft's
+  own GLSL into what the pipeline accepts: inlines `#moj_import`, raises
+  `#version` to 450, assigns `layout(location)` to attributes and varyings,
+  gives every loose uniform block and sampler a descriptor set and binding, and
+  renames the identifiers that mean something else under Vulkan/MSL semantics.
+  It reports back the attributes and the varyings, since the pipeline needs an
+  `SDL_GPUVertexInputState` that matches the shader.
 - Scene: `SdlGpuCubeScene` (geometry + MSL source, no SDL types) and
   `SdlGpuCubeRenderer` (owns GPU resources, draws one frame into a swapchain
   frame or a caller-supplied pass).
@@ -285,15 +292,93 @@ layout(set = 2, binding = 0) uniform sampler2D u_texture;  // MSL texture(0)/sam
 ```
 
 This matters beyond the cube: vanilla Minecraft GLSL has no descriptor sets
-either, so the preparation pass the README plans — `#version` bump, loose
-uniforms into a UBO, explicit bindings — now also has to assign these sets. That
-is a requirement discovered by the pipeline, not a style choice.
+either, so the preparation pass has to assign these sets — see claim 11. That is
+a requirement discovered by the pipeline, not a style choice.
+
+**11. Every vanilla shader pair compiles through the pipeline.**
+`./gradlew runVanillaShaderCensus` reads Minecraft's own shaders out of the
+client jar (Loom's cache; override with `-Dthermite.mcJar=…`), prepares each
+vertex/fragment pair with `GlslPrep`, and compiles both stages all the way to
+`SDL_CreateGPUShader`. The last step is the one worth having: it runs the
+generated MSL through Metal's own compiler.
+
+```
+[Census] 34 shader pairs and 8 includes from ~/.gradle/caches/fabric-loom/1.21.11/minecraft-client-only.jar
+[Census] ok   core/terrain                   (no defines)         v=4944B f=12588B blocks v4/f3 samplers v1/f1 varyings 4
+[Census] ok   core/terrain                   ALPHA_CUTOUT=1       v=4944B f=12692B blocks v4/f3 samplers v1/f1 varyings 4
+[Census] ok   core/rendertype_end_portal     PORTAL_LAYERS=15     v=3984B f=9484B blocks v3/f2 samplers v0/f2 varyings 3
+[Census] ok   core/rendertype_end_portal     PORTAL_LAYERS=16     v=3984B f=9484B blocks v3/f2 samplers v0/f2 varyings 3
+[Census] 34 of 34 pairs (38 programs, counting define variants) compiled
+         through GLSL -> SPIR-V -> MSL -> SDL_GPUShader
+[Census] PASSED — every prepared pair compiled in every known define variant
+```
+
+The first run reported **31 of 34**, and the three failures were the point of
+writing the census:
+
+```
+FAILED core/rendertype_end_portal: core/rendertype_end_portal.fsh:118:
+       error: 'PORTAL_LAYERS' : undeclared identifier
+FAILED core/rendertype_lines: core/rendertype_lines.vsh:111:
+       error: 'gl_VertexID' : undeclared identifier (Did you mean gl_VertexIndex?)
+FAILED core/rendertype_clouds: core/rendertype_clouds.vsh:133:
+       error: 'gl_VertexID' : undeclared identifier (Did you mean gl_VertexIndex?)
+```
+
+Both are gaps in the preparation pass, not shader bugs, and glslang names the
+fix:
+
+- **Vertex and instance IDs are spelled differently under Vulkan semantics.**
+  `gl_VertexID` and `gl_InstanceID` are `gl_VertexIndex` and `gl_InstanceIndex`;
+  the GL spellings are rejected outright. `GlslPrep` renames them, which is a
+  rename and not an emulation — same value, same code.
+- **Vanilla compiles the same source with different defines, and the pipeline
+  had no way to pass any.** `RenderPipelines` passes `PORTAL_LAYERS` as 15 for
+  the end portal and 16 for the end gateway; `rendertype_end_portal.fsh` indexes
+  its colour array with it outside any `#ifdef`, so the bare shader cannot
+  compile at all. `SdlGpuShaderCompiler.compileGlsl(…, defines)` now clones the
+  shared shaderc options for that one compile and adds macros to the clone,
+  which is why the portal and the gateway are two programs in the census.
+
+The census compiles define variants, not just one program per source. Four
+vanilla sources use `#ifdef` (`terrain` and `block` with `ALPHA_CUTOUT`,
+`entity` with `APPLY_TEXTURE_MATRIX`/`EMISSIVE`/`NO_CARDINAL_LIGHTING`/
+`PER_FACE_LIGHTING`); compiling only the bare variant would have left the branch
+the game actually ships untested. The variant lines above differ in size
+(`12692` vs `12588` bytes of fragment SPIR-V), which is how you can tell the
+define reached the compiler and changed the code.
+
+The one place size is *not* evidence is the portal: 15 and 16 produce the same
+9484 bytes, because the loop bound is a single `OpConstant` either way. The
+values do reach shaderc — the two modules have different content (`0x55710e7d`
+vs `0x83c5675c`) — but the first probe here compared byte counts and looked like
+it had proved the define was ignored. See "Things we got wrong".
+
+What this claim does not cover:
+
+- **That a shader can be bound.** Compiling is not drawing, and SDL_GPU's
+  resource model is narrower than OpenGL's. `rendertype_clouds` is the concrete
+  case: vanilla reads `isamplerBuffer CloudFaces` with `texelFetch`, SDL_GPU has
+  no buffer textures, and SDL_shadercross emulates them — it emits
+  `texture2d<int> CloudFaces [[texture(0)]]` plus
+  `spvTexelBufferCoord(tc) { return uint2(tc % 4096, tc / 4096); }`. So the shader
+  compiles and is usable, but only if that data is uploaded as a 4096-wide 2D
+  texture. Nothing has done that yet.
+- **That the pipeline state matches.** Blend mode, depth and cull settings,
+  primitive topology and the vertex input layout are the caller's problem;
+  `GlslPrep` reports the attributes, but nothing yet turns reflection into an
+  `SDL_GPUVertexInputState`.
+- **That every program vanilla builds compiles.** The census compiles two
+  variants of `entity` where `RenderPipelines` builds up to sixteen, and it knows
+  the define sets only for the shaders listed in `PIPELINE_VARIANTS`; the rest are
+  compiled bare, which for their sources is the same program.
 
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
-evidence — or, in the last case, a plausible-looking setting that was plainly
-wrong.
+evidence, a plausible-looking setting that was plainly wrong, an assumption
+carried over from the previous iteration that no longer held, or a measurement
+that could not have failed for the reason under test.
 
 **GLFW symbol detection via `loaderLookup` does not work.** The first design put
 GLFW handles alongside SDL's and tried to detect Minecraft by asking whether
@@ -329,6 +414,27 @@ window it creates, so the window was likely never mapped at all, and the whole
 run lasted about a second before `try`-with-resources destroyed it. The lesson
 is now encoded as a rule: **a pass criterion must be something that can
 plausibly fail for the reason under test.** Hence the pixel readback above.
+
+**Vanilla's shaders are not `#version 120` any more.** This document said they
+were, twice, from the bgfx-era pipeline's memory of 1.16. In 1.21.11 every shader
+in `assets/minecraft/shaders` is `#version 330`, uniforms are already
+`layout(std140) uniform` blocks, samplers are separate uniforms, and every
+fragment shader declares exactly one `out vec4 fragColor`. That removed most of
+the work the preparation pass was planned around — loose uniforms into a UBO,
+`gl_FragColor` rewriting, `texture2D` renaming, `attribute`/`varying` keywords —
+before any of it was written. The prep still has real work: imports, locations,
+descriptor sets, the two builtin renames and defines. The lesson is the ordinary
+one: check the corpus before designing the pass, which is what the census does
+now.
+
+**A byte count is not a content comparison.** To check that a define's *value*
+reached shaderc, the first probe compiled `rendertype_end_portal.fsh` with
+`PORTAL_LAYERS=15` and with `16` and compared the SPIR-V lengths. They were both
+9484 bytes, which looks exactly like the define being dropped. It was not: the
+loop bound is one `OpConstant` whose operands differ and whose instruction count
+does not. Comparing the bytes themselves (two different hashes) was the check
+that could actually fail. Same rule as ever — pick the observation that would
+differ if the thing under test were broken, and here "length" was not it.
 
 ## Why we are not claiming Minecraft's window
 
@@ -374,18 +480,18 @@ The composite proves the boundary; it is not the renderer. Claim 7 reordered thi
 list: transport is cheap, so the work that matters is what gets rendered and
 where it is drawn, not how the pixels cross to GL.
 
-- **Normalise vanilla GLSL.** The pipeline works, but only on GLSL written for
-  it: `#version 450`, explicit `layout(location)`, and the descriptor sets SDL_GPU
-  requires. Vanilla's shaders are `#version 120` with loose uniforms, no
-  descriptor sets and no attribute locations. The preparation pass the README
-  plans (`GlslPrep`, from the bgfx era, which is still the right reference for
-  this part) needs to add the sets as well as the bindings — see claim 10.
-  Shader defines come back with it, which is why the pipeline's `define()` was
-  removed rather than left unused.
-- **Feed it the real scene.** Once vanilla GLSL goes through, the next question
-  is what geometry to draw with it: the same block-mesh work described in the
-  integration path, or a first pass that renders vanilla's own terrain programs
-  against a copied camera.
+- **Draw something with a vanilla program.** Claim 11 says vanilla's GLSL
+  compiles; nothing has drawn with it. The smallest honest next step is one
+  vanilla pair (terrain, or something simpler like `position_color`) with a real
+  pipeline: reflection → `SDL_GPUVertexInputState`, a uniform buffer laid out
+  from the shader's block, a texture, and a frame whose pixels are checked
+  against a known input. That is where the remaining impedance appears —
+  Minecraft's vertex formats, the `DynamicTransforms`/`Projection` blocks it
+  updates per draw, and the render state that is currently hand-written.
+- **Then feed it the real scene.** With one program drawing, the question is
+  what geometry to give it: the block-mesh work described in the integration
+  path, or a first pass that renders vanilla's own terrain programs against a
+  copied camera.
 - **Make the composite a real render target.** Today the overlay is a GUI blit
   in a diagnostic window. The next question is where SDL_GPU output belongs in a
   frame: over the world, instead of the world, or as a post process. That decides
@@ -416,9 +522,20 @@ where it is drawn, not how the pixels cross to GL.
   SDL_shadercross, which `tools/build-shadercross.sh` builds because it has no
   Homebrew formula and no release binaries). Fine for a dev machine; the mod
   needs bundled natives before it can ship.
-- **The shader pipeline has never seen a vanilla shader.** It compiles the
-  cube's GLSL, which was written for it. Vanilla GLSL needs the preparation pass
-  above; nothing here has tried `terrain.vsh` yet.
+- **Nothing has drawn with a vanilla shader.** Every pair compiles (claim 11),
+  but compiling is not binding: no vanilla program has been given a vertex
+  layout, uniform buffer or texture, and no frame has been checked against one.
+- **`rendertype_clouds` needs a texture layout it does not ask for.** Its
+  `isamplerBuffer` becomes a 4096-wide `texture2d<int>` through SDL_shadercross's
+  texel-buffer emulation, so the cloud face data must be uploaded as that shape.
+  Compiles today; would render garbage if bound as a 1D-like buffer.
+- **The census compiles two of `entity`'s sixteen variants**, and its define
+  table (`PIPELINE_VARIANTS`) is hand-written from reading `RenderPipelines`.
+  A renderer needs the real (source, defines) pairs at draw time, which is a
+  property of the pipeline definition, not of the shader file.
+- **Reflection is not yet turned into an `SDL_GPUVertexInputState`.** `GlslPrep`
+  knows that `a_position` is location 0 and three components; nothing consumes
+  that for pipeline creation.
 - **SPIR-V is compiled without optimisation and never cached.** Every shader
   costs a shaderc + SPIRV-Cross pass at startup. The prewarm cache from the
   bgfx era is where that goes next, keyed on (asset, stage, defines, backend).
@@ -457,6 +574,7 @@ where it is drawn, not how the pixels cross to GL.
 ./gradlew runOffscreenReadback               # cube offscreen, no window, pixel check
 ./gradlew runOffscreenBenchmark              # per-frame cost of render + readback
 ./gradlew runGlslPipeline                    # GLSL -> SPIR-V -> MSL, rendered + compared
+./gradlew runVanillaShaderCensus             # compile every vanilla shader pair
 tools/build-shadercross.sh                   # build SDL_shadercross (vendored, once)
 ./gradlew runClient                          # probe only; safe, read-only
 ./gradlew runClient -PthermiteDemoWindow     # SDL-owned window + pixel readback

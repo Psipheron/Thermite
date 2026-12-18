@@ -28,6 +28,11 @@ What works today:
   with shaderc to SPIR-V, reflects it, cross-compiles it with SDL_shadercross
   to MSL, renders with it, and checks the result matches the hand-written MSL
   shader. Needs `tools/build-shadercross.sh` run once.
+- `./gradlew runVanillaShaderCensus` — takes every shader pair out of Minecraft's
+  client jar, prepares it (`#moj_import` inlining, locations, descriptor sets,
+  defines, `gl_VertexID` → `gl_VertexIndex`), and compiles both stages through
+  shaderc → SDL_shadercross → `SDL_CreateGPUShader`. Currently 34 of 34 pairs
+  (38 programs, counting define variants).
 - `./gradlew runClient` — read-only capability probe: SDL3 loads, video
   initialises, the game's `NSWindow*` is reachable, a Metal device is created.
 - `./gradlew runClient -PthermiteDemoWindow` — opt-in: renders the cube into a
@@ -40,9 +45,10 @@ What works today:
 
 What does not work yet: **rendering the game with SDL_GPU.** The composite
 above is a diagnostic overlay, not a renderer — the game keeps drawing its own
-world with OpenGL and SDL_GPU only draws a cube over it. The shader pipeline is
-real, but it has only compiled the cube's own GLSL: vanilla's `#version 120`
-shaders still need the preparation pass described in `docs/sdlgpu-status.md`. Claiming Minecraft's
+world with OpenGL and SDL_GPU only draws a cube over it. Vanilla's own shaders do
+now compile through the pipeline (`runVanillaShaderCensus`), but nothing has
+drawn with one yet: no vertex layout, uniform buffer or texture has been bound
+to a vanilla program. Claiming Minecraft's
 window directly is deliberately still not done: it would attach a
 `CAMetalLayer` to the view Minecraft draws into with an `NSOpenGLContext`,
 which would likely break the game's rendering for the rest of the session. The
@@ -54,9 +60,9 @@ because the frames are pipelined. SDL 3.4.14 has no API to hand a Metal texture
 to another API, so there is no cheaper handoff available — and none is needed to
 keep going. The transport is not the bottleneck; the missing renderer is.
 
-See `docs/sdlgpu-status.md` for what is proven and how, the two conclusions that
-turned out to be wrong, and what is next (the shader pipeline, and deciding where
-SDL_GPU output belongs in a frame).
+See `docs/sdlgpu-status.md` for what is proven and how, the five conclusions that
+turned out to be wrong, and what is next (drawing with a vanilla program, and
+deciding where SDL_GPU output belongs in a frame).
 
 ## Plan
 
@@ -67,14 +73,19 @@ the platform):
 
 ```
 Minecraft GLSL (vanilla)  /  Iris GLSL (when vendored)
-  -> GlslPrep          #version 120 -> 450; loose uniforms into UBO; binding=
-  -> shaderc           GLSL -> SPIR-V (lwjgl-shaderc)
+  -> GlslPrep          #version -> 450; locations; descriptor sets (1=uniforms,
+                       2=textures); defines; gl_VertexID -> gl_VertexIndex
+  -> shaderc           GLSL -> SPIR-V
   -> SPIRV-Cross       SPIR-V -> MSL | HLSL | GLSL (lwjgl-spvc)
   -> SPIRV-Cross       reflection -> uniform offsets + binding indices
   -> xcrun metal       MSL -> .metallib           [optional, macOS only]
   -> DXC               HLSL -> .dxil              [optional, Windows only]
   -> build/prewarm/    cache keyed on (asset, stage, defines, target backend)
 ```
+
+Implemented today: `GlslPrep` → shaderc (FFM, no LWJGL) → SDL_shadercross →
+`SDL_CreateGPUShader`, all at runtime; `runVanillaShaderCensus` runs every vanilla
+pair through it. The caching and batch steps above are not built yet.
 
 Runtime: per-platform bytecode load — Metal: SPIR-V + .metallib cache, Vulkan:
 SPIR-V, D3D12: SPIR-V + .dxil cache. Wire uniforms by SPIRV-Cross's reflection
@@ -102,12 +113,15 @@ SPIRV-Cross and parts of Iris we modify are LGPL).
     or pipelined) and `SdlGpuPixels` (colour histograms).
   - Shaders: `SdlShaderc` (GLSL → SPIR-V), `SdlShaderCross` (SPIR-V → MSL +
     reflection → `SDL_GPUShader`), `SdlGpuShaderCompiler` (runs both).
+  - GLSL preparation: `dev.thermite.glsl.GlslPrep` (Minecraft GLSL → what the
+    pipeline accepts).
   - Scene: `SdlGpuCubeScene` (geometry + MSL + GLSL, no SDL types),
     `SdlGpuCubeRenderer` (resources + draw).
   - Entry points: `SdlGpuSmokeTest` (`runSmokeTest`),
     `SdlGpuOffscreenReadbackTest` (`runOffscreenReadback`),
     `SdlGpuOffscreenBenchmark` (`runOffscreenBenchmark`),
-    `SdlGpuGlslPipelineTest` (`runGlslPipeline`), plus two leftover v9
+    `SdlGpuGlslPipelineTest` (`runGlslPipeline`),
+    `SdlGpuVanillaShaderCensus` (`runVanillaShaderCensus`), plus two leftover v9
     bisecting tests (`runHardcodeTriangle`, `runClearOnly`).
 - `src/client/java/dev/thermite/` — the mod, Minecraft-facing only.
   `ThermiteClient` (entrypoint), `SdlGpuDiagnostics` (read-only probe),
@@ -133,6 +147,7 @@ under `reference/docs-bgfx-era/`.
 ./gradlew runOffscreenReadback           # cube offscreen, no window; pixel check
 ./gradlew runOffscreenBenchmark          # per-frame cost of render + readback
 ./gradlew runGlslPipeline                # GLSL -> SPIR-V -> MSL, rendered
+./gradlew runVanillaShaderCensus         # every vanilla shader pair compiles
 tools/build-shadercross.sh               # build SDL_shadercross (once, vendored)
 ./gradlew runClient                      # probe only; safe and read-only
 ./gradlew runClient -PthermiteDemoWindow # opt-in: SDL-owned window + pixel readback

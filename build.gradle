@@ -153,6 +153,18 @@ tasks.register('runGlslPipeline', JavaExec) {
 	jvmArgs '-XstartOnFirstThread'
 }
 
+// Compiles every vanilla shader pair out of the Minecraft client jar through the
+// real pipeline (GlslPrep -> shaderc -> SDL_shadercross -> SDL_CreateGPUShader),
+// so the census says which constructs the preparation pass still cannot handle.
+tasks.register('runVanillaShaderCensus', JavaExec) {
+	group = 'thermite'
+	description = 'Prepare and compile every vanilla shader pair; report failures.'
+	dependsOn 'compileJava'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = 'dev.thermite.sdl.SdlGpuVanillaShaderCensus'
+	jvmArgs '-XstartOnFirstThread'
+}
+
 processResources {
 	def version = project.version
 	inputs.property "version", version

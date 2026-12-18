@@ -90,6 +90,11 @@ public final class SdlShaderc {
 
     private static final java.lang.invoke.MethodHandle OPTIONS_INITIALIZE = downcall(
             "shaderc_compile_options_initialize", FunctionDescriptor.of(ADDRESS));
+    private static final java.lang.invoke.MethodHandle OPTIONS_CLONE = downcall(
+            "shaderc_compile_options_clone", FunctionDescriptor.of(ADDRESS, ADDRESS));
+    private static final java.lang.invoke.MethodHandle OPTIONS_ADD_MACRO_DEFINITION = downcall(
+            "shaderc_compile_options_add_macro_definition",
+            FunctionDescriptor.ofVoid(ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_LONG));
     private static final java.lang.invoke.MethodHandle OPTIONS_RELEASE = downcall(
             "shaderc_compile_options_release", FunctionDescriptor.ofVoid(ADDRESS));
     private static final java.lang.invoke.MethodHandle OPTIONS_SET_TARGET_ENV = downcall(
@@ -156,22 +161,49 @@ public final class SdlShaderc {
          * @param stage      {@link SdlShaderc#SHADERC_VERTEX_SHADER} or
          *                   {@link SdlShaderc#SHADERC_FRAGMENT_SHADER}
          * @param entryPoint GLSL entry point name, conventionally {@code "main"}
+         * @param defines    macro name to value (null for a bare {@code #define});
+         *                   vanilla needs these — {@code PORTAL_LAYERS} selects
+         *                   how many layers the end portal shader unrolls, and
+         *                   the same source is compiled with 15 and with 16
          * @return the SPIR-V module, as bytes
          * @throws IllegalStateException if the source does not compile; the
          *         message is shaderc's, which is why it is worth passing a
          *         recognisable {@code label}
          */
-        public byte[] compileToSpirv(String label, String source, int stage, String entryPoint)
-                throws Throwable {
+        public byte[] compileToSpirv(String label, String source, int stage, String entryPoint,
+                                     java.util.Map<String, String> defines) throws Throwable {
             if (closed) {
                 throw new IllegalStateException("compiler is closed");
             }
+            // Per-compile options only when defines are involved: the base
+            // options are shared, and shaderc's clone copies them wholesale.
+            MemorySegment compileOptions = options;
+            boolean cloned = false;
             try (java.lang.foreign.Arena arena = java.lang.foreign.Arena.ofConfined()) {
+                if (!defines.isEmpty()) {
+                    compileOptions = (MemorySegment) OPTIONS_CLONE.invokeExact(options);
+                    if (compileOptions.equals(MemorySegment.NULL)) {
+                        throw new IllegalStateException(
+                                "shaderc_compile_options_clone returned NULL");
+                    }
+                    cloned = true;
+                    for (java.util.Map.Entry<String, String> define : defines.entrySet()) {
+                        MemorySegment name = arena.allocateFrom(define.getKey());
+                        MemorySegment value = define.getValue() == null
+                                ? MemorySegment.NULL
+                                : arena.allocateFrom(define.getValue());
+                        OPTIONS_ADD_MACRO_DEFINITION.invokeExact(compileOptions,
+                                name, (long) define.getKey().length(),
+                                value, define.getValue() == null ? 0L
+                                        : (long) define.getValue().length());
+                    }
+                }
                 MemorySegment src = arena.allocateFrom(source);
                 MemorySegment labelSeg = arena.allocateFrom(label);
                 MemorySegment entry = arena.allocateFrom(entryPoint);
                 MemorySegment result = (MemorySegment) COMPILE_INTO_SPV.invokeExact(
-                        compiler, src, (long) source.length(), stage, labelSeg, entry, options);
+                        compiler, src, (long) source.length(), stage, labelSeg, entry,
+                        compileOptions);
                 if (result.equals(MemorySegment.NULL)) {
                     // shaderc returns NULL only when it could not even start;
                     // the SDL3 last-error string is not involved, so there is
@@ -193,6 +225,10 @@ public final class SdlShaderc {
                     return bytes.reinterpret(length).toArray(ValueLayout.JAVA_BYTE);
                 } finally {
                     RESULT_RELEASE.invokeExact(result);
+                }
+            } finally {
+                if (cloned) {
+                    OPTIONS_RELEASE.invokeExact(compileOptions);
                 }
             }
         }

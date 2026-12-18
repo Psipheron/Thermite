@@ -94,10 +94,22 @@ public final class SdlGpuShaderCompiler implements AutoCloseable {
      */
     public Compiled compileGlsl(String label, String glsl, int stage, String entryPoint)
             throws Throwable {
+        return compileGlsl(label, glsl, stage, entryPoint, java.util.Map.of());
+    }
+
+    /**
+     * Compiles GLSL with preprocessor defines — vanilla compiles the same source
+     * into different programs this way ({@code PORTAL_LAYERS} is 15 for the end
+     * portal and 16 for the end gateway).
+     *
+     * @param defines macro name to value; null for a bare {@code #define NAME}
+     */
+    public Compiled compileGlsl(String label, String glsl, int stage, String entryPoint,
+                                java.util.Map<String, String> defines) throws Throwable {
         if (closed) {
             throw new IllegalStateException("compiler is closed");
         }
-        byte[] spirv = shaderc.compileToSpirv(label, glsl, stage, entryPoint);
+        byte[] spirv = shaderc.compileToSpirv(label, glsl, stage, entryPoint, defines);
         SdlShaderCross.Reflection reflection = SdlShaderCross.reflect(spirv);
         return new Compiled(label, stage, spirv, reflection);
     }
@@ -119,6 +131,13 @@ public final class SdlGpuShaderCompiler implements AutoCloseable {
     public SdlGpuShader compileShader(SdlGpuDevice device, String label, String glsl,
                                       int stage, String entryPoint) throws Throwable {
         return createShader(device, compileGlsl(label, glsl, stage, entryPoint));
+    }
+
+    /** Convenience: compile with defines and create in one call. */
+    public SdlGpuShader compileShader(SdlGpuDevice device, String label, String glsl,
+                                      int stage, String entryPoint,
+                                      java.util.Map<String, String> defines) throws Throwable {
+        return createShader(device, compileGlsl(label, glsl, stage, entryPoint, defines));
     }
 
     /**
