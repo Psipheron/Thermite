@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including six conclusions that were wrong and are
+than re-deriving it — including seven conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -34,7 +34,12 @@ The backend, bottom up:
   reflection → `SDL_GPUShader`), and `SdlGpuShaderCompiler` (runs both, in
   order, and wraps the result as an `SdlGpuShader`).
 - `dev.thermite.glsl.MinecraftShaderCorpus` — reads the shader assets out of the
-  client jar, for the census and the drawing test.
+  client jar, for the census and the drawing tests.
+- `SdlGpuVertexFormat` — a packed vertex layout (element types, offsets, pitch)
+  and its translation into SDL_GPU's vertex input state, resolving each element
+  to a shader attribute location *by name*. The Minecraft-facing half is
+  `MinecraftVertexFormats` in the client source set, which walks
+  `VertexFormat`/`VertexFormatElement`.
 - `dev.thermite.glsl.GlslPrep` — the preparation pass that turns Minecraft's
   own GLSL into what the pipeline accepts: inlines `#moj_import`, raises
   `#version` to 450, assigns `layout(location)` to attributes and varyings,
@@ -420,6 +425,64 @@ What it does not cover: sampling (no sampler is bound yet), Minecraft's real
 vertex formats, per-draw uniform updates at scale, or the pipeline state vanilla
 chooses (this uses the demo's defaults: triangle list, depth test, no blend).
 
+**13. A vanilla shader samples a texture, with Minecraft's packed vertices.**
+`./gradlew runVanillaTexturedProgram` draws with `core/position_tex_color` — the
+game's textured-colour program — using a vertex buffer laid out the way the game
+lays it out and a real sampler:
+
+```
+[Textured] prepared core/position_tex_color: attributes [Position, UV0, Color], samplers v0/f1
+[Textured] layout: pitch 24: Position@0=float3, UV0@12=float2, Color@20=ubyte4
+[Textured] nearest: (20,220)=#800000 (300,220)=#008000 (20,20)=#000080 (300,20)=#808080 (80,180)=#800000
+[Textured] linear:  (20,220)=#6F080B (300,220)=#11780B (20,20)=#120875 (300,20)=#6E7875 (80,180)=#50201F
+```
+
+`POSITION_TEX_COLOR` is 24 bytes: position `FLOAT`×3 at 0, `UV0` `FLOAT`×2 at 12,
+colour `UBYTE`×4 at 20 — the element types and order that
+`VertexFormatElement` declares, read out of the client jar. The layout goes
+through `SdlGpuVertexFormat`, and the pipeline's attribute locations come from
+the shader's own attribute names, so the buffer order and the location order are
+separate facts rather than an assumption.
+
+Three checks:
+
+- **The packed colour is normalised.** Vertices carry byte 128, which as a
+  normalised attribute is 0.502 and halves the texture. Binding the same bytes as
+  `UBYTE4` (not normalised) gives 1.0 after clamping and a full-intensity frame;
+  that sabotage fails the check by 127 per channel.
+- **The UVs reach the intended texels.** The quad maps 0.25..0.75, so its four
+  screen corners sit on the four texel centres of a 2×2 red/green/blue/white
+  texture. A flipped V or transposed UV swaps corner colours. This is where the
+  orientation facts came from: the readback's row 0 is the top of the image,
+  NDC y = −1 is its **bottom**, and UV (0,0) is texture row 0 — three separate
+  conventions that a renderer has to get right.
+- **The sampler object is honoured.** The same frame drawn with a NEAREST and a
+  LINEAR sampler differs only where the texture coordinates sit between texels:
+  at uv (0.375, 0.375) nearest gives the red texel (`#800000`) and linear gives the
+  four-texel blend (`#50201F`). Passing the wrong sampler, or ignoring its filter,
+  fails that pixel.
+
+`MinecraftVertexFormats` is the client-side half: it walks the game's
+`VertexFormat`, checks that Minecraft's offsets are the packed ones, and maps its
+element types (all integer types normalised) onto SDL's. The client logs its
+verdict at startup, and it agreed with the test's hand-written layout:
+
+```
+Thermite: vertex format bridge PASSED — pitch 24: Position@0=float3, UV0@12=float2, Color@20=ubyte4
+```
+
+Two facts learned the hard way. `SDL_GPU_SAMPLECOUNT_1` is **0**, not 1: passing 1
+asks for 2× multisampling on a sampler texture, which SDL rejects through its
+debug assertion — and the assertion handler *hangs* the process instead of
+returning NULL. And SDL has no 3-component byte vertex format, so Minecraft's
+3-byte `NORMAL` cannot be expressed verbatim; the block format will need it
+widened to four bytes or dropped.
+
+What this does not cover: mipmaps and address modes other than clamp-to-edge,
+texture arrays or atlases, the packed formats used by block and entity geometry
+(they need the normal problem solved), or sampling from the game's real texture
+objects.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
@@ -499,6 +562,18 @@ checks that instead. Two lessons, both already written down elsewhere in this
 document: change one thing per probe, and prefer an observation that would differ
 if the thing under test were broken.
 
+**"No multisampling" is `SDL_GPU_SAMPLECOUNT_1 = 0`, not 1.** The first run of the
+textured-program test created its 2×2 sampler texture with a sample count of 1,
+the GL habit (`GL_ONE`/1 sample). SDL's enum starts at zero, so 1 meant 2×
+multisampling, and 2× is invalid on a texture with the `SAMPLER` usage. SDL
+rejected it through its debug assertion — and the assertion handler *hung* the
+process in `SDL_CreateGPUTexture` for the full ten minutes of the test run rather
+than returning NULL, which is the opposite of the failure mode the wrapper was
+written to expect. `SDL_GPU_SAMPLECOUNT_1` had been in `SdlNative` all along with
+its value in the javadoc. Lesson: the wrapper can only report failures SDL returns
+as errors; a debug assertion is a hang, so a test needs its own timeout, and enum
+values need reading rather than recalling.
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
@@ -543,20 +618,20 @@ The composite proves the boundary; it is not the renderer. Claim 7 reordered thi
 list: transport is cheap, so the work that matters is what gets rendered and
 where it is drawn, not how the pixels cross to GL.
 
-- **A vanilla program that samples a texture.** Claim 12 draws with
-  `position_color`, which has no sampler. `core/rendertype_text` (or
-  `position_tex_color`) adds the sampler path: `GlslPrep` puts samplers in set 2,
-  `bindFragmentSamplers` fills `texture(0)`/`sampler(0)`, and the filter/sampler
-  objects decide the result. Until a textured vanilla shader draws, the most
-  common vanilla program shape is untested.
-- **A vertex format bridge.** The test supplies unpacked floats. Minecraft's
-  `DefaultVertexFormat` entries are packed (`UBYTE4_NORM` colours, `SHORT` UVs,
-  `USHORT` positions in some formats), and the pipeline's attribute formats must
-  be translated from those declarations — which is where a real renderer starts.
-- **Then feed it the real scene.** With one program drawing, the question is
-  what geometry to give it: the block-mesh work described in the integration
-  path, or a first pass that renders vanilla's own terrain programs against a
-  copied camera.
+- **A real Minecraft mesh.** Claims 12 and 13 draw triangles this repository
+  wrote. The next piece of the game to take is geometry it produced: capture a
+  level section's `MeshData` (client side), upload its packed bytes, and draw it
+  with `terrain` or `block`. That forces the block/entity vertex formats (the
+  3-byte normal problem above), the `ChunkSection` uniform blocks, and index
+  buffers at realistic sizes.
+- **A camera and the game's matrices.** `DynamicTransforms` and `Projection` are
+  hand-written in the tests. Vanilla sets them per frame and per draw from
+  `RenderSystem`; reading them is the first step that has to happen at a
+  well-defined point in the game's frame.
+- **Then the frame, not the triangle.** Once a section draws, render a whole
+  view offscreen and composite it — the composite path from claim 6 already
+  exists, so what is new is the render target structure (vanilla has around ten),
+  clearing rules, and the cost at window resolution.
 - **Make the composite a real render target.** Today the overlay is a GUI blit
   in a diagnostic window. The next question is where SDL_GPU output belongs in a
   frame: over the world, instead of the world, or as a post process. That decides
@@ -602,9 +677,19 @@ where it is drawn, not how the pixels cross to GL.
   method, not an API.** `SdlGpuVanillaProgramTest.vertexInput` does it for one
   shader, and it has to consult the vertex data for formats and offsets anyway.
   A renderer needs the same logic keyed on Minecraft's vertex formats.
-- **No vanilla shader with a sampler has been drawn.** Claim 12's shader has no
-  textures; set 2, `bindFragmentSamplers` and sampler state are untested against
-  vanilla GLSL.
+- **Sampler features beyond nearest/linear and clamp are untested.** No mipmaps,
+  no address modes other than clamp-to-edge, no texture arrays, no 16-bit
+  textures. Vanilla's `RenderType` sets its own sampler per pipeline (mipmapped
+  for terrain, nearest for GUI), so this is a list of things to get right, not
+  options.
+- **Minecraft's 3-byte `NORMAL` has no SDL format.** Block and entity formats
+  carry it; SDL's byte formats are 2- and 4-component only. Either widen each
+  vertex by a byte or drop the normal and reconstruct it, and say which.
+- **The normalisation mapping is assumed, not yet checked against the game.** The
+  bridge maps Minecraft's integer element types to SDL's `_NORM` formats because
+  that is the only interpretation that makes a colour byte of 255 white. The
+  textured-program test proves the mapping works for data this repository wrote;
+  the same check against a real `MeshData` has not been run.
 - **SPIR-V is compiled without optimisation and never cached.** Every shader
   costs a shaderc + SPIRV-Cross pass at startup. The prewarm cache from the
   bgfx era is where that goes next, keyed on (asset, stage, defines, backend).
@@ -645,6 +730,7 @@ where it is drawn, not how the pixels cross to GL.
 ./gradlew runGlslPipeline                    # GLSL -> SPIR-V -> MSL, rendered + compared
 ./gradlew runVanillaShaderCensus             # compile every vanilla shader pair
 ./gradlew runVanillaProgram                  # draw with one, pixels checked
+./gradlew runVanillaTexturedProgram          # textured + packed vertices, pixels checked
 tools/build-shadercross.sh                   # build SDL_shadercross (vendored, once)
 ./gradlew runClient                          # probe only; safe, read-only
 ./gradlew runClient -PthermiteDemoWindow     # SDL-owned window + pixel readback

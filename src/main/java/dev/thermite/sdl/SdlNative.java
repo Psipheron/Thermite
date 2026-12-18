@@ -1495,6 +1495,38 @@ public final class SdlNative {
      */
     public static final int SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 = 12;
 
+    // The rest of the vertex element formats the Minecraft vertex-format bridge
+    // can produce. They are sequential in SDL_gpu.h (INT 1..4, UINT 5..8, FLOAT
+    // 9..12, BYTE 13/14, UBYTE 15/16, BYTE_NORM 17/18, UBYTE_NORM 19/20, SHORT
+    // 21/22, USHORT 23/24, SHORT_NORM 25/26, USHORT_NORM 27/28), so these values
+    // follow from the header's order and are asserted by the bridge's own
+    // expectations. SDL has no 1- or 3-component form for the byte and short
+    // families, which is why Minecraft's 3-byte NORMAL cannot be expressed.
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_FLOAT=9}. One 32-bit float. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_FLOAT = 9;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_BYTE2_NORM=17}. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_BYTE2_NORM = 17;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_BYTE4_NORM=18}. Normal vectors, widened. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_BYTE4_NORM = 18;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM=20}. Minecraft's vertex colour. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM = 20;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_SHORT2_NORM=25}. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_SHORT2_NORM = 25;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_SHORT4_NORM=26}. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_SHORT4_NORM = 26;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_USHORT2_NORM=27}. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_USHORT2_NORM = 27;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_USHORT4_NORM=28}. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_USHORT4_NORM = 28;
+
     // Index element size — sequential.
     /** {@code SDL_GPU_INDEXELEMENTSIZE_16BIT=0}. */
     public static final int SDL_GPU_INDEXELEMENTSIZE_16BIT = 0;

@@ -176,6 +176,17 @@ tasks.register('runVanillaProgram', JavaExec) {
 	jvmArgs '-XstartOnFirstThread'
 }
 
+// Draws with vanilla's textured program using Minecraft's packed vertex layout:
+// the sampler/set-2 path and the UBYTE-colour path, pixel checked.
+tasks.register('runVanillaTexturedProgram', JavaExec) {
+	group = 'thermite'
+	description = 'Draw with a textured vanilla shader; verify sampling and packed vertices.'
+	dependsOn 'compileJava'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = 'dev.thermite.sdl.SdlGpuVanillaTexturedProgramTest'
+	jvmArgs '-XstartOnFirstThread'
+}
+
 processResources {
 	def version = project.version
 	inputs.property "version", version

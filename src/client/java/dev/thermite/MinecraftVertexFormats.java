@@ -1,0 +1,111 @@
+package dev.thermite;
+
+import com.mojang.blaze3d.vertex.VertexFormat;
+import com.mojang.blaze3d.vertex.VertexFormatElement;
+
+import dev.thermite.sdl.SdlGpuVertexFormat;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Translates Minecraft's packed vertex formats into the backend's layout
+ * description.
+ *
+ * <p>This is the only place that needs Minecraft's classes: the backend takes a
+ * {@link SdlGpuVertexFormat.Layout} and knows nothing about
+ * {@code VertexFormatElement}. The translation is small but load-bearing — it is
+ * where "position {@code FLOAT}×3" becomes {@code SDL_GPU_VERTEXELEMENTFORMAT_
+ * FLOAT3}, and where a format Minecraft can express but SDL cannot (a 3-byte
+ * normal) has to be rejected rather than silently misread.
+ *
+ * <p><b>Normalisation.</b> Minecraft stores colours as four {@code UBYTE}s with the
+ * meaning 0..255 → 0..1, and light coordinates as normalised {@code SHORT}s, so the
+ * integer element types map to SDL's {@code _NORM} formats. A non-normalised
+ * binding would turn a colour of 128 into 1.0 after clamping, which is a difference
+ * the textured-program test measures; the same check has not been run against the
+ * game's own buffers yet.
+ */
+final class MinecraftVertexFormats {
+
+    private MinecraftVertexFormats() {}
+
+    /**
+     * Describes {@code format}'s vertices.
+     *
+     * @throws IllegalStateException if an element type has no SDL equivalent, or if
+     *                               Minecraft's offsets are not the packed ones
+     */
+    static SdlGpuVertexFormat.Layout layout(VertexFormat format) {
+        List<SdlGpuVertexFormat.Element> elements = new ArrayList<>();
+        List<Integer> offsets = new ArrayList<>();
+        int expected = 0;
+        for (VertexFormatElement element : format.getElements()) {
+            int offset = format.getOffset(element);
+            if (offset != expected) {
+                throw new IllegalStateException("element " + format.getElementName(element)
+                        + " sits at " + offset + ", but packed vertices put it at " + expected);
+            }
+            elements.add(new SdlGpuVertexFormat.Element(format.getElementName(element),
+                    type(element.type()), element.count()));
+            offsets.add(offset);
+            expected += element.byteSize();
+        }
+        if (expected != format.getVertexSize()) {
+            // Minecraft's formats can end with explicit padding (its block format has
+            // one pad byte); the layout keeps the real pitch either way.
+            if (expected > format.getVertexSize()) {
+                throw new IllegalStateException("elements total " + expected
+                        + " bytes, more than the vertex size " + format.getVertexSize());
+            }
+            return new SdlGpuVertexFormat.Layout(format.getVertexSize(), elements, offsets)
+                    .withPadding(format.getVertexSize() - expected);
+        }
+        return new SdlGpuVertexFormat.Layout(format.getVertexSize(), elements, offsets);
+    }
+
+    private static SdlGpuVertexFormat.ElementType type(VertexFormatElement.Type type) {
+        return switch (type) {
+            case FLOAT -> SdlGpuVertexFormat.ElementType.FLOAT;
+            case UBYTE -> SdlGpuVertexFormat.ElementType.UBYTE_NORM;
+            case BYTE -> SdlGpuVertexFormat.ElementType.BYTE_NORM;
+            case SHORT -> SdlGpuVertexFormat.ElementType.SHORT_NORM;
+            case USHORT -> SdlGpuVertexFormat.ElementType.USHORT_NORM;
+            // No vanilla format uses these, and SDL's integer formats are not
+            // normalised, so the meaning of Minecraft's values is an open question
+            // rather than something to guess.
+            case UINT, INT -> throw new IllegalStateException(
+                    "Minecraft element type " + type + " has no established SDL mapping");
+        };
+    }
+
+    /**
+     * Checks the translation against the layout vanilla's {@code position_tex_color}
+     * pipeline uses: position, UV0 and colour, 24 bytes.
+     *
+     * <p>Built with {@code VertexFormat.builder()} exactly as the game builds its
+     * own, so this exercises the real classes rather than hard-coded numbers. It
+     * returns a description rather than throwing: the client must never fail to
+     * start because of a diagnostic.
+     */
+    static String selfCheck() {
+        try {
+            VertexFormat format = VertexFormat.builder()
+                    .add("Position", VertexFormatElement.POSITION)
+                    .add("UV0", VertexFormatElement.UV0)
+                    .add("Color", VertexFormatElement.COLOR)
+                    .build();
+            SdlGpuVertexFormat.Layout layout = layout(format);
+            int[] formats = layout.elements().stream()
+                    .mapToInt(e -> e.type().sdFormat(e.count()))
+                    .toArray();
+            // Position FLOAT3 at 0, UV0 FLOAT2 at 12, Color UBYTE4_NORM at 20.
+            boolean ok = layout.pitch() == 24
+                    && layout.offsets().equals(List.of(0, 12, 20))
+                    && java.util.Arrays.equals(formats, new int[] {11, 10, 20});
+            return (ok ? "PASSED — " : "FAILED — ") + layout.describe();
+        } catch (Throwable t) {
+            return "FAILED — " + t;
+        }
+    }
+}

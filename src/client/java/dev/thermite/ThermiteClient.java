@@ -78,6 +78,10 @@ public class ThermiteClient implements ClientModInitializer {
                 // here to play Minecraft, not to run our experiments.
                 LOGGER.error("Thermite: capability probe failed unexpectedly", t);
             }
+            // Cheap and pure Java: translates the game's own vertex format
+            // description into the backend's layout, and says whether the result is
+            // the one the textured-program test draws with.
+            LOGGER.info("Thermite: vertex format bridge {}", MinecraftVertexFormats.selfCheck());
 
             // Opt-in, off by default: proves the full claim→render→present path
             // in this process, using a window SDL owns rather than the game's.
