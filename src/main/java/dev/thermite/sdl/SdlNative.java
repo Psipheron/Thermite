@@ -1506,11 +1506,38 @@ public final class SdlNative {
     /** {@code SDL_GPU_VERTEXELEMENTFORMAT_FLOAT=9}. One 32-bit float. */
     public static final int SDL_GPU_VERTEXELEMENTFORMAT_FLOAT = 9;
 
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_BYTE2=13}. Integer, not normalised. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_BYTE2 = 13;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_BYTE4=14}. Integer, not normalised. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_BYTE4 = 14;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_UBYTE2=15}. Integer, not normalised. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_UBYTE2 = 15;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4=16}. Integer, not normalised. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4 = 16;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_SHORT2=21}. Integer, not normalised. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_SHORT2 = 21;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_SHORT4=22}. Integer, not normalised. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_SHORT4 = 22;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_USHORT2=23}. Integer, not normalised. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_USHORT2 = 23;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_USHORT4=24}. Integer, not normalised. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_USHORT4 = 24;
+
     /** {@code SDL_GPU_VERTEXELEMENTFORMAT_BYTE2_NORM=17}. */
     public static final int SDL_GPU_VERTEXELEMENTFORMAT_BYTE2_NORM = 17;
 
     /** {@code SDL_GPU_VERTEXELEMENTFORMAT_BYTE4_NORM=18}. Normal vectors, widened. */
     public static final int SDL_GPU_VERTEXELEMENTFORMAT_BYTE4_NORM = 18;
+
+    /** {@code SDL_GPU_VERTEXELEMENTFORMAT_UBYTE2_NORM=19}. */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_UBYTE2_NORM = 19;
 
     /** {@code SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM=20}. Minecraft's vertex colour. */
     public static final int SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM = 20;

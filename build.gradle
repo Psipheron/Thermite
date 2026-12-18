@@ -187,6 +187,18 @@ tasks.register('runVanillaTexturedProgram', JavaExec) {
 	jvmArgs '-XstartOnFirstThread'
 }
 
+// Draws with vanilla's block program using Minecraft's 32-byte block vertex and an
+// index buffer: the format world geometry arrives in, normal dropped, lightmap as a
+// vertex-stage sampler.
+tasks.register('runVanillaBlockMesh', JavaExec) {
+	group = 'thermite'
+	description = 'Draw indexed quads in the block format; verify pixels.'
+	dependsOn 'compileJava'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = 'dev.thermite.sdl.SdlGpuBlockMeshTest'
+	jvmArgs '-XstartOnFirstThread'
+}
+
 processResources {
 	def version = project.version
 	inputs.property "version", version

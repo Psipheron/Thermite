@@ -1,5 +1,7 @@
 package dev.thermite.sdl;
 
+import java.lang.foreign.MemorySegment;
+
 import java.util.List;
 
 /**
@@ -51,8 +53,13 @@ public final class SdlGpuShaderCompiler implements AutoCloseable {
     }
 
     /** A compiled-but-not-yet-created shader: SPIR-V plus what it declares. */
+    /**
+     * @param uniformBlocks surviving uniform block names, index = the slot to push
+     * @param samplers      surviving sampler names, index = the slot to bind
+     */
     public record Compiled(String label, int stage, byte[] spirv,
-                           SdlShaderCross.Reflection reflection) {
+                           SdlShaderCross.Reflection reflection,
+                           List<String> uniformBlocks, List<String> samplers) {
 
         /** Size of the SPIR-V module in bytes, for log lines. */
         public int spirvBytes() {
@@ -110,8 +117,14 @@ public final class SdlGpuShaderCompiler implements AutoCloseable {
             throw new IllegalStateException("compiler is closed");
         }
         byte[] spirv = shaderc.compileToSpirv(label, glsl, stage, entryPoint, defines);
-        SdlShaderCross.Reflection reflection = SdlShaderCross.reflect(spirv);
-        return new Compiled(label, stage, spirv, reflection);
+        // Renumber bindings so the ones that survive are 0..n-1. SDL_shadercross
+        // maps bindings straight to Metal buffer/texture indices but counts only the
+        // survivors, so a dropped block in the middle leaves a hole the Metal side
+        // cannot bind. See SpirvBindings.
+        SpirvBindings.Result compacted = SpirvBindings.compact(spirv);
+        SdlShaderCross.Reflection reflection = SdlShaderCross.reflect(compacted.spirv());
+        return new Compiled(label, stage, compacted.spirv(), reflection,
+                compacted.uniformBlocks(), compacted.samplers());
     }
 
     /**
@@ -122,6 +135,27 @@ public final class SdlGpuShaderCompiler implements AutoCloseable {
     public SdlGpuShader createShader(SdlGpuDevice device, Compiled compiled) throws Throwable {
         var handle = SdlShaderCross.compileGraphicsShader(device, compiled.spirv(),
                 "main", compiled.stage(), compiled.reflection());
+        // props = 0: SDL_shadercross took its own copy of what it needed, and
+        // SdlGpuShader only destroys a non-zero properties ID.
+        return new SdlGpuShader(device, handle, 0);
+    }
+
+    /**
+     * Creates the device shader, declaring {@code uniformBufferCount} uniform-buffer
+     * slots. See
+     * {@link SdlShaderCross#compileGraphicsShader(SdlGpuDevice, byte[], String, int, SdlShaderCross.Reflection, int)}
+     * for why the shader's *declared* block count is the right value rather than the
+     * number of buffers it reads.
+     */
+    public SdlGpuShader createShader(SdlGpuDevice device, Compiled compiled,
+                                     int uniformBufferCount) throws Throwable {
+        if (closed) {
+            throw new IllegalStateException("compiler is closed");
+        }
+        if (device == null) throw new NullPointerException("device");
+        if (compiled == null) throw new NullPointerException("compiled");
+        MemorySegment handle = SdlShaderCross.compileGraphicsShader(device, compiled.spirv(),
+                "main", compiled.stage(), compiled.reflection(), uniformBufferCount);
         // props = 0: SDL_shadercross took its own copy of what it needed, and
         // SdlGpuShader only destroys a non-zero properties ID.
         return new SdlGpuShader(device, handle, 0);

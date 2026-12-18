@@ -14,6 +14,12 @@
 	"license": "MIT",
 	"icon": "assets/thermite/icon.png",
 	"environment": "*",
+	"mixins": [
+		{
+			"config": "thermite.client.mixins.json",
+			"environment": "client"
+		}
+	],
 	"entrypoints": {
 		"client": [
 			"dev.thermite.ThermiteClient"

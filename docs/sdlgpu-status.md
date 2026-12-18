@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including seven conclusions that were wrong and are
+than re-deriving it — including eight conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -35,6 +35,9 @@ The backend, bottom up:
   order, and wraps the result as an `SdlGpuShader`).
 - `dev.thermite.glsl.MinecraftShaderCorpus` — reads the shader assets out of the
   client jar, for the census and the drawing tests.
+- `SpirvBindings` — renumbers a module's descriptor bindings so the ones that
+  survive compilation are contiguous from zero, and reports which blocks and
+  samplers survived, in slot order. See claim 14 for why this is required.
 - `SdlGpuVertexFormat` — a packed vertex layout (element types, offsets, pitch)
   and its translation into SDL_GPU's vertex input state, resolving each element
   to a shader attribute location *by name*. The Minecraft-facing half is
@@ -483,6 +486,82 @@ texture arrays or atlases, the packed formats used by block and entity geometry
 (they need the normal problem solved), or sampling from the game's real texture
 objects.
 
+**14. Vanilla's block format draws, and the bridge matches the game's own
+meshes.** `./gradlew runVanillaBlockMesh` draws two indexed quads with
+`core/block` using Minecraft's real 32-byte block vertex:
+
+```
+[Block] layout: pitch 32: Position@0=float3, Color@12=ubyte4, UV0@16=float2, UV2@24=short2, Normal@28=byte3
+[Block] vertex: 4348 bytes SPIR-V, … inputs [Position@0 = 3 float, Color@1 = 4 float,
+               UV2@3 = 2 components type 5, UV0@2 = 2 float]
+[Block] bound 4 of 5 layout elements, vertex blocks [DynamicTransforms, Projection]
+        (was [Fog, DynamicTransforms, Projection]), vertex samplers [Sampler2]
+[Block] indexed quads: (40,120)=#800000 (280,120)=#004040 (160,120)=#000000
+```
+
+Four things make this different from the earlier tests:
+
+- **The normal is dropped, not widened.** Minecraft stores it as three bytes and
+  SDL has no 3-component byte format. `core/block.vsh` declares
+  `in vec3 Normal` but never reads it, so the compiler drops the input,
+  reflection does not report it, and the pipeline does not describe it — its
+  bytes (and the pad byte) simply stay in the 32-byte pitch. Vanilla's
+  `terrain` program *does* read the normal, so that one still needs an
+  answer.
+- **`UV2` is an integer attribute.** The shader declares `ivec2 UV2`,
+  so the two shorts must be bound *un-normalised*. Binding them normalised does
+  not merely change the colours: Metal rejects the pipeline with
+  `Vertex attribute UV2(3) of type int2 cannot be read using
+  MTLAttributeFormatShort2Normalized`. The lightmap makes the difference visible
+  otherwise — 240 becomes 0.007 and clamps to the first texel.
+- **The lightmap is a vertex-stage sampler.** `block.vsh` samples
+  `Sampler2` per vertex, so the test needed `bindVertexSamplers`; its slot
+  space is separate from the fragment stage's, and both are slot 0.
+- **A dropped uniform block leaves a hole SDL cannot bind.** This was the
+  interesting failure. The vertex stage declares `Fog` (imported for its
+  functions, never read), `DynamicTransforms` and `Projection`;
+  SPIRV-Cross keeps only the last two, and SDL_shadercross maps a block's SPIR-V
+  *binding* straight to its Metal buffer index while telling SDL_GPU how many
+  buffers the shader has by counting survivors. The MSL therefore used
+  `buffer(1)` and `buffer(2)` while SDL bound two slots, and the draw
+  failed with `missing Buffer binding at index 2`. `SpirvBindings` fixes it
+  before cross-compilation: renumber the referenced variables 0..n-1 per
+  descriptor set, leave unreferenced ones alone, and report the survivors' names
+  in slot order — which is the order uniforms must be pushed in.
+
+**And the bridge agrees with the game's own meshes.** A mixin on
+`CompiledSectionMesh.uploadMeshLayer` captures the first solid section mesh the
+game compiles and decodes it through `MinecraftVertexFormats`:
+
+```
+[Section] layer=SOLID format=pitch 32: Position@0=float3, Color@12=ubyte4,
+          UV0@16=float2, UV2@24=short2, Normal@28=byte3 vertexBytes=2304
+          indexBytes=none vertices=72 indices=108 mode=QUADS indexType=SHORT
+[Section] vertex size 32 vs bridge pitch 32, mesh holds 72 vertices
+[Section] vertex 0: Position=5.000,3.000,1.000 Color=127,127,127,255 UV0=0.500,0.648 UV2=0,232 Normal=0,-127,0
+[Section] vertex 1: Position=5.000,3.000,0.000 Color=127,127,127,255 UV0=0.500,0.656 UV2=0,232 Normal=0,-127,0
+```
+
+That is real geometry: adjacent vertices one block apart, plausible lightmap
+shorts, a normal pointing down, a colour byte of 127. Two facts come out of it
+that no synthetic test would have produced:
+
+- **The pitch is the format's vertex size (32), not the sum of its element sizes
+  plus padding (31 + 1 computed as 33).** The first version of the bridge added
+  the padding on top of the size and reported 33, which put every vertex after
+  the first at the wrong offset and decoded `Position.z` as 1.7 × 10³⁸. The
+  capture is what caught it, because only real data has a second vertex to get
+  wrong.
+- **Vanilla builds sections in `QUADS` mode, and `MeshData.indexBuffer()` is null
+  for the opaque layers.** Indices are generated separately when the buffers are
+  uploaded (the translucent layer's mesh did carry a 2076-byte index buffer for
+  1038 indices). SDL_GPU has no quad primitive, so a renderer must either expand
+  quads into triangles or generate the same index buffer vanilla does.
+
+What this does not yet do: draw the captured mesh. It is decoded, not rendered —
+that needs the game's texture atlas, the `ChunkSection` uniform array and the
+quad expansion, and it is the next step.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
@@ -574,6 +653,18 @@ its value in the javadoc. Lesson: the wrapper can only report failures SDL retur
 as errors; a debug assertion is a hang, so a test needs its own timeout, and enum
 values need reading rather than recalling.
 
+**Padding added on top of the vertex size, rather than being part of it.** The
+bridge built a layout from Minecraft's elements, added up their sizes (31 bytes
+for the block format), then padded to the format's vertex size — 32 — by adding
+*difference on top of* the size, giving a 33-byte pitch. Every synthetic test
+still passed, because they all used the layout's own pitch to write and read the
+same vertices; the bug was invisible until real data was decoded through the
+layout, where vertex 1's `Position.z` came out as 1.7 × 10³⁸. The lesson is about
+the shape of the test, not the arithmetic: a round trip that writes and reads
+through the same wrong number cannot fail. Only a second source of truth — the
+game's own `getVertexSize()` — could catch it, which is why the capture compares
+them explicitly and prints both.
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
@@ -618,12 +709,13 @@ The composite proves the boundary; it is not the renderer. Claim 7 reordered thi
 list: transport is cheap, so the work that matters is what gets rendered and
 where it is drawn, not how the pixels cross to GL.
 
-- **A real Minecraft mesh.** Claims 12 and 13 draw triangles this repository
-  wrote. The next piece of the game to take is geometry it produced: capture a
-  level section's `MeshData` (client side), upload its packed bytes, and draw it
-  with `terrain` or `block`. That forces the block/entity vertex formats (the
-  3-byte normal problem above), the `ChunkSection` uniform blocks, and index
-  buffers at realistic sizes.
+- **Draw the captured section mesh.** Claim 14 decodes a real `MeshData`; it does
+  not render it. Three pieces are missing, in this order: quad expansion into
+  indices (vanilla's opaque meshes carry no index buffer), the game's texture
+  atlas (`TextureManager` gives the atlas texture; SDL needs it uploaded), and
+  `ChunkSection` — a uniform array of section offsets, which vanilla updates per
+  section and the tests have always pushed as zeros. The pixel check would be the
+  first one whose input nothing in this repository wrote.
 - **A camera and the game's matrices.** `DynamicTransforms` and `Projection` are
   hand-written in the tests. Vanilla sets them per frame and per draw from
   `RenderSystem`; reading them is the first step that has to happen at a
@@ -682,9 +774,13 @@ where it is drawn, not how the pixels cross to GL.
   textures. Vanilla's `RenderType` sets its own sampler per pipeline (mipmapped
   for terrain, nearest for GUI), so this is a list of things to get right, not
   options.
-- **Minecraft's 3-byte `NORMAL` has no SDL format.** Block and entity formats
-  carry it; SDL's byte formats are 2- and 4-component only. Either widen each
-  vertex by a byte or drop the normal and reconstruct it, and say which.
+- **Minecraft's 3-byte `NORMAL` has no SDL format.** `core/block` never reads it,
+  so the pipeline omits the attribute and the bytes stay in the pitch. `terrain`
+  does read it, so terrain shading still needs a decision: widen the vertex (a
+  copy of every section's data), or drop the normal and light from something else.
+- **Vanilla's sections are `QUADS` meshes with no index buffer.** SDL_GPU has no
+  quad primitive, so the renderer must expand quads to triangles or generate the
+  index buffer vanilla generates during upload.
 - **The normalisation mapping is assumed, not yet checked against the game.** The
   bridge maps Minecraft's integer element types to SDL's `_NORM` formats because
   that is the only interpretation that makes a colour byte of 255 white. The
@@ -731,6 +827,7 @@ where it is drawn, not how the pixels cross to GL.
 ./gradlew runVanillaShaderCensus             # compile every vanilla shader pair
 ./gradlew runVanillaProgram                  # draw with one, pixels checked
 ./gradlew runVanillaTexturedProgram          # textured + packed vertices, pixels checked
+./gradlew runVanillaBlockMesh                # block format, indexed quads, lightmap
 tools/build-shadercross.sh                   # build SDL_shadercross (vendored, once)
 ./gradlew runClient                          # probe only; safe, read-only
 ./gradlew runClient -PthermiteDemoWindow     # SDL-owned window + pixel readback

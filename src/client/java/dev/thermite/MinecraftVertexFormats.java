@@ -4,6 +4,7 @@ import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormatElement;
 
 import dev.thermite.sdl.SdlGpuVertexFormat;
+import dev.thermite.sdl.SdlShaderCross;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -51,26 +52,25 @@ final class MinecraftVertexFormats {
             offsets.add(offset);
             expected += element.byteSize();
         }
-        if (expected != format.getVertexSize()) {
-            // Minecraft's formats can end with explicit padding (its block format has
-            // one pad byte); the layout keeps the real pitch either way.
-            if (expected > format.getVertexSize()) {
-                throw new IllegalStateException("elements total " + expected
-                        + " bytes, more than the vertex size " + format.getVertexSize());
-            }
-            return new SdlGpuVertexFormat.Layout(format.getVertexSize(), elements, offsets)
-                    .withPadding(format.getVertexSize() - expected);
+        if (expected > format.getVertexSize()) {
+            throw new IllegalStateException("elements total " + expected
+                    + " bytes, more than the vertex size " + format.getVertexSize());
         }
+        // Minecraft's formats can end with padding (its block format has one pad
+        // byte), so the pitch is the format's own vertex size, not the sum of the
+        // elements. The first version added the padding *on top of* that size and
+        // reported a 33-byte pitch for a 32-byte vertex, which showed up as garbage
+        // in every vertex after the first.
         return new SdlGpuVertexFormat.Layout(format.getVertexSize(), elements, offsets);
     }
 
-    private static SdlGpuVertexFormat.ElementType type(VertexFormatElement.Type type) {
+    private static SdlGpuVertexFormat.BufferType type(VertexFormatElement.Type type) {
         return switch (type) {
-            case FLOAT -> SdlGpuVertexFormat.ElementType.FLOAT;
-            case UBYTE -> SdlGpuVertexFormat.ElementType.UBYTE_NORM;
-            case BYTE -> SdlGpuVertexFormat.ElementType.BYTE_NORM;
-            case SHORT -> SdlGpuVertexFormat.ElementType.SHORT_NORM;
-            case USHORT -> SdlGpuVertexFormat.ElementType.USHORT_NORM;
+            case FLOAT -> SdlGpuVertexFormat.BufferType.FLOAT;
+            case UBYTE -> SdlGpuVertexFormat.BufferType.UBYTE;
+            case BYTE -> SdlGpuVertexFormat.BufferType.BYTE;
+            case SHORT -> SdlGpuVertexFormat.BufferType.SHORT;
+            case USHORT -> SdlGpuVertexFormat.BufferType.USHORT;
             // No vanilla format uses these, and SDL's integer formats are not
             // normalised, so the meaning of Minecraft's values is an open question
             // rather than something to guess.
@@ -96,8 +96,10 @@ final class MinecraftVertexFormats {
                     .add("Color", VertexFormatElement.COLOR)
                     .build();
             SdlGpuVertexFormat.Layout layout = layout(format);
+            // What the shader declares decides normalisation; position_tex_color
+            // reads all three as floating-point vectors.
             int[] formats = layout.elements().stream()
-                    .mapToInt(e -> e.type().sdFormat(e.count()))
+                    .mapToInt(e -> e.type().sdFormat(e.count(), false))
                     .toArray();
             // Position FLOAT3 at 0, UV0 FLOAT2 at 12, Color UBYTE4_NORM at 20.
             boolean ok = layout.pitch() == 24

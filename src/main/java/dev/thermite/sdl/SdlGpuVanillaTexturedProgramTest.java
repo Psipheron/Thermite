@@ -73,9 +73,9 @@ public final class SdlGpuVanillaTexturedProgramTest {
      * with the colour normalised, which is how a 0..255 byte becomes 0..1.
      */
     private static final SdlGpuVertexFormat.Layout LAYOUT = SdlGpuVertexFormat.Layout.of(
-            new SdlGpuVertexFormat.Element("Position", SdlGpuVertexFormat.ElementType.FLOAT, 3),
-            new SdlGpuVertexFormat.Element("UV0", SdlGpuVertexFormat.ElementType.FLOAT, 2),
-            new SdlGpuVertexFormat.Element("Color", SdlGpuVertexFormat.ElementType.UBYTE_NORM, 4));
+            new SdlGpuVertexFormat.Element("Position", SdlGpuVertexFormat.BufferType.FLOAT, 3),
+            new SdlGpuVertexFormat.Element("UV0", SdlGpuVertexFormat.BufferType.FLOAT, 2),
+            new SdlGpuVertexFormat.Element("Color", SdlGpuVertexFormat.BufferType.UBYTE, 4));
 
     /** The vertex colour each vertex carries, as the byte Minecraft stores. */
     private static final int VERTEX_COLOR = 128;
@@ -168,7 +168,7 @@ public final class SdlGpuVanillaTexturedProgramTest {
                             SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
                             target.format(),
                             device.preferredDepthStencilFormat(),
-                            LAYOUT.toVertexInput(prepared.attributes()),
+                            LAYOUT.toVertexInput(vsCompiled.reflection().inputs()),
                             vs, fs);
                     try (pipeline) {
                         SdlGpuBuffer vertexBuffer = device.createBuffer(

@@ -367,6 +367,29 @@ public final class SdlGpuRenderPass {
     }
 
     /**
+     * Binds texture+sampler pairs to the vertex stage's sampler slots.
+     *
+     * <p>Separate slot space from the fragment stage: vanilla's {@code block}
+     * program samples its lightmap texture in the vertex shader ({@code Sampler2})
+     * while the atlas is a fragment sampler, and both are slot 0 of their own
+     * stage.
+     *
+     * @param firstSlot vertex sampler slot (typically {@code 0})
+     * @param texture   the texture to sample
+     * @param sampler   the sampler describing how to read {@code texture}
+     * @throws IllegalStateException if this pass has already been ended
+     */
+    public void bindVertexSamplers(int firstSlot, SdlGpuTexture texture, SdlGpuSampler sampler)
+            throws Throwable {
+        checkLive();
+        try (Arena tmp = Arena.ofConfined()) {
+            MemorySegment array = tmp.allocate(SdlNative.SIZEOF_GPU_TEXTURE_SAMPLER_BINDING);
+            writeTextureSamplerBinding(array, 0, new TextureSamplerBinding(texture, sampler));
+            SDL_BindGPUVertexSamplers.invokeExact(handle, firstSlot, array, 1);
+        }
+    }
+
+    /**
      * Issues an indexed draw of {@code numIndices} primitives. Requires
      * a preceding {@link #bindIndexBuffer} call on this render pass.
      *

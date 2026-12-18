@@ -28,64 +28,83 @@ import java.util.List;
  */
 public final class SdlGpuVertexFormat {
 
-    /** The element types Minecraft's vertex formats use, with their SDL mapping. */
-    public enum ElementType {
-        /** {@code SDL_GPU_VERTEXELEMENTFORMAT_FLOAT..FLOAT4}, 1 to 4 components. */
-        FLOAT(SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, 4),
-        /** {@code INT..INT4}. */
-        INT(1, 4),
-        /** {@code UINT..UINT4}. */
-        UINT(5, 4),
-        /** {@code BYTE2_NORM}/{@code BYTE4_NORM}; SDL has no 1- or 3-component byte form. */
-        BYTE_NORM(SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_BYTE2_NORM, 1),
-        /** {@code UBYTE2_NORM}/{@code UBYTE4_NORM}; what Minecraft's 0..255 colours need. */
-        UBYTE_NORM(SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM - 1, 1),
-        /** {@code SHORT2}/{@code SHORT4}. */
-        SHORT(21, 2),
-        /** {@code USHORT2}/{@code USHORT4}. */
-        USHORT(23, 2),
-        /** {@code SHORT2_NORM}/{@code SHORT4_NORM}; Minecraft's UV1/UV2 light coordinates. */
-        SHORT_NORM(SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_SHORT2_NORM, 2),
-        /** {@code USHORT2_NORM}/{@code USHORT4_NORM}. */
-        USHORT_NORM(SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_USHORT2_NORM, 2);
+    /**
+     * How a component is stored in the buffer. Normalisation is <em>not</em> a
+     * property of this: the same {@code SHORT} pair is normalised when the shader
+     * declares {@code vec2} and left alone when it declares {@code ivec2}, and the
+     * difference decides what the shader sees. That is decided in
+     * {@link Layout#toVertexInput}, from the shader's reflection.
+     */
+    public enum BufferType {
+        FLOAT(4),
+        INT(4),
+        UINT(4),
+        BYTE(1),
+        UBYTE(1),
+        SHORT(2),
+        USHORT(2);
 
-        private final int firstFormatTwoComponents;
         private final int bytesPerComponent;
 
-        ElementType(int firstFormatTwoComponents, int bytesPerComponent) {
-            this.firstFormatTwoComponents = firstFormatTwoComponents;
+        BufferType(int bytesPerComponent) {
             this.bytesPerComponent = bytesPerComponent;
-        }
-
-        /**
-         * The {@code SDL_GPU_VERTEXELEMENTFORMAT_*} for this type at this width.
-         *
-         * @throws IllegalArgumentException if SDL has no such format
-         */
-        public int sdFormat(int components) {
-            int format;
-            switch (this) {
-                case FLOAT, INT, UINT -> {
-                    // These families also have 1-component forms, at the base value.
-                    if (components < 1 || components > 4) {
-                        throw new IllegalArgumentException(
-                                this + " needs 1 to 4 components, not " + components);
-                    }
-                    format = firstFormatTwoComponents + components - 1;
-                }
-                default -> {
-                    if (components != 2 && components != 4) {
-                        throw new IllegalArgumentException(this + " needs 2 or 4 components, not "
-                                + components + " (SDL has no " + components + "-component form)");
-                    }
-                    format = firstFormatTwoComponents + (components == 4 ? 1 : 0);
-                }
-            }
-            return format;
         }
 
         public int bytesPerComponent() {
             return bytesPerComponent;
+        }
+
+        /**
+         * The {@code SDL_GPU_VERTEXELEMENTFORMAT_*} for this type, this width, and
+         * whether the consuming shader input is an integer type.
+         *
+         * @throws IllegalArgumentException if SDL has no such format
+         */
+        public int sdFormat(int components, boolean integerInput) {
+            int format;
+            switch (this) {
+                case FLOAT -> {
+                    // Floats are never normalised; SDL has 1- to 4-component forms.
+                    requireComponents(components, 1, 4);
+                    return SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT + components - 1;
+                }
+                case INT -> {
+                    requireComponents(components, 1, 4);
+                    return 1 + components - 1;
+                }
+                case UINT -> {
+                    requireComponents(components, 1, 4);
+                    return 5 + components - 1;
+                }
+                case BYTE -> format = integerInput
+                        ? SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_BYTE2
+                        : SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_BYTE2_NORM;
+                case UBYTE -> format = integerInput
+                        ? SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE2
+                        : SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE2_NORM;
+                case SHORT -> format = integerInput
+                        ? SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_SHORT2
+                        : SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_SHORT2_NORM;
+                case USHORT -> format = integerInput
+                        ? SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_USHORT2
+                        : SdlNative.SDL_GPU_VERTEXELEMENTFORMAT_USHORT2_NORM;
+                default -> throw new IllegalStateException("unhandled type " + this);
+            }
+            // The 2- and 4-component pairs are adjacent; there is no 1- or
+            // 3-component form for the byte and short families.
+            requireComponents(components, 2, 4);
+            if (components == 3) {
+                throw new IllegalArgumentException(this + " has no 3-component SDL format"
+                        + " (only 2 or 4) — Minecraft's 3-byte NORMAL cannot be bound as-is");
+            }
+            return format + (components == 4 ? 1 : 0);
+        }
+
+        private void requireComponents(int components, int min, int max) {
+            if (components < min || components > max) {
+                throw new IllegalArgumentException(
+                        this + " needs " + min + " to " + max + " components, not " + components);
+            }
         }
     }
 
@@ -93,10 +112,10 @@ public final class SdlGpuVertexFormat {
      * One attribute of a packed vertex.
      *
      * @param attribute shader attribute name, e.g. {@code "UV0"}
-     * @param type      component type and normalisation
+     * @param type      how the components are stored
      * @param count     components
      */
-    public record Element(String attribute, ElementType type, int count) {
+    public record Element(String attribute, BufferType type, int count) {
 
         /** Bytes this element occupies in the buffer. */
         public int bytes() {
@@ -121,8 +140,13 @@ public final class SdlGpuVertexFormat {
         /**
          * Packs the given elements back to back.
          *
-         * @throws IllegalArgumentException if an attribute name repeats, or if an
-         *                                  element type has no matching SDL format
+         * <p>Element types are not validated here: whether an element needs an SDL
+         * format depends on whether the shader consumes it, and an element the
+         * shader drops (Minecraft's 3-byte normal in {@code core/block}) may have
+         * no SDL equivalent at all. {@link #toVertexInput} validates the ones it
+         * binds.
+         *
+         * @throws IllegalArgumentException if an attribute name repeats
          */
         public static Layout of(Element... elements) {
             List<Element> list = new ArrayList<>();
@@ -133,7 +157,6 @@ public final class SdlGpuVertexFormat {
                     throw new IllegalArgumentException(
                             "duplicate attribute " + element.attribute());
                 }
-                element.type().sdFormat(element.count());
                 list.add(element);
                 offsets.add(offset);
                 offset += element.bytes();
@@ -153,39 +176,66 @@ public final class SdlGpuVertexFormat {
         }
 
         /**
-         * Builds the pipeline's vertex input state, resolving each element to the
-         * location of the shader attribute with the same name.
+         * Builds the pipeline's vertex input state from the shader's reflection.
          *
-         * <p>Resolving by name rather than by position is deliberate: the shader's
-         * declaration order decides locations (see
-         * {@link dev.thermite.glsl.GlslPrep}), and the buffer's element order is a
-         * separate decision. Vanilla's formats happen to agree, which is exactly
-         * why a positional assumption would pass today and break later.
+         * <p>Each element is matched to the shader input of the same name, which
+         * gives its location and — the part that matters — whether the shader reads
+         * it as a float or an integer vector. A {@code SHORT} pair feeding
+         * {@code ivec2 UV2} must be bound un-normalised; the same bytes feeding
+         * {@code vec2} must be normalised.
          *
-         * @param shaderAttributes attribute names, index = location
-         * @throws IllegalStateException if the shader declares no attribute with one
-         *                               of these names
+         * <p>Elements the shader does not consume are skipped: their bytes still
+         * occupy the pitch (Minecraft's block format carries a 3-byte normal that
+         * {@code core/block} declares but never reads, and SDL has no 3-component
+         * byte format at all).
+         *
+         * @param inputs shader inputs, from {@code SdlShaderCross.reflect}
+         * @throws IllegalStateException if an element is unbound and the shader
+         *                               input it would feed cannot be found, or if
+         *                               the shader consumes an element the layout
+         *                               does not supply
          */
         public SdlGpuGraphicsPipeline.VertexInputDescription toVertexInput(
-                List<String> shaderAttributes) {
-            SdlGpuGraphicsPipeline.VertexAttribute[] attributes =
-                    new SdlGpuGraphicsPipeline.VertexAttribute[elements.size()];
+                List<SdlShaderCross.InputVar> inputs) {
+            List<SdlGpuGraphicsPipeline.VertexAttribute> attributes = new ArrayList<>();
             for (int i = 0; i < elements.size(); i++) {
                 Element element = elements.get(i);
-                int location = shaderAttributes.indexOf(element.attribute());
-                if (location < 0) {
-                    throw new IllegalStateException("vertex element " + element.attribute()
-                            + " has no matching shader attribute; the shader declares "
-                            + shaderAttributes);
+                SdlShaderCross.InputVar input = inputs.stream()
+                        .filter(candidate -> candidate.name().equals(element.attribute()))
+                        .findFirst()
+                        .orElse(null);
+                if (input == null) {
+                    // Unused by the shader: the bytes stay in the vertex, the
+                    // pipeline does not describe them.
+                    continue;
                 }
-                attributes[i] = new SdlGpuGraphicsPipeline.VertexAttribute(
-                        location, 0, element.type().sdFormat(element.count()), offsets.get(i));
+                if (input.vectorSize() != element.count()) {
+                    throw new IllegalStateException("shader input " + input.name() + " takes "
+                            + input.vectorSize() + " components but the vertex element supplies "
+                            + element.count());
+                }
+                // The shader's own type decides normalisation: `vec4 Color` wants
+                // a normalised UBYTE4, `ivec2 UV2` wants plain SHORT2.
+                boolean integerInput = input.vectorType() != SdlShaderCross.SHADERCROSS_IOVAR_TYPE_FLOAT32;
+                attributes.add(new SdlGpuGraphicsPipeline.VertexAttribute(
+                        input.location(), 0,
+                        element.type().sdFormat(element.count(), integerInput),
+                        offsets.get(i)));
+            }
+            for (SdlShaderCross.InputVar input : inputs) {
+                boolean supplied = elements.stream()
+                        .anyMatch(e -> e.attribute().equals(input.name()));
+                if (!supplied) {
+                    throw new IllegalStateException("shader input " + input.name()
+                            + " has no vertex element; the layout supplies "
+                            + elements.stream().map(Element::attribute).toList());
+                }
             }
             return new SdlGpuGraphicsPipeline.VertexInputDescription(
                     new SdlGpuGraphicsPipeline.VertexBufferDescription[] {
                             new SdlGpuGraphicsPipeline.VertexBufferDescription(
                                     0, pitch, SdlNative.SDL_GPU_VERTEXINPUTRATE_VERTEX, 0)},
-                    attributes);
+                    attributes.toArray(new SdlGpuGraphicsPipeline.VertexAttribute[0]));
         }
 
         /** Human-readable summary for log lines. */
@@ -201,12 +251,10 @@ public final class SdlGpuVertexFormat {
                     case FLOAT -> out.append("float");
                     case INT -> out.append("int");
                     case UINT -> out.append("uint");
-                    case BYTE_NORM -> out.append("byte");
-                    case UBYTE_NORM -> out.append("ubyte");
+                    case BYTE -> out.append("byte");
+                    case UBYTE -> out.append("ubyte");
                     case SHORT -> out.append("short");
                     case USHORT -> out.append("ushort");
-                    case SHORT_NORM -> out.append("shortN");
-                    case USHORT_NORM -> out.append("ushortN");
                 }
                 out.append(e.count());
             }

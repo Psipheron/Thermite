@@ -241,6 +241,35 @@ public final class SdlShaderCross {
     static MemorySegment compileGraphicsShader(SdlGpuDevice device, byte[] spirv,
                                                String entryPoint, int stage,
                                                Reflection reflection) throws Throwable {
+        return compileGraphicsShader(device, spirv, entryPoint, stage, reflection,
+                reflection.numUniformBuffers());
+    }
+
+    /**
+     * Compiles with an explicit uniform-buffer count.
+     *
+     * <p>The count must cover the <em>highest binding index</em> the generated MSL
+     * uses, which is not the number of buffers the shader reads: SPIRV-Cross drops
+     * declarations a stage never reads but keeps the binding numbers of the ones it
+     * does. {@code core/block}'s vertex stage declares {@code Fog} (binding 0),
+     * {@code DynamicTransforms} (1) and {@code Projection} (2), reads only the last
+     * two, and therefore produces MSL using {@code buffer(1)} and {@code buffer(2)}
+     * while {@link Reflection#numUniformBuffers()} reports 2. Creating the shader
+     * with 2 leaves the Metal backend binding slots 0 and 1 only, and the draw fails
+     * with {@code missing Buffer binding at index 2}. Passing the declared block
+     * count (3) binds all three slots; the unused one is harmless.
+     *
+     * @param uniformBufferCount slots to declare, at least
+     *                           {@code reflection.numUniformBuffers()}
+     */
+    static MemorySegment compileGraphicsShader(SdlGpuDevice device, byte[] spirv,
+                                               String entryPoint, int stage,
+                                               Reflection reflection, int uniformBufferCount)
+            throws Throwable {
+        if (uniformBufferCount < reflection.numUniformBuffers()) {
+            throw new IllegalArgumentException("uniformBufferCount " + uniformBufferCount
+                    + " is below the shader's used count " + reflection.numUniformBuffers());
+        }
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment bytecode = arena.allocate(spirv.length, 4);
             MemorySegment.copy(spirv, 0, bytecode, JAVA_BYTE, 0, spirv.length);
@@ -256,7 +285,7 @@ public final class SdlShaderCross {
             resourceInfo.set(JAVA_INT, 0, reflection.numSamplers());
             resourceInfo.set(JAVA_INT, 4, reflection.numStorageTextures());
             resourceInfo.set(JAVA_INT, 8, reflection.numStorageBuffers());
-            resourceInfo.set(JAVA_INT, 12, reflection.numUniformBuffers());
+            resourceInfo.set(JAVA_INT, 12, uniformBufferCount);
 
             MemorySegment shader = (MemorySegment) COMPILE_GRAPHICS_SHADER.invokeExact(
                     device.handle(), info, resourceInfo, 0);

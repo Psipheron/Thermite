@@ -42,6 +42,9 @@ What works today:
   a sampler, a 2×2 texture and Minecraft's packed 24-byte vertex layout
   (position, UV0, normalised `UBYTE4` colour), with the pixels checked for the
   packed colour, the UV orientation and the sampler's filter.
+- `./gradlew runVanillaBlockMesh` — draws indexed quads with `core/block` in
+  Minecraft's real 32-byte block vertex (normal dropped as unused, `UV2` as an
+  integer attribute, lightmap bound to the vertex stage), checking pixels.
 - `./gradlew runClient` — read-only capability probe: SDL3 loads, video
   initialises, the game's `NSWindow*` is reachable, a Metal device is created.
 - `./gradlew runClient -PthermiteDemoWindow` — opt-in: renders the cube into a
@@ -55,11 +58,12 @@ What works today:
 What does not work yet: **rendering the game with SDL_GPU.** The composite
 above is a diagnostic overlay, not a renderer — the game keeps drawing its own
 world with OpenGL and SDL_GPU only draws a cube over it. Vanilla's own shaders do
-now compile through the pipeline (`runVanillaShaderCensus`), two of them draw
-(`runVanillaProgram`, `runVanillaTexturedProgram`) and the packed vertex layout
-the game uses is translated by `MinecraftVertexFormats`. But nothing of the
-game's own frame is rendered: no geometry has been taken from the world, and no
-camera or per-draw state yet. Claiming Minecraft's
+now compile through the pipeline (`runVanillaShaderCensus`), three of them draw
+(`runVanillaProgram`, `runVanillaTexturedProgram`, `runVanillaBlockMesh`), and a
+mixin captures a real chunk-section mesh from the running game to check the
+vertex-format bridge against it (it decodes to plausible coordinates, colours and
+lightmap values). But that captured mesh is decoded, not drawn: there is no quad
+expansion, no game texture atlas and no camera yet. Claiming Minecraft's
 window directly is deliberately still not done: it would attach a
 `CAMetalLayer` to the view Minecraft draws into with an `NSOpenGLContext`,
 which would likely break the game's rendering for the rest of the session. The
@@ -71,9 +75,9 @@ because the frames are pipelined. SDL 3.4.14 has no API to hand a Metal texture
 to another API, so there is no cheaper handoff available — and none is needed to
 keep going. The transport is not the bottleneck; the missing renderer is.
 
-See `docs/sdlgpu-status.md` for what is proven and how, the seven conclusions that
-turned out to be wrong, and what is next (a real Minecraft mesh, the game's own
-matrices, and deciding where SDL_GPU output belongs in a frame).
+See `docs/sdlgpu-status.md` for what is proven and how, the eight conclusions that
+turned out to be wrong, and what is next (drawing the captured section mesh, then
+the game's own matrices, and deciding where SDL_GPU output belongs in a frame).
 
 ## Plan
 
@@ -127,7 +131,9 @@ SPIRV-Cross and parts of Iris we modify are LGPL).
   - GLSL preparation: `dev.thermite.glsl.GlslPrep` (Minecraft GLSL → what the
     pipeline accepts) and `MinecraftShaderCorpus` (reads the shader assets out of
     the client jar).
-  - Vertices: `SdlGpuVertexFormat` (packed layout → SDL vertex input state).
+  - Vertices: `SdlGpuVertexFormat` (packed layout → SDL vertex input state) and
+    `SpirvBindings` (renumbers descriptor bindings so a dropped block cannot leave
+    a Metal buffer slot unbound).
   - Scene: `SdlGpuCubeScene` (geometry + MSL + GLSL, no SDL types),
     `SdlGpuCubeRenderer` (resources + draw).
   - Entry points: `SdlGpuSmokeTest` (`runSmokeTest`),
@@ -136,14 +142,17 @@ SPIRV-Cross and parts of Iris we modify are LGPL).
     `SdlGpuGlslPipelineTest` (`runGlslPipeline`),
     `SdlGpuVanillaShaderCensus` (`runVanillaShaderCensus`),
     `SdlGpuVanillaProgramTest` (`runVanillaProgram`),
-    `SdlGpuVanillaTexturedProgramTest` (`runVanillaTexturedProgram`), plus two
-    leftover v9 bisecting tests (`runHardcodeTriangle`, `runClearOnly`).
+    `SdlGpuVanillaTexturedProgramTest` (`runVanillaTexturedProgram`),
+    `SdlGpuBlockMeshTest` (`runVanillaBlockMesh`), plus two leftover v9 bisecting
+    tests (`runHardcodeTriangle`, `runClearOnly`).
 - `src/client/java/dev/thermite/` — the mod, Minecraft-facing only.
   `ThermiteClient` (entrypoint), `SdlGpuDiagnostics` (read-only probe),
   `SdlGpuWindowDemo` (opt-in in-game render + pixel readback),
   `SdlGpuCompositeDemo` (opt-in Metal → GL composite with a framebuffer
   check), `MinecraftVertexFormats` (the game's vertex formats → backend
-  layouts, self-checked at startup).
+  layouts, self-checked at startup), `SectionMeshCapture` + the
+  `CompiledSectionMesh` mixin (reads one real section mesh and decodes it through
+  the bridge).
 - `tools/` — the FFI layout audit (`check-ffi.sh`, `probe.c`, `ffiprobe.py`,
   which also covers SDL_shadercross's structs when it is built) and
   `build-shadercross.sh`, which builds that library into `vendor/`.
@@ -166,6 +175,7 @@ under `reference/docs-bgfx-era/`.
 ./gradlew runVanillaShaderCensus         # every vanilla shader pair compiles
 ./gradlew runVanillaProgram              # draw with one; pixels checked
 ./gradlew runVanillaTexturedProgram      # textured, packed vertices; pixels checked
+./gradlew runVanillaBlockMesh            # block format, indexed quads, lightmap
 tools/build-shadercross.sh               # build SDL_shadercross (once, vendored)
 ./gradlew runClient                      # probe only; safe and read-only
 ./gradlew runClient -PthermiteDemoWindow # opt-in: SDL-owned window + pixel readback
