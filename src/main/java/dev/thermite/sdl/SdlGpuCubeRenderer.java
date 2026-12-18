@@ -49,29 +49,52 @@ public final class SdlGpuCubeRenderer implements AutoCloseable {
      * must match the swapchain's texture format — a mismatch makes Metal
      * reject the pipeline at draw time with no useful error.
      *
+     * <p>Shaders are the hand-written MSL from {@link SdlGpuCubeScene}. For the
+     * same cube driven by GLSL compiled at runtime, see
+     * {@link #createFromShaders(SdlGpuDevice, int, SdlGpuShader, SdlGpuShader)}.
+     *
      * <p>Failures at any step release whatever was already created, so a failed
      * call leaks nothing.
      */
     public static SdlGpuCubeRenderer create(SdlGpuDevice device, int colorFormat) throws Throwable {
-        SdlGpuShader vs = null;
-        SdlGpuShader fs = null;
+        SdlGpuShader vs = device.createShader(
+                SdlNative.SDL_GPU_SHADERFORMAT_MSL, SdlNative.SDL_GPU_SHADERSTAGE_VERTEX,
+                SdlGpuCubeScene.VERTEX_MSL, "vsMain",
+                /* numSamplers= */ 0,
+                /* numUniformBuffers= */ 1);   // MVP at [[buffer(0)]]
+        SdlGpuShader fs;
+        try {
+            fs = device.createShader(
+                    SdlNative.SDL_GPU_SHADERFORMAT_MSL, SdlNative.SDL_GPU_SHADERSTAGE_FRAGMENT,
+                    SdlGpuCubeScene.FRAGMENT_MSL, "fsMain",
+                    /* numSamplers= */ 1,
+                    /* numUniformBuffers= */ 0);   // sampler only, no uniforms
+        } catch (Throwable t) {
+            vs.close();
+            throw t;
+        }
+        // createFromShaders adopts both shaders and closes them if it fails.
+        return createFromShaders(device, colorFormat, vs, fs);
+    }
+
+    /**
+     * Builds the rest of the cube's resources and adopts {@code vs}/{@code fs},
+     * which must already be created for {@code colorFormat} — the shader
+     * pipeline's output, for instance. <b>Ownership transfers</b>: the renderer
+     * closes both shaders, so the caller must not.
+     *
+     * <p>Failures at any step release whatever was already created, including
+     * the adopted shaders, so a failed call leaks nothing.
+     */
+    public static SdlGpuCubeRenderer createFromShaders(SdlGpuDevice device, int colorFormat,
+                                                       SdlGpuShader vs, SdlGpuShader fs)
+            throws Throwable {
         SdlGpuGraphicsPipeline pipe = null;
         SdlGpuMesh m = null;
         SdlGpuTexture tex = null;
         SdlGpuSampler samp = null;
 
         try {
-            vs = device.createShader(
-                    SdlNative.SDL_GPU_SHADERFORMAT_MSL, SdlNative.SDL_GPU_SHADERSTAGE_VERTEX,
-                    SdlGpuCubeScene.VERTEX_MSL, "vsMain",
-                    /* numSamplers= */ 0,
-                    /* numUniformBuffers= */ 1);   // MVP at [[buffer(0)]]
-            fs = device.createShader(
-                    SdlNative.SDL_GPU_SHADERFORMAT_MSL, SdlNative.SDL_GPU_SHADERSTAGE_FRAGMENT,
-                    SdlGpuCubeScene.FRAGMENT_MSL, "fsMain",
-                    /* numSamplers= */ 1,
-                    /* numUniformBuffers= */ 0);   // sampler only, no uniforms
-
             pipe = device.createGraphicsPipeline(
                     SdlNative.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
                     colorFormat,

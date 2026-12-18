@@ -15,7 +15,7 @@ Two independent checks:
                        which is invisible to a sizeof comparison.
 
 Usage:
-    ffiprobe.py <java-src-marker> <probe-output.txt>
+    ffiprobe.py <probe-output.txt> <java-src>...
 
 The probe output is produced by compile-time C (see tools/probe.c); this
 script only parses it.
@@ -55,6 +55,12 @@ SIZEOF_CHECKS = {
     "SIZEOF_GPU_TEXTURE_TRANSFER_INFO": "SDL_GPUTextureTransferInfo",
     "SIZEOF_GPU_TEXTURE_REGION": "SDL_GPUTextureRegion",
     "SIZEOF_GPU_VIEWPORT": "SDL_GPUViewport",
+    # SDL_shadercross — only present when the vendored library is built; the
+    # probe says so with a NOHDR line and these are then skipped, not failed.
+    "SIZEOF_SHADERCROSS_SPIRV_INFO": "SDL_ShaderCross_SPIRV_Info",
+    "SIZEOF_SHADERCROSS_IO_VAR_METADATA": "SDL_ShaderCross_IOVarMetadata",
+    "SIZEOF_SHADERCROSS_RESOURCE_INFO": "SDL_ShaderCross_GraphicsShaderResourceInfo",
+    "SIZEOF_SHADERCROSS_GRAPHICS_SHADER_METADATA": "SDL_ShaderCross_GraphicsShaderMetadata",
 }
 
 
@@ -73,13 +79,13 @@ def parse_probe(path):
     return sizes, by_struct
 
 
-def check_sizes(sdl_native_path, c_sizes):
-    """Compares SdlNative's SIZEOF_GPU_* constants to C sizeof()."""
-    native = Path(sdl_native_path).read_text()
-    declared = {
-        m.group(1): int(m.group(2))
-        for m in re.finditer(r"(SIZEOF_GPU_\w+)\s*=\s*(\d+)L", native)
-    }
+def check_sizes(java_paths, c_sizes, have_shadercross=True):
+    """Compares the SIZEOF_* constants in the Java bindings to C sizeof()."""
+    declared = {}
+    for path in java_paths:
+        text = Path(path).read_text()
+        for m in re.finditer(r"(SIZEOF_(?:GPU|SHADERCROSS)_\w+)\s*=\s*(\d+)L", text):
+            declared[m.group(1)] = int(m.group(2))
     errors, warnings = [], []
     for const, struct in sorted(SIZEOF_CHECKS.items()):
         if const not in declared:
@@ -88,7 +94,11 @@ def check_sizes(sdl_native_path, c_sizes):
         java_size = declared[const]
         c_size = c_sizes.get(struct)
         if c_size is None:
-            errors.append(f"{const} -> {struct}: struct missing from C probe output")
+            if not have_shadercross and struct in SHADERCROSS_STRUCTS:
+                warnings.append(f"{const} -> {struct}: not checked "
+                                f"(SDL_shadercross headers absent)")
+            else:
+                errors.append(f"{const} -> {struct}: struct missing from C probe output")
             continue
         if java_size < c_size:
             errors.append(
@@ -100,7 +110,7 @@ def check_sizes(sdl_native_path, c_sizes):
                 f"(over-allocation: harmless but wasteful)")
     for const in sorted(declared):
         if const not in SIZEOF_CHECKS:
-            warnings.append(f"{const}: declared in SdlNative but has no C probe entry")
+            warnings.append(f"{const}: declared in the Java bindings but has no C probe entry")
     return errors, warnings
 
 
@@ -167,15 +177,42 @@ EXPECTED_OFFSETS = {
     "SDL_GPUVertexAttribute": {
         0: "location", 4: "buffer_slot", 8: "format", 12: "offset",
     },
+    # Written by SdlShaderCross.compileGraphicsShader / reflect.
+    "SDL_ShaderCross_SPIRV_Info": {
+        0: "bytecode", 8: "bytecode_size", 16: "entrypoint",
+        24: "shader_stage", 28: "props",
+    },
+    "SDL_ShaderCross_IOVarMetadata": {
+        0: "name", 8: "location", 12: "vector_type", 16: "vector_size",
+    },
+    "SDL_ShaderCross_GraphicsShaderResourceInfo": {
+        0: "num_samplers", 4: "num_storage_textures",
+        8: "num_storage_buffers", 12: "num_uniform_buffers",
+    },
+    "SDL_ShaderCross_GraphicsShaderMetadata": {
+        0: "resource_info", 16: "num_inputs", 24: "inputs",
+        32: "num_outputs", 40: "outputs",
+    },
+}
+
+# Structs that only exist when SDL_shadercross is vendored; skipped (with a
+# warning) when the probe reports no header, and checked when it does.
+SHADERCROSS_STRUCTS = {
+    "SDL_ShaderCross_SPIRV_Info",
+    "SDL_ShaderCross_IOVarMetadata",
+    "SDL_ShaderCross_GraphicsShaderResourceInfo",
+    "SDL_ShaderCross_GraphicsShaderMetadata",
 }
 
 
-def check_offsets(c_by_struct):
+def check_offsets(c_by_struct, have_shadercross=True):
     errors = []
     checked = 0
     for struct, expected in EXPECTED_OFFSETS.items():
         actual = c_by_struct.get(struct)
         if actual is None:
+            if not have_shadercross and struct in SHADERCROSS_STRUCTS:
+                continue
             errors.append(f"{struct}: missing from C probe output")
             continue
         for offset, field in sorted(expected.items()):
@@ -192,16 +229,18 @@ def check_offsets(c_by_struct):
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) < 3:
         sys.exit(__doc__)
-    sdl_native_path, probe_out = sys.argv[1], sys.argv[2]
+    probe_out, java_paths = sys.argv[1], sys.argv[2:]
 
+    probe_text = Path(probe_out).read_text()
+    have_shadercross = "NOHDR SDL_shadercross" not in probe_text
     c_sizes, c_by_struct = parse_probe(probe_out)
     print(f"Parsed {len(c_sizes)} structs and "
           f"{sum(len(v) for v in c_by_struct.values())} field offsets from C probe.")
 
-    size_errors, size_warnings = check_sizes(sdl_native_path, c_sizes)
-    offset_errors, offsets_checked = check_offsets(c_by_struct)
+    size_errors, size_warnings = check_sizes(java_paths, c_sizes, have_shadercross)
+    offset_errors, offsets_checked = check_offsets(c_by_struct, have_shadercross)
 
     for w in size_warnings:
         print(f"WARN  {w}")

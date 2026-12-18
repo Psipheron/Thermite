@@ -1,14 +1,12 @@
 package dev.thermite;
 
-import dev.thermite.sdl.SdlGpuCommandBuffer;
-import dev.thermite.sdl.SdlGpuCopyPass;
 import dev.thermite.sdl.SdlGpuCubeRenderer;
 import dev.thermite.sdl.SdlGpuCubeScene;
 import dev.thermite.sdl.SdlGpuDevice;
+import dev.thermite.sdl.SdlGpuOffscreenTarget;
+import dev.thermite.sdl.SdlGpuPixels;
 import dev.thermite.sdl.SdlGpuRenderPass;
 import dev.thermite.sdl.SdlGpuSwapchain;
-import dev.thermite.sdl.SdlGpuTexture;
-import dev.thermite.sdl.SdlGpuTransferBuffer;
 import dev.thermite.sdl.SdlGpuWindow;
 import dev.thermite.sdl.SdlNative;
 import org.slf4j.Logger;
@@ -22,11 +20,11 @@ import java.lang.foreign.ValueLayout;
  * inside the running game, then read the pixels back to prove they exist.
  *
  * <p>This is the step between "SDL_GPU can create a device in this process"
- * (which {@link SdlGpuDiagnostics} proves) and "SDL_GPU can draw into
- * Minecraft's window" (the eventual goal, and a dangerous one). The gap
- * between them is the whole swapchain path — claim, acquire, render, submit,
- * present — traversed here against a window SDL owns, so nothing of
- * Minecraft's is touched:
+ * (which {@link SdlGpuDiagnostics} proves) and "SDL_GPU output reaches the
+ * screen" (which {@link SdlGpuCompositeDemo} does, without touching a window of
+ * Minecraft's). The gap between them is the whole swapchain path — claim,
+ * acquire, render, submit, present — traversed here against a window SDL owns,
+ * so nothing of Minecraft's is touched:
  *
  * <ul>
  *   <li>No GLFW involvement, so no chance of a second {@code libglfw}.</li>
@@ -148,7 +146,7 @@ final class SdlGpuWindowDemo {
                 // The check that does not depend on anyone looking at the
                 // screen: render the same scene offscreen, read those pixels
                 // back, and assert they contain more than a flat fill.
-                int[] sampled = readbackOffscreen(device, colorFormat);
+                int[] sampled = readbackOffscreen(device);
                 if (sampled == null) {
                     log.warn("Thermite: window demo — {} frames presented, but pixel "
                             + "readback failed; rendering unproven", presented);
@@ -157,13 +155,14 @@ final class SdlGpuWindowDemo {
                 if (sampled.length < 2) {
                     log.warn("Thermite: window demo — {} frames presented but the "
                             + "readback is a single colour ({}); nothing was rasterized",
-                            presented, describe(sampled));
+                            presented, SdlGpuPixels.describe(sampled, 6));
                     return;
                 }
                 log.info("Thermite: window demo PASSED — {} frames presented, swapchain "
                         + "{}x{}, {} triangles, readback {} distinct colours ({})",
                         presented, swapchain.width(), swapchain.height(),
-                        renderer.triangleCount(), sampled.length, describe(sampled));
+                        renderer.triangleCount(), sampled.length,
+                        SdlGpuPixels.describe(sampled, 6));
             }
         }
     }
@@ -193,109 +192,35 @@ final class SdlGpuWindowDemo {
      * the CPU, returning the distinct colours found — or {@code null} if the
      * readback could not be performed.
      *
-     * <p><b>Why offscreen rather than the swapchain.</b> Downloading a
-     * swapchain image is unreliable: its usage flags are the platform's
-     * business, and the image we would read is whichever one the swapchain
-     * hands out next, not necessarily the frame we just drew. Rendering into a
-     * texture we created ourselves makes the readback deterministic — the
-     * pixels came from exactly this draw, into a texture we know the usage of.
+     * <p>Uses {@link SdlGpuOffscreenTarget}, the same readback path the in-game
+     * composite demo uses, so this check and that one cannot drift apart. The
+     * offscreen target asks for RGBA8 and hands back RGBA whatever the driver
+     * supports, so the colours here are the same bytes a consumer expecting
+     * RGBA would see.
      *
      * <p>A correctly rendered cube on a sky-blue background yields at least
      * three distinct colours (sky, white texel, red texel). A uniform result
      * means nothing was rasterized, which is a failure worth reporting rather
      * than papering over.
      */
-    private static int[] readbackOffscreen(SdlGpuDevice device, int colorFormat) {
-        int w = WIDTH;
-        int h = HEIGHT;
-        int bytes = w * h * 4;
-        try {
-            // COLOR_TARGET usage makes the texture legal as a render target;
-            // download only requires that the copy source is a real texture.
-            try (SdlGpuTexture target = device.createTexture(
-                        SdlNative.SDL_GPU_TEXTURETYPE_2D,
-                        colorFormat,
-                        SdlNative.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
-                        w, h,
-                        /* layerCountOrDepth= */ 1,
-                        /* numLevels= */ 1,
-                        SdlNative.SDL_GPU_SAMPLECOUNT_1);
-                 // The pipeline declares a depth target, so the pass must
-                 // supply one too — SDL3 debug validation checks the match.
-                 SdlGpuTexture depth = device.createTexture2DDepth(w, h);
-                 SdlGpuCubeRenderer renderer = SdlGpuCubeRenderer.create(device, colorFormat);
-                 SdlGpuTransferBuffer download = device.createTransferBuffer(
-                        SdlNative.SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, bytes)) {
-
-                SdlGpuCommandBuffer cmdbuf = device.acquireCommandBuffer();
-
-                SdlGpuRenderPass pass = cmdbuf.beginRenderPass(
-                        new SdlGpuRenderPass.ColorTargetInfo[] {
-                                SdlGpuRenderPass.ColorTargetInfo.forClear(
-                                        target.handle(),
-                                        SdlGpuCubeScene.CLEAR_R, SdlGpuCubeScene.CLEAR_G,
-                                        SdlGpuCubeScene.CLEAR_B, SdlGpuCubeScene.CLEAR_A)
-                        },
-                        SdlGpuRenderPass.DepthStencilTargetInfo.forClearDepth(depth.handle(), 1.0f));
-                renderer.drawIntoPass(pass, w, h, 0.0);
-                pass.end();
-
-                SdlGpuCopyPass copy = cmdbuf.beginCopyPass();
-                copy.downloadFromTexture(target, download, 0, 0, 0, w, h);
-                copy.end();
-
-                MemorySegment fence = cmdbuf.submitAndAcquireFence();
-                try {
-                    cmdbuf.waitForFence(fence);
-                    MemorySegment pixels = download.map(false);
-                    try {
-                        return distinctColours(pixels, bytes);
-                    } finally {
-                        download.unmap();
-                    }
-                } finally {
-                    SdlNative.SDL_ReleaseGPUFence.invokeExact(device.handle(), fence);
-                }
+    private static int[] readbackOffscreen(SdlGpuDevice device) {
+        try (SdlGpuOffscreenTarget target = SdlGpuOffscreenTarget.create(device, WIDTH, HEIGHT);
+             // The pipeline format must match the target's, and the renderer
+             // declares a depth target, which the target supplies.
+             SdlGpuCubeRenderer renderer = SdlGpuCubeRenderer.create(device, target.format())) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment pixels = arena.allocate(target.byteSize());
+                target.renderToRgba(
+                        new SdlGpuRenderPass.SdlFColor(
+                                SdlGpuCubeScene.CLEAR_R, SdlGpuCubeScene.CLEAR_G,
+                                SdlGpuCubeScene.CLEAR_B, SdlGpuCubeScene.CLEAR_A),
+                        (pass, w, h) -> renderer.drawIntoPass(pass, w, h, 0.0),
+                        pixels);
+                return SdlGpuPixels.distinctRgb(pixels, target.byteSize(), 4096);
             }
         } catch (Throwable t) {
             System.err.println("[WindowDemo] offscreen readback failed: " + t);
             return null;
         }
-    }
-
-    /**
-     * Counts distinct RGB triples in the downloaded buffer, ignoring alpha.
-     * Strides across the buffer rather than touching every pixel: enough to
-     * tell a real scene from a flat fill without sorting megabytes.
-     */
-    private static int[] distinctColours(MemorySegment pixels, int byteCount) {
-        java.util.LinkedHashSet<Integer> seen = new java.util.LinkedHashSet<>();
-        int stride = Math.max(4, (byteCount / 4096) & ~3);
-        for (int i = 0; i + 3 < byteCount; i += stride) {
-            int r = pixels.get(ValueLayout.JAVA_BYTE, i) & 0xff;
-            int g = pixels.get(ValueLayout.JAVA_BYTE, i + 1) & 0xff;
-            int b = pixels.get(ValueLayout.JAVA_BYTE, i + 2) & 0xff;
-            seen.add((r << 16) | (g << 8) | b);
-        }
-        int[] out = new int[seen.size()];
-        int n = 0;
-        for (int rgb : seen) {
-            out[n++] = rgb;
-        }
-        return out;
-    }
-
-    /** Renders the sampled colours as hex, for the log line. */
-    private static String describe(int[] colours) {
-        StringBuilder sb = new StringBuilder();
-        int limit = Math.min(colours.length, 6);
-        for (int i = 0; i < limit; i++) {
-            if (i > 0) sb.append(", ");
-            sb.append(String.format("#%06X", colours[i]));
-        }
-        if (colours.length > limit) {
-            sb.append(", …");
-        }
-        return sb.toString();
     }
 }

@@ -18,20 +18,45 @@ What works today:
 
 - `./gradlew runSmokeTest` — 800×600 GLFW window, rotating textured cube,
   600 frames. Standalone, no Minecraft.
+- `./gradlew runOffscreenReadback` — renders the cube into an offscreen Metal
+  texture with no window at all and asserts the downloaded pixels are the
+  scene's colours. The composite's data path, tested without Minecraft.
+- `./gradlew runOffscreenBenchmark` — times that path at 320×240, 720p and
+  1080p, split into submit / wait / copy, plus the pipelined variant. The
+  composite costs ~0.3 ms of render-thread time per frame at 1080p.
+- `./gradlew runGlslPipeline` — the shader pipeline: compiles the cube's GLSL
+  with shaderc to SPIR-V, reflects it, cross-compiles it with SDL_shadercross
+  to MSL, renders with it, and checks the result matches the hand-written MSL
+  shader. Needs `tools/build-shadercross.sh` run once.
 - `./gradlew runClient` — read-only capability probe: SDL3 loads, video
   initialises, the game's `NSWindow*` is reachable, a Metal device is created.
 - `./gradlew runClient -PthermiteDemoWindow` — opt-in: renders the cube into a
   window SDL owns and reads the pixels back to verify they are the expected
   scene colours.
+- `./gradlew runClient -PthermiteComposite` — opt-in: renders the cube
+  offscreen with Metal, downloads the pixels, and composites them into
+  Minecraft's own GL frame as a GUI overlay, then verifies the result by
+  grabbing the game's framebuffer and checking the overlay's rectangle.
 
-What does not work yet: **drawing into Minecraft's own window.** Claiming it
-would attach a `CAMetalLayer` to a view Minecraft draws into with an
-`NSOpenGLContext`, which would likely break the game's rendering for the rest
-of the session. Deciding how to cross that gap is the next task. The mod still
-renders nothing in-game; the game keeps using OpenGL.
+What does not work yet: **rendering the game with SDL_GPU.** The composite
+above is a diagnostic overlay, not a renderer — the game keeps drawing its own
+world with OpenGL and SDL_GPU only draws a cube over it. The shader pipeline is
+real, but it has only compiled the cube's own GLSL: vanilla's `#version 120`
+shaders still need the preparation pass described in `docs/sdlgpu-status.md`. Claiming Minecraft's
+window directly is deliberately still not done: it would attach a
+`CAMetalLayer` to the view Minecraft draws into with an `NSOpenGLContext`,
+which would likely break the game's rendering for the rest of the session. The
+composite sidesteps that entirely.
 
-See `docs/sdlgpu-status.md` for what is proven and how, the two conclusions
-that turned out to be wrong, and the options for the window conflict.
+The measurement that matters for what comes next: on unified memory the GPU →
+CPU → GPU round trip costs about a third of a millisecond per frame at 1080p,
+because the frames are pipelined. SDL 3.4.14 has no API to hand a Metal texture
+to another API, so there is no cheaper handoff available — and none is needed to
+keep going. The transport is not the bottleneck; the missing renderer is.
+
+See `docs/sdlgpu-status.md` for what is proven and how, the two conclusions that
+turned out to be wrong, and what is next (the shader pipeline, and deciding where
+SDL_GPU output belongs in a frame).
 
 ## Plan
 
@@ -73,14 +98,25 @@ SPIRV-Cross and parts of Iris we modify are LGPL).
   - Recording: `SdlGpuCommandBuffer`, `SdlGpuRenderPass`, `SdlGpuCopyPass`.
   - Building blocks: `SdlGpuMatrix`, `SdlGpuUpload`, `SdlGpuMesh`,
     `SdlGpuSwapchain`.
-  - Scene: `SdlGpuCubeScene` (geometry + MSL, no SDL types),
+  - Offscreen: `SdlGpuOffscreenTarget` (colour + depth + download, synchronous
+    or pipelined) and `SdlGpuPixels` (colour histograms).
+  - Shaders: `SdlShaderc` (GLSL → SPIR-V), `SdlShaderCross` (SPIR-V → MSL +
+    reflection → `SDL_GPUShader`), `SdlGpuShaderCompiler` (runs both).
+  - Scene: `SdlGpuCubeScene` (geometry + MSL + GLSL, no SDL types),
     `SdlGpuCubeRenderer` (resources + draw).
-  - Entry points: `SdlGpuSmokeTest` (`runSmokeTest`), plus two leftover v9
+  - Entry points: `SdlGpuSmokeTest` (`runSmokeTest`),
+    `SdlGpuOffscreenReadbackTest` (`runOffscreenReadback`),
+    `SdlGpuOffscreenBenchmark` (`runOffscreenBenchmark`),
+    `SdlGpuGlslPipelineTest` (`runGlslPipeline`), plus two leftover v9
     bisecting tests (`runHardcodeTriangle`, `runClearOnly`).
 - `src/client/java/dev/thermite/` — the mod, Minecraft-facing only.
   `ThermiteClient` (entrypoint), `SdlGpuDiagnostics` (read-only probe),
-  `SdlGpuWindowDemo` (opt-in in-game render + pixel readback).
-- `tools/` — the FFI layout audit (`check-ffi.sh`, `probe.c`, `ffiprobe.py`).
+  `SdlGpuWindowDemo` (opt-in in-game render + pixel readback),
+  `SdlGpuCompositeDemo` (opt-in Metal → GL composite with a framebuffer
+  check).
+- `tools/` — the FFI layout audit (`check-ffi.sh`, `probe.c`, `ffiprobe.py`,
+  which also covers SDL_shadercross's structs when it is built) and
+  `build-shadercross.sh`, which builds that library into `vendor/`.
 - `reference/` — the previous bgfx-era work. Read-only, not compiled.
 
 `docs/sdlgpu-status.md` records what is proven and what is next.
@@ -94,14 +130,21 @@ under `reference/docs-bgfx-era/`.
 ./gradlew build                          # compile both source sets, produce the jar
 ./gradlew runSmokeTest                   # 800x600 GLFW window, rotating textured
                                          # cube via Metal; exit 0 on success
+./gradlew runOffscreenReadback           # cube offscreen, no window; pixel check
+./gradlew runOffscreenBenchmark          # per-frame cost of render + readback
+./gradlew runGlslPipeline                # GLSL -> SPIR-V -> MSL, rendered
+tools/build-shadercross.sh               # build SDL_shadercross (once, vendored)
 ./gradlew runClient                      # probe only; safe and read-only
 ./gradlew runClient -PthermiteDemoWindow # opt-in: SDL-owned window + pixel readback
+./gradlew runClient -PthermiteComposite  # opt-in: composite Metal output into the
+                                         # game's GL frame (load a world)
 tools/check-ffi.sh                       # verify struct layouts vs SDL3 headers
 ```
 
 JDK 25 is required (the SDL_GPU path uses `java.lang.foreign`, final since
-JDK 22 / JEP 454, and `build.gradle` sets `release = 25`). Homebrew's `libSDL3`
-and `libglfw` are loaded from `/opt/homebrew/lib` at runtime — see the
+JDK 22 / JEP 454, and `build.gradle` sets `release = 25`). Homebrew's `libSDL3`,
+`libglfw` and `libshaderc_shared` are loaded from `/opt/homebrew/lib` at
+runtime, and SDL_shadercross from `vendor/sdl_shadercross/prefix/lib` — see the
 hardcoded-paths note in `NativeLibraries.java` until the production
 native-bundling work lands.
 

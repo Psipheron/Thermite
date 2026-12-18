@@ -5,6 +5,15 @@
 #include <stdio.h>
 #include <stddef.h>
 
+/* SDL_shadercross is optional: the shader pipeline's structs are only worth
+ * auditing when the vendored library (tools/build-shadercross.sh) is present. */
+#if defined(__has_include)
+#  if __has_include(<SDL3_shadercross/SDL_shadercross.h>)
+#    include <SDL3_shadercross/SDL_shadercross.h>
+#    define HAVE_SHADERCROSS 1
+#  endif
+#endif
+
 #define SZ(t) printf("SIZE %-46s %zu\n", #t, sizeof(t))
 
 /* Print one field offset, with the field type's size for cross-checking. */
@@ -223,5 +232,40 @@ int main(void) {
     OFF(SDL_GPUShaderCreateInfo, num_storage_buffers);
     OFF(SDL_GPUShaderCreateInfo, num_uniform_buffers);
     OFF(SDL_GPUShaderCreateInfo, props);
+
+#ifdef HAVE_SHADERCROSS
+    /* SdlShaderCross.java mirrors these four; see its class javadoc. */
+    printf("\n--- SDL_shadercross %d.%d.%d ---\n",
+           SDL_SHADERCROSS_MAJOR_VERSION, SDL_SHADERCROSS_MINOR_VERSION,
+           SDL_SHADERCROSS_MICRO_VERSION);
+    SZ(SDL_ShaderCross_SPIRV_Info);
+    SZ(SDL_ShaderCross_IOVarMetadata);
+    SZ(SDL_ShaderCross_GraphicsShaderResourceInfo);
+    SZ(SDL_ShaderCross_GraphicsShaderMetadata);
+
+    OFF(SDL_ShaderCross_SPIRV_Info, bytecode);
+    OFF(SDL_ShaderCross_SPIRV_Info, bytecode_size);
+    OFF(SDL_ShaderCross_SPIRV_Info, entrypoint);
+    OFF(SDL_ShaderCross_SPIRV_Info, shader_stage);
+    OFF(SDL_ShaderCross_SPIRV_Info, props);
+
+    OFF(SDL_ShaderCross_IOVarMetadata, name);
+    OFF(SDL_ShaderCross_IOVarMetadata, location);
+    OFF(SDL_ShaderCross_IOVarMetadata, vector_type);
+    OFF(SDL_ShaderCross_IOVarMetadata, vector_size);
+
+    OFF(SDL_ShaderCross_GraphicsShaderResourceInfo, num_samplers);
+    OFF(SDL_ShaderCross_GraphicsShaderResourceInfo, num_storage_textures);
+    OFF(SDL_ShaderCross_GraphicsShaderResourceInfo, num_storage_buffers);
+    OFF(SDL_ShaderCross_GraphicsShaderResourceInfo, num_uniform_buffers);
+
+    OFF(SDL_ShaderCross_GraphicsShaderMetadata, resource_info);
+    OFF(SDL_ShaderCross_GraphicsShaderMetadata, num_inputs);
+    OFF(SDL_ShaderCross_GraphicsShaderMetadata, inputs);
+    OFF(SDL_ShaderCross_GraphicsShaderMetadata, num_outputs);
+    OFF(SDL_ShaderCross_GraphicsShaderMetadata, outputs);
+#else
+    printf("NOHDR SDL_shadercross\n");
+#endif
     return 0;
 }

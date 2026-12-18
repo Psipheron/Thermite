@@ -2,6 +2,9 @@ package dev.thermite;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.minecraft.resources.Identifier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -38,6 +41,13 @@ import org.slf4j.LoggerFactory;
  * window SDL owns, since that touches none of Minecraft's state. That is
  * {@link SdlGpuWindowDemo}, which runs only when
  * {@code -Dthermite.demoWindow=true} is passed.
+ *
+ * <p>And what can be done without either window is to keep SDL_GPU off the
+ * window entirely: {@link SdlGpuCompositeDemo} renders offscreen and composites
+ * the pixels into the game's own GL frame through the GUI layer, which is the
+ * path this project is now on. It runs only when
+ * {@code -Dthermite.composite=true} is passed, and it checks its own result by
+ * reading the game's framebuffer back.
  *
  * <p><b>Why the probe runs on {@code CLIENT_STARTED}.</b>
  * {@code onInitializeClient} runs before {@code Minecraft.getWindow()} has been
@@ -78,5 +88,25 @@ public class ThermiteClient implements ClientModInitializer {
                         SdlGpuWindowDemo.ENABLE_PROPERTY);
             }
         });
+
+        // Opt-in, off by default: renders the cube into an offscreen Metal
+        // texture and composites the pixels into the game's own GL frame.
+        // Registered as a HUD element because the HUD is the one point in the
+        // frame where a mod is handed Minecraft's draw system with the GL
+        // context current, and because it starts only once a world is loaded.
+        if (SdlGpuCompositeDemo.enabled()) {
+            SdlGpuCompositeDemo demo = SdlGpuCompositeDemo.arm(LOGGER);
+            HudElementRegistry.addLast(
+                    Identifier.fromNamespaceAndPath(MOD_ID, "sdl_composite"),
+                    (graphics, tickCounter) -> demo.renderHud(graphics));
+            // The tick hook exists for one reason: a client tick runs before
+            // the frame's render, so the main render target still holds the
+            // previous frame — the only point at which a mod can read back a
+            // frame that includes its own HUD drawing.
+            ClientTickEvents.END_CLIENT_TICK.register(client -> demo.onClientTick());
+        } else {
+            LOGGER.debug("Thermite: composite demo disabled (pass -D{}=true to run it)",
+                    SdlGpuCompositeDemo.ENABLE_PROPERTY);
+        }
     }
 }

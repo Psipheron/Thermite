@@ -53,3 +53,7 @@ test-shaderpacks
 # what we need into src/iris/, then drop the vendor dir. Vendor is never
 # tracked; what we copy/modify is.
 vendor/iris/
+
+# SDL_shadercross, built by tools/build-shadercross.sh. The script is tracked,
+# the source tree and build output are not.
+vendor/sdl_shadercross/

@@ -2,6 +2,7 @@ package dev.thermite.sdl;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 
 import static dev.thermite.sdl.SdlNative.*;
 
@@ -195,6 +196,79 @@ public final class SdlGpuDevice implements AutoCloseable {
      */
     public int preferredDepthStencilFormat() {
         return preferredDepthStencilFormat;
+    }
+
+    /**
+     * Blocks until {@code fence} signals, i.e. until the GPU has finished the
+     * work submitted alongside it — {@code SDL_WaitForGPUFences} with a single
+     * fence.
+     *
+     * <p>Waiting is a device operation, not a command-buffer one, so it lives
+     * here: a caller that has already submitted its command buffer (and so may
+     * no longer touch it) still needs to wait, and a fence may be waited on
+     * from a different thread than the one that submitted.
+     *
+     * <p>Blocking stalls the calling thread, which on the render thread means
+     * stalling a frame. Prefer waiting for a <em>previous</em> frame's fence
+     * during the current one — that is what {@link SdlGpuOffscreenTarget} is
+     * built to allow.
+     *
+     * @param fence a fence from {@code SDL_SubmitGPUCommandBufferAndAcquireFence}
+     * @throws IllegalArgumentException if {@code fence} is null
+     * @throws IllegalStateException if the wait fails
+     */
+    public void waitForFence(MemorySegment fence) throws Throwable {
+        if (fence == null || fence.equals(MemorySegment.NULL)) {
+            throw new IllegalArgumentException("fence is null");
+        }
+        if (closed) {
+            throw new IllegalStateException("device is closed");
+        }
+        try (Arena tmp = Arena.ofConfined()) {
+            // SDL_WaitForGPUFences takes an array of fence pointers plus a
+            // "wait for all" flag; we wait on exactly one.
+            MemorySegment fenceArray = tmp.allocate(ValueLayout.ADDRESS);
+            fenceArray.set(ValueLayout.ADDRESS, 0, fence);
+            if (!(boolean) SDL_WaitForGPUFences.invokeExact(handle, true, fenceArray, 1)) {
+                throw SdlNative.fail("SDL_WaitForGPUFences", "num_fences=1");
+            }
+        }
+    }
+
+    /**
+     * Releases a fence acquired from
+     * {@code SDL_SubmitGPUCommandBufferAndAcquireFence}. Fences are GPU
+     * objects; leaking one leaks memory for the device's lifetime.
+     *
+     * @param fence the fence to release; null and NULL are ignored
+     */
+    public void releaseFence(MemorySegment fence) throws Throwable {
+        if (fence == null || fence.equals(MemorySegment.NULL)) return;
+        if (closed) return;
+        SDL_ReleaseGPUFence.invokeExact(handle, fence);
+    }
+
+    /**
+     * Asks the driver whether it supports a format for a texture type and
+     * usage combination — {@code SDL_GPUTextureSupportsFormat}.
+     *
+     * <p>The answer is a property of the device, not of SDL3 in general: for
+     * {@code DEPTH_STENCIL_TARGET} usage SDL3 guarantees "either, but not
+     * necessarily both" of D24_UNORM and D32_FLOAT, and colour formats are
+     * similarly driver-dependent. Callers that want a specific format (e.g.
+     * RGBA8, so readback bytes need no swizzle) should ask first rather than
+     * discover the mismatch when {@code SDL_CreateGPUTexture} fails.
+     *
+     * @param format one of the {@code SDL_GPU_TEXTUREFORMAT_*} constants
+     * @param type   one of the {@code SDL_GPU_TEXTURETYPE_*} constants
+     * @param usage  ORed combination of {@code SDL_GPU_TEXTUREUSAGE_*} flags
+     * @throws IllegalStateException if the device has been closed
+     */
+    public boolean supportsTextureFormat(int format, int type, int usage) throws Throwable {
+        if (closed) {
+            throw new IllegalStateException("device is closed");
+        }
+        return (boolean) SDL_GPUTextureSupportsFormat.invokeExact(handle, format, type, usage);
     }
 
     /**

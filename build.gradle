@@ -25,6 +25,12 @@ loom {
 			if (project.hasProperty('thermiteDemoWindow')) {
 				property 'thermite.demoWindow', 'true'
 			}
+			// Opt-in in-game experiment: render the cube offscreen and
+			// composite the pixels into the game's own GL frame. Enable with
+			//   ./gradlew runClient -PthermiteComposite
+			if (project.hasProperty('thermiteComposite')) {
+				property 'thermite.composite', 'true'
+			}
 		}
 	}
 }
@@ -104,6 +110,46 @@ tasks.register('runClearOnly', JavaExec) {
 	dependsOn 'compileJava'
 	classpath = sourceSets.main.runtimeClasspath
 	mainClass = 'dev.thermite.sdl.SdlGpuClearOnlyTest'
+	jvmArgs '-XstartOnFirstThread'
+}
+
+// Offscreen render + readback test. No window, no GLFW: renders the cube into
+// a colour target this process owns, downloads the pixels, and asserts they are
+// the scene's colours. This is the path that feeds Minecraft's GL frame, tested
+// on its own so a failure cannot be blamed on the host's window stack.
+tasks.register('runOffscreenReadback', JavaExec) {
+	group = 'thermite'
+	description = 'Render the cube offscreen (no window) and verify the readback pixels.'
+	dependsOn 'compileJava'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = 'dev.thermite.sdl.SdlGpuOffscreenReadbackTest'
+	// SDL's Cocoa video backend must run on the process's main thread, and
+	// initialising video is unavoidable even without a window (see the test).
+	jvmArgs '-XstartOnFirstThread'
+}
+
+// Measures the offscreen render + readback path at three resolutions, split into
+// submit / wait / copy, plus the pipelined variant. Numbers, not intuition: the
+// composite's viability as a per-frame path depends on the last column.
+tasks.register('runOffscreenBenchmark', JavaExec) {
+	group = 'thermite'
+	description = 'Time the offscreen render + readback path at several resolutions.'
+	dependsOn 'compileJava'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = 'dev.thermite.sdl.SdlGpuOffscreenBenchmark'
+	jvmArgs '-XstartOnFirstThread'
+}
+
+// Shader pipeline test: GLSL compiled at runtime by shaderc, cross-compiled to
+// the device's shader language by SDL_shadercross, then rendered and compared
+// against the hand-written MSL path. Needs both libraries: `brew install
+// shaderc` plus tools/build-shadercross.sh.
+tasks.register('runGlslPipeline', JavaExec) {
+	group = 'thermite'
+	description = 'Compile GLSL at runtime (shaderc + SDL_shadercross) and render with it.'
+	dependsOn 'compileJava'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = 'dev.thermite.sdl.SdlGpuGlslPipelineTest'
 	jvmArgs '-XstartOnFirstThread'
 }
 

@@ -278,26 +278,16 @@ public final class SdlGpuCommandBuffer {
      * work submitted alongside it.
      *
      * <p>Blocking the render thread stalls the frame, so this is only
-     * appropriate for diagnostic readback (the in-game window demo uses it to
-     * prove pixels really were written) and for the occasional screenshot —
-     * not for a steady-state render path.
+     * appropriate for diagnostic readback and for the occasional screenshot —
+     * not for a steady-state render path. Delegates to
+     * {@link SdlGpuDevice#waitForFence(MemorySegment)}, which can also be
+     * called without a live command buffer.
      *
      * @param fence the fence previously returned by {@link #submitAndAcquireFence()}
      * @throws IllegalStateException if the wait fails
      */
     public void waitForFence(MemorySegment fence) throws Throwable {
-        if (fence == null || fence.equals(MemorySegment.NULL)) {
-            throw new IllegalArgumentException("fence is null");
-        }
-        try (Arena tmp = Arena.ofConfined()) {
-            // SDL_WaitForGPUFences takes an array of fence pointers.
-            MemorySegment fenceArray = tmp.allocate(ValueLayout.ADDRESS);
-            fenceArray.set(ValueLayout.ADDRESS, 0, fence);
-            if (!(boolean) SDL_WaitForGPUFences.invokeExact(
-                    device.handle(), true, fenceArray, 1)) {
-                throw SdlNative.fail("SDL_WaitForGPUFences", "num_fences=1");
-            }
-        }
+        device.waitForFence(fence);
     }
 
     /**

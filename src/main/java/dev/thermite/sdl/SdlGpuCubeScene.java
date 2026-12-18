@@ -133,6 +133,45 @@ public final class SdlGpuCubeScene {
           + "  return tex.sample(s, in.uv);\n"
           + "}\n";
 
+    /**
+     * GLSL twin of {@link #VERTEX_MSL}: the same transform, written in the
+     * language Minecraft's shaders are written in.
+     *
+     * <p>Compiled at runtime by {@link SdlGpuShaderCompiler} — shaderc to
+     * SPIR-V, SDL_shadercross to the device's shader language — so this text
+     * never reaches SDL_GPU directly. Deliberately minimal GLSL 450: an
+     * explicit {@code layout(location = N)} per attribute (which shaderc's
+     * auto-mapping would otherwise be free to renumber) and the descriptor
+     * sets SDL_GPU requires — set 1 for the uniform buffer, set 2 for the
+     * sampler, which land at MSL {@code buffer(0)} and {@code texture(0)}
+     * respectively. Vanilla Minecraft GLSL names neither, which is exactly why
+     * a preparation pass will have to add them.
+     *
+     * <p>If this and {@link #VERTEX_MSL} ever disagree the two paths render
+     * different pictures, which is why {@code SdlGpuGlslPipelineTest} renders
+     * through both and compares the pixels.
+     */
+    public static final String VERTEX_GLSL =
+            "#version 450 core\n"
+          + "layout(location = 0) in vec3 a_position;\n"
+          + "layout(location = 1) in vec2 a_uv;\n"
+          + "layout(location = 0) out vec2 v_uv;\n"
+          + "layout(set = 1, binding = 0) uniform Mvp { mat4 mvp; };\n"
+          + "void main() {\n"
+          + "  gl_Position = mvp * vec4(a_position, 1.0);\n"
+          + "  v_uv = a_uv;\n"
+          + "}\n";
+
+    /** GLSL twin of {@link #FRAGMENT_MSL}: sample the checkerboard at the forwarded UV. */
+    public static final String FRAGMENT_GLSL =
+            "#version 450 core\n"
+          + "layout(location = 0) in vec2 v_uv;\n"
+          + "layout(location = 0) out vec4 fragColor;\n"
+          + "layout(set = 2, binding = 0) uniform sampler2D u_texture;\n"
+          + "void main() {\n"
+          + "  fragColor = texture(u_texture, v_uv);\n"
+          + "}\n";
+
     /** Vertex-input description matching {@link #VERTICES}. */
     public static SdlGpuGraphicsPipeline.VertexInputDescription vertexInputDescription() {
         return SdlGpuMesh.vertexInputDescription();

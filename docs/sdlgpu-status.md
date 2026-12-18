@@ -1,9 +1,9 @@
 # SDL_GPU status: what works, what is proven, and what is next
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
-the one decision that blocks the next step. Written so the next session starts
-from evidence rather than re-deriving it — including two conclusions that were
-wrong and are recorded precisely so they are not repeated.
+what the next step is. Written so the next session starts from evidence rather
+than re-deriving it — including three conclusions that were wrong and are
+recorded precisely so they are not repeated.
 
 ## What is built
 
@@ -25,6 +25,14 @@ The backend, bottom up:
 - Recording wrappers: `SdlGpuCommandBuffer`, `SdlGpuRenderPass`, `SdlGpuCopyPass`.
 - Abstractions extracted from the smoke test: `SdlGpuMatrix`, `SdlGpuUpload`,
   `SdlGpuMesh`, `SdlGpuSwapchain`.
+- Offscreen path: `SdlGpuOffscreenTarget` (colour target + depth + download
+  buffer, renders a scene and returns tightly packed RGBA8 to caller memory,
+  picking `R8G8B8A8_UNORM` over the swapchain's BGRA when the driver supports
+  it) and `SdlGpuPixels` (colour histograms, whole-image or rectangle).
+- Shader pipeline: `SdlShaderc` (FFM bindings to shaderc's C API, GLSL →
+  SPIR-V), `SdlShaderCross` (FFM bindings to SDL_shadercross, SPIR-V → MSL and
+  reflection → `SDL_GPUShader`), and `SdlGpuShaderCompiler` (runs both, in
+  order, and wraps the result as an `SdlGpuShader`).
 - Scene: `SdlGpuCubeScene` (geometry + MSL source, no SDL types) and
   `SdlGpuCubeRenderer` (owns GPU resources, draws one frame into a swapchain
   frame or a caller-supplied pass).
@@ -48,8 +56,12 @@ frames via Metal. Confirmed visually as well as by exit code.
 `SdlNative.java`. Current result:
 
 ```
-PASS: 25 sizeof + 106 offset checks match (0 warning(s))
+PASS: 29 sizeof + 124 offset checks match (0 warning(s))
 ```
+
+The four extra structs are SDL_shadercross's: the tool adds them only when the
+vendored library's headers are present, and reports them as skipped otherwise,
+so the check stays honest about what it did not look at.
 
 Under-allocation is an error; over-allocation is a warning. The checker was
 sabotage-tested (lowering a `SIZEOF_*` produced `UNDER-ALLOCATION`; permuting
@@ -67,8 +79,8 @@ Thermite: probe PASSED — SDL_GPU can see the game window and create a Metal de
 ```
 
 This proves library load, `SDL_Init(VIDEO)`, window-handle conversion, and
-device creation. It deliberately does **not** claim the window (see "blocked
-on" below).
+device creation. It deliberately does **not** claim the window (see "Why we are
+not claiming Minecraft's window" below).
 
 **4. The full swapchain path runs in-process, and pixels are correct.**
 `./gradlew runClient -PthermiteDemoWindow` renders into a window SDL allocates
@@ -78,14 +90,18 @@ itself, then reads the result back:
 Thermite: window demo — device=metal swapchainFormat=12 drawable=1280x960
 Thermite: window demo — presented 60 of 60 frames
 Thermite: window demo PASSED — 60 frames presented, swapchain 1280x960,
-          12 triangles, readback 3 distinct colours (#E59966, #FFFFFF, #1010E0)
+          12 triangles, readback 3 distinct colours (#6699E5, #FFFFFF, #E01010)
 ```
 
-Those three colours decode (as BGRA bytes) to exactly the three scene inputs:
-`#E59966` → RGB(102,153,230) = the sky-blue clear `(0.4, 0.6, 0.9)`;
-`#FFFFFF` = the white checkerboard texel; `#1010E0` → RGB(224,16,16) = the red
-checkerboard texel. So the cube genuinely rasterized — background plus both
-sampled texture colours.
+Those are exactly the three scene inputs, in RGBA order: `#6699E5` =
+RGB(102,153,229) = the sky-blue clear `(0.4, 0.6, 0.9)`; `#FFFFFF` = the white
+checkerboard texel; `#E01010` = RGB(224,16,16) = the red checkerboard texel. So
+the cube genuinely rasterized — background plus both sampled texture colours.
+
+(The earlier run of this demo printed the same pixels as `#E59966, #1010E0`,
+because the readback used the swapchain's BGRA format and the bytes were read as
+RGBA. `SdlGpuOffscreenTarget` now asks for `R8G8B8A8_UNORM` and hands back RGBA
+whatever the driver supports, so the numbers line up with the inputs.)
 
 The readback renders into an offscreen `COLOR_TARGET` texture rather than the
 swapchain, because the swapchain image you would get is whichever one is handed
@@ -96,16 +112,188 @@ out next, not necessarily the frame just drawn.
 `libSDL3`. The log contains zero `objc[` duplicate-class warnings, and after the
 demo Minecraft keeps rendering the world with no GL errors.
 
-**What none of this proves.** That the SDL-owned demo window is *visible*. The
-readback proves correct pixels were produced; `SDL_ShowWindow` gives the window
-a chance to appear, but no one has confirmed the cube on a screen for the
-in-game demo (unlike the smoke test, which was eyeballed). Treat visibility of
-the in-game window as unverified.
+**What none of this proves on its own.** That the SDL-owned demo window is
+*visible*. The readback proves correct pixels were produced; `SDL_ShowWindow`
+gives the window a chance to appear, but no one has confirmed the cube on a
+screen for the in-game demo (unlike the smoke test, which was eyeballed). Treat
+visibility of the in-game window as unverified. The composite path below does
+not have this gap, because visibility there is read back out of the game's own
+framebuffer.
 
-## Two things we got wrong
+**6. SDL_GPU output reaches the screen inside Minecraft's frame.**
+`./gradlew runClient -PthermiteComposite --args="--quickPlaySingleplayer <world>"`
+renders the cube into an offscreen Metal texture, downloads it, uploads it to a
+GL texture and blits it into the GUI layer. This is option 1 from "Why we are
+not claiming Minecraft's window" below, and it is now the supported path. The
+log:
 
-Both are recorded because each was a plausible-looking result that was not
-evidence.
+```
+Thermite: composite demo — device=metal offscreen=R8G8B8A8_UNORM 320x240 x2 targets,
+          texture=thermite:sdl_composite
+Thermite: composite demo — grabbed frame 1708x960 (gui scale 4),
+          overlay rect 1280x960 at 212,32, 3 colours (#6699E5, #FFFFFF, #E01010),
+          sky=true red=true
+Thermite: composite demo — grabbed frame written to .../run/thermite-composite.png
+Thermite: composite demo PASSED — 60 rendered + composited frames, 120 held
+          without SDL work, SDL readback 3 colours (#6699E5, #E01010, #FFFFFF),
+          grabbed frame confirmed the overlay at 212,32,1280x960 (3 colours),
+          GL error 0, 60 HUD frames rendered after the device was destroyed
+Thermite: composite demo — CPU cost on the render thread: submit 0.319 ms,
+          drain 0.098 ms per frame (60 frames drained, 307200 bytes each)
+```
+
+Three separate checks make that a pass, and each can fail for the reason under
+test:
+
+- **The SDL readback** holds the scene's three colours, so a blank or flat
+  Metal frame cannot pass.
+- **The game's framebuffer** is grabbed mid-run, and the rectangle the overlay
+  was drawn into is checked for the sky-blue clear and the red checkerboard
+  texel. A composite that never reached the screen would leave the world (or
+  nothing) in that rectangle and fail. The grab is written to
+  `run/thermite-composite.png`; the frame that was checked, and the check
+  passed on, is a night-time world with the sky-blue cube overlay composited
+  into it.
+- **Liveness**: `glGetError` is drained before, during and after the run and
+  reports 0, and the HUD keeps rendering for 60 frames after the SDL device is
+  destroyed. If drawing our texture broke the game's GL state, either number
+  would say so.
+
+Three implementation details carry the checks. The grab is taken from a client
+tick, not from the HUD callback, because a tick runs *before* the frame's
+render — so the main render target still holds the previous frame, complete
+with its GUI pass, which is the only moment a mod can read back a frame
+containing its own HUD drawing. `SdlGpuOffscreenTarget` renders into
+`R8G8B8A8_UNORM` where the driver supports it, so the download needs no swizzle
+before it is handed to `NativeImage`. And the frames are pipelined: each frame
+submits its Metal work and returns, then drains the *previous* frame's download
+at the start of the next, so the fence wait is off the critical path. That needs
+two targets, because a target's download buffer is in flight until its fence
+signals. The in-game numbers above (0.42 ms of render-thread work per frame at
+320×240) are the payoff; the next section measures the same thing at full
+resolution.
+
+**7. The CPU round trip costs far less than expected.** `./gradlew
+runOffscreenBenchmark` renders and reads back 60 frames at three resolutions,
+split into the three costs that matter, then repeats the run with one frame in
+flight:
+
+```
+[Benchmark] driver=metal
+size           submit  wait+map      copy  sync total    pipelined
+320x240         0.163     0.244     0.009       0.416        0.215
+1280x720        0.121     0.301     0.089       0.511        0.243
+1920x1080       0.183     0.423     0.223       0.829        0.298
+```
+
+All times in milliseconds per frame. The last column is the composite's actual
+per-frame cost, because that is how it runs: submit, then drain the previous
+frame. **0.3 ms at 1080p, against a 16.7 ms frame budget.** A second run
+reproduced this table within a few percent (0.209 / 0.228 / 0.313 pipelined).
+
+This was worth measuring because the assumption going in was the opposite — that
+a GPU → CPU → GPU copy per frame would rule the composite path out and force a
+shared-texture solution first. On unified memory it costs a third of a
+millisecond. The transport is not the problem; the missing renderer is.
+
+Two caveats, both visible in the table. The scene is a 12-triangle cube, so the
+`wait+map` column is mostly the readback blit rather than real rendering — a
+heavier scene raises GPU time, which pipelining hides as long as it stays under
+one host frame. And `copy` scales with resolution (0.22 ms at 1080p) because it
+is a memcpy into the `NativeImage` that `DynamicTexture.upload()` reads; that
+copy could be dropped by uploading straight from the mapped readback buffer with
+`CommandEncoder.writeToTexture(GpuTexture, ByteBuffer, …)`, which is worth doing
+only if the composite ever runs at full resolution.
+
+**8. SDL 3.4.14 cannot share a texture with GL, so there is nothing to fix
+there yet.** Sharing the Metal texture directly — the "stop the CPU round trip"
+step this document used to recommend first — is not possible with the installed
+SDL: `SDL_gpu.h` exposes no way to import or export a native texture handle.
+The only creation properties are D3D12 clear values and a debug name
+(`SDL_PROP_GPU_TEXTURE_CREATE_D3D12_CLEAR_*`, `…_NAME_STRING`), and there is no
+occurrence of "external" anywhere in the header. A GPU-side handoff needs either
+upstream SDL support for external/imported textures, or bypassing SDL for
+presentation. Given claim 7, neither is urgent.
+
+**9. The offscreen path works with no window at all.**
+`./gradlew runOffscreenReadback` renders one frame into a colour target this
+process owns and asserts the readback is not a flat fill and contains the sky
+clear colour:
+
+```
+[Offscreen] device=metal targetFormat=R8G8B8A8_UNORM size=320x240
+[Offscreen] 3 distinct colours: #6699E5, #E01010, #FFFFFF
+[Offscreen] PASSED — 12 triangles rendered offscreen at 320x240,
+            pixels read back as RGBA8
+```
+
+This is the composite's data path tested without Minecraft in the way, so a
+failure cannot be blamed on the game. It needs `SDL_INIT_VIDEO` (the Metal
+driver is reached through the video subsystem) and `-XstartOnFirstThread`, but
+it never creates a window.
+
+**10. The shader pipeline compiles GLSL at runtime and draws with it.**
+`./gradlew runGlslPipeline` takes the cube's GLSL, compiles it with shaderc to
+SPIR-V, reflects the SPIR-V, cross-compiles it with SDL_shadercross to MSL, and
+renders:
+
+```
+[Glsl] driver=metal targetFormat=R8G8B8A8_UNORM
+[Glsl] vertex: 1352 bytes SPIR-V, 1 uniform buffer(s), 0 sampler(s),
+               inputs [a_position@0 = 3 component(s) type 10,
+                       a_uv@1 = 2 component(s) type 10]
+[Glsl] fragment: 632 bytes SPIR-V, 0 uniform buffer(s), 1 sampler(s)
+[Glsl] generated MSL written to build/shadercross/cube.vert.metal and cube.frag.metal
+[Glsl] GLSL -> SPIR-V -> MSL render: 3 colours (#6699E5, #E01010, #FFFFFF)
+[Glsl] hand-written MSL render:     3 colours (#6699E5, #E01010, #FFFFFF)
+[Glsl] PASSED — GLSL -> SPIR-V -> MSL renders the same 3 colours as the checked-in MSL
+```
+
+Two assertions, both able to fail for the reason under test:
+
+- **The pixels match the hand-written MSL path.** A shader that compiles but
+  binds the wrong attributes, or drops the uniform, produces a blank or mangled
+  frame and no error at all. Rendering the same cube through both shaders and
+  requiring the same colour set is what catches that.
+- **The reflection matches the mesh.** The vertex shader must declare exactly one
+  uniform buffer (the pushed MVP) and the two inputs `SdlGpuMesh` supplies: a
+  `float3` at location 0 and a `float2` at location 1. The fragment shader must
+  declare one sampler and no uniform buffers.
+
+The generated MSL is dropped in `build/shadercross/` because no error message
+replaces reading it. It is structurally what the hand-written MSL says: entry
+point `main0`, `constant Mvp& [[buffer(0)]]`, `texture2d<float> [[texture(0)]]`,
+`sampler [[sampler(0)]]`.
+
+**The thing that had to be discovered: descriptor sets.** The first attempt
+compiled GLSL with OpenGL semantics — the settings the bgfx-era prewarm
+pipeline used — and SDL_shadercross rejected the result:
+
+```
+Descriptor set index for graphics uniform buffer must be 1 or 3!
+```
+
+SDL_shadercross requires every resource in the SPIR-V to carry a descriptor set
+decoration, and SDL_GPU reserves the numbers: uniform buffers in set 1 (or 3),
+textures and samplers in set 2 (or 0). OpenGL semantics emit no descriptor sets,
+so everything lands in set 0 and the cross-compile fails. The fix is Vulkan 1.0
+semantics plus GLSL that spells its bindings out:
+
+```glsl
+layout(set = 1, binding = 0) uniform Mvp { mat4 mvp; };    // MSL buffer(0)
+layout(set = 2, binding = 0) uniform sampler2D u_texture;  // MSL texture(0)/sampler(0)
+```
+
+This matters beyond the cube: vanilla Minecraft GLSL has no descriptor sets
+either, so the preparation pass the README plans — `#version` bump, loose
+uniforms into a UBO, explicit bindings — now also has to assign these sets. That
+is a requirement discovered by the pipeline, not a style choice.
+
+## Things we got wrong
+
+Each is recorded because it was a plausible-looking result that was not
+evidence — or, in the last case, a plausible-looking setting that was plainly
+wrong.
 
 **GLFW symbol detection via `loaderLookup` does not work.** The first design put
 GLFW handles alongside SDL's and tried to detect Minecraft by asking whether
@@ -116,6 +304,20 @@ second `libglfw`, and produced duplicate Objective-C class warnings for
 `GLFWHelper`, `GLFWApplicationDelegate`, `GLFWWindowDelegate`, `GLFWContentView`
 and `GLFWWindow`. The fix was structural — move the handles into `SdlGlfw`,
 which only the standalone tests reference — rather than a better runtime probe.
+
+**OpenGL semantics for shaderc were the wrong target for SDL_GPU.** The
+bgfx-era pipeline compiled GLSL with OpenGL semantics because bgfx's Metal
+backend does its own binding remapping and never looks at descriptor sets.
+
+SDL_GPU's does not: SDL_shadercross demands a descriptor set decoration on every
+resource and reserves the numbers (uniform buffers in set 1 or 3, textures and
+samplers in set 2 or 0). Under OpenGL semantics nothing carries a set, so the
+first cross-compile to MSL fails with `Descriptor set index for graphics uniform
+buffer must be 1 or 3!`. The fix is Vulkan 1.0 semantics and GLSL that declares
+`layout(set = …, binding = …)`. The lesson generalises: the prewarm-era code is
+a good reference for GLSL *normalisation* and a misleading one for compile
+*settings*, because those settings belong to the consumer, and the consumer
+changed.
 
 **"presented N of N frames" is not evidence of anything visible.** An earlier
 version of the in-game demo logged `PASSED — presented 120 of 120 frames` and
@@ -128,10 +330,10 @@ run lasted about a second before `try`-with-resources destroyed it. The lesson
 is now encoded as a rule: **a pass criterion must be something that can
 plausibly fail for the reason under test.** Hence the pixel readback above.
 
-## Blocked on: Minecraft's own window
+## Why we are not claiming Minecraft's window
 
-Everything up to "draw into a window we own" works. Drawing into *Minecraft's*
-window is the next step and cannot be done the obvious way.
+Drawing into Minecraft's own window directly is still the obvious-looking path
+and still the wrong first one.
 
 `SDL_ClaimWindowForGPUDevice` → `METAL_INTERNAL_CreateSwapchain` →
 `SDL_Metal_CreateView`, which allocates an `SDL3_cocoametalview` with
@@ -152,37 +354,96 @@ hijack GLFW's event handling. `Cocoa_RegisterApp` only calls `setDelegate:` if
 `NSApp` has none, and `s_bShouldHandleEventsInSDLApplication` stays false when
 `NSApp` is already non-nil.
 
-The open question is a strategy, not a flag. The realistic shapes:
+So the strategy is not "find the flag that makes claiming safe". The three
+realistic shapes, and where each stands now:
 
-1. **Render offscreen, composite into Minecraft's GL frame.** Draw the scene
-   into a Metal texture, read it back or share it, and blit it with
-   Minecraft's existing GL path. Avoids touching the content view's layer
-   entirely. Costs a full-frame copy per frame, but is reversible and does not
-   risk the game's rendering.
+1. **Render offscreen, composite into Minecraft's GL frame — done.** Working,
+   with the on-screen check described in claim 6. Reversible: no claim, no
+   layer, no risk to the game's rendering.
 2. **Present to a child window / overlay** owned by SDL, positioned over
    Minecraft's content view. Side-steps the layer conflict because the Metal
-   layer lives on a separate `NSWindow`.
+   layer lives on a separate `NSWindow`. Still unbuilt. It would remove the
+   readback entirely, but claim 7 puts an upper bound on what that saves:
+   ~0.3 ms per frame at 1080p.
 3. **Replace GL wholesale** for the whole frame. Correct long-term, far larger
-   than a probe, and requires owning the display loop.
+   than a probe, and requires owning the display loop. Not started.
 
-Option 1 is the smallest reversible experiment and is the recommended next
-move. Whichever is chosen, the acceptance criterion should be a pixel readback
-plus an "Minecraft still renders" check, not a frame count.
+## What is next
+
+The composite proves the boundary; it is not the renderer. Claim 7 reordered this
+list: transport is cheap, so the work that matters is what gets rendered and
+where it is drawn, not how the pixels cross to GL.
+
+- **Normalise vanilla GLSL.** The pipeline works, but only on GLSL written for
+  it: `#version 450`, explicit `layout(location)`, and the descriptor sets SDL_GPU
+  requires. Vanilla's shaders are `#version 120` with loose uniforms, no
+  descriptor sets and no attribute locations. The preparation pass the README
+  plans (`GlslPrep`, from the bgfx era, which is still the right reference for
+  this part) needs to add the sets as well as the bindings — see claim 10.
+  Shader defines come back with it, which is why the pipeline's `define()` was
+  removed rather than left unused.
+- **Feed it the real scene.** Once vanilla GLSL goes through, the next question
+  is what geometry to draw with it: the same block-mesh work described in the
+  integration path, or a first pass that renders vanilla's own terrain programs
+  against a copied camera.
+- **Make the composite a real render target.** Today the overlay is a GUI blit
+  in a diagnostic window. The next question is where SDL_GPU output belongs in a
+  frame: over the world, instead of the world, or as a post process. That decides
+  whether the integration point is a HUD element, a world-render hook, or a
+  replacement for `GameRenderer`'s pass.
+- **Drop the intermediate copy if resolution grows.** The readback lands in a
+  `NativeImage` that `DynamicTexture.upload()` then reads. Uploading straight
+  from the mapped readback buffer
+  (`CommandEncoder.writeToTexture(GpuTexture, ByteBuffer, …)`) removes that
+  memcpy — 0.22 ms per frame at 1080p, noise at 320×240, which is why it is not
+  done yet.
+- **GPU-side handoff, only if SDL grows it.** Sharing the Metal texture with GL
+  needs external-texture support that SDL 3.4.14 does not have (claim 8). Worth
+  revisiting when the SDL version is bumped or the project vendors SDL, not
+  before.
+- **Decide on `SDL_ClaimWindowForGPUDevice` for the long term.** If the
+  wholesale replacement in shape 3 happens, the claim becomes safe by
+  construction, because Minecraft's GL context is gone. That is a reason to
+  defer it, not to test it.
 
 ## Other known gaps
 
 - **`fabric.mod.json` declares `"java": ">=21"` but the build targets release
   25** (`build.gradle`), so the classes are version 69 and will not load on 21.
   The metadata is wrong, not the build. Fix when packaging.
-- **Native libraries are loaded from hardcoded Homebrew paths**
-  (`/opt/homebrew/lib/libSDL3.dylib`, and GLFW the same). Fine for a dev
-  machine; the mod needs bundled natives before it can ship.
-- **The demo is gated off by default** (`-PthermiteDemoWindow`) because it
-  occupies the client thread for a couple of seconds including a blocking GPU
-  fence wait for the readback. Not acceptable for normal play.
-- **The demo's `SDL_ShowWindow` path is unverified visually.** See above.
+- **Native libraries are loaded from hardcoded paths** (`/opt/homebrew/lib`
+  for SDL3, GLFW and shaderc; `vendor/sdl_shadercross/prefix/lib` for
+  SDL_shadercross, which `tools/build-shadercross.sh` builds because it has no
+  Homebrew formula and no release binaries). Fine for a dev machine; the mod
+  needs bundled natives before it can ship.
+- **The shader pipeline has never seen a vanilla shader.** It compiles the
+  cube's GLSL, which was written for it. Vanilla GLSL needs the preparation pass
+  above; nothing here has tried `terrain.vsh` yet.
+- **SPIR-V is compiled without optimisation and never cached.** Every shader
+  costs a shaderc + SPIRV-Cross pass at startup. The prewarm cache from the
+  bgfx era is where that goes next, keyed on (asset, stage, defines, backend).
+- **SDL_shadercross emits MSL 1.2.0 by default** (its documented default), which
+  is what Metal on this machine accepts. If a future macOS raises the floor,
+  the version is a property (`SDL_SHADERCROSS_PROP_SPIRV_MSL_VERSION_STRING`)
+  that the pipeline does not set yet.
+- **Both demos are gated off by default** (`-PthermiteDemoWindow`,
+  `-PthermiteComposite`) because they block the client thread on GPU fences for
+  a couple of seconds. Not acceptable for normal play.
+- **The window demo's `SDL_ShowWindow` path is unverified visually.** See claim
+  6's note: the composite demo does not share that gap.
 - **`SdlGpuCommandBuffer.waitForFence` blocks the render thread.** Fine for a
-  diagnostic readback; not for a steady-state path.
+  diagnostic readback; not for a steady-state path. This is the main thing that
+  stands between the composite demo and a per-frame overlay.
+- **The composite still copies pixels twice.** GPU → host in the download, then
+  host → `NativeImage` → GL texture. The second copy is removable; see "What is
+  next".
+- **The composite demo assumes `Screenshot.takeScreenshot` reads the frame it
+  thinks it does.** The grab is queued from a client tick because that runs
+  before the frame's render; if Minecraft's frame order changes, the check
+  would start failing with the world's colours in the overlay rectangle rather
+  than silently passing, which is the failure mode to want.
+- **`run/thermite-composite.png` is gitignored** (`run/` is). It is a per-run
+  artefact, not committed evidence; regenerate it by running the demo.
 - `SdlGpuHardcodeTriangleTest` and `SdlGpuClearOnlyTest` are leftover v9
   debugging entry points (`runHardcodeTriangle`, `runClearOnly`). They still
   compile and are occasionally useful for bisecting, but nothing depends on
@@ -193,7 +454,21 @@ plus an "Minecraft still renders" check, not a frame count.
 ```bash
 ./gradlew compileJava compileClientJava      # both source sets
 ./gradlew runSmokeTest                       # 600-frame cube, GLFW window, exit 0
+./gradlew runOffscreenReadback               # cube offscreen, no window, pixel check
+./gradlew runOffscreenBenchmark              # per-frame cost of render + readback
+./gradlew runGlslPipeline                    # GLSL -> SPIR-V -> MSL, rendered + compared
+tools/build-shadercross.sh                   # build SDL_shadercross (vendored, once)
 ./gradlew runClient                          # probe only; safe, read-only
 ./gradlew runClient -PthermiteDemoWindow     # SDL-owned window + pixel readback
+./gradlew runClient -PthermiteComposite      # composite into the game's GL frame
 tools/check-ffi.sh                           # struct layout audit vs SDL3 headers
+```
+
+The composite demo needs a world, because the HUD only renders in one. To get
+there without clicking, pass a quick-play target — and quote the name, or the
+game receives the second word separately and logs
+`Completely ignored arguments: [World]`:
+
+```bash
+./gradlew runClient -PthermiteComposite --args='--quickPlaySingleplayer "New World"'
 ```
