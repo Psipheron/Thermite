@@ -31,6 +31,12 @@ loom {
 			if (project.hasProperty('thermiteComposite')) {
 				property 'thermite.composite', 'true'
 			}
+			// Opt-in in-game experiment: upload the game's block atlas to SDL_GPU
+			// and draw the captured section mesh with core/terrain. Needs a world.
+			//   ./gradlew runClient -PthermiteSectionDraw --args='--quickPlaySingleplayer "New World"'
+			if (project.hasProperty('thermiteSectionDraw')) {
+				property 'thermite.sectionDraw', 'true'
+			}
 		}
 	}
 }

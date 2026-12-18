@@ -62,6 +62,11 @@ public final class NativeLibraries {
      */
     private static final Path[] SHADERCROSS_CANDIDATES = {
             Path.of("vendor/sdl_shadercross/prefix/lib/libSDL3_shadercross.dylib"),
+            // In-game runs (`./gradlew runClient`) have their working directory set
+            // to `run/`, so the in-repo build is one level up. Without this the
+            // shader pipeline works in every standalone task and fails only inside
+            // the game, which is the least convenient place to discover it.
+            Path.of("../vendor/sdl_shadercross/prefix/lib/libSDL3_shadercross.dylib"),
             Path.of("/opt/homebrew/lib/libSDL3_shadercross.dylib"),
             Path.of("/usr/local/lib/libSDL3_shadercross.dylib"),
             Path.of("/opt/local/lib/libSDL3_shadercross.dylib"),

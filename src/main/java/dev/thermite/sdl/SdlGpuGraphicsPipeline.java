@@ -181,6 +181,26 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
                                          VertexInputDescription vertexInput,
                                          SdlGpuShader vertexShader,
                                          SdlGpuShader fragmentShader) throws Throwable {
+        return create(device, primitiveType, colorFormat, depthStencilFormat, vertexInput,
+                vertexShader, fragmentShader, SdlNative.SDL_GPU_CULLMODE_BACK);
+    }
+
+    /**
+     * As above, with the rasteriser's cull mode chosen by the caller.
+     *
+     * <p>Vanilla's render types each pick one (most cull back faces, the outline
+     * and some GUI programs do not), and a mesh of unknown winding — a captured
+     * chunk section, say — cannot be inspected without the option to turn culling
+     * off. Front-face winding stays counter-clockwise.
+     */
+    static SdlGpuGraphicsPipeline create(SdlGpuDevice device,
+                                         int primitiveType,
+                                         int colorFormat,
+                                         int depthStencilFormat,
+                                         VertexInputDescription vertexInput,
+                                         SdlGpuShader vertexShader,
+                                         SdlGpuShader fragmentShader,
+                                         int cullMode) throws Throwable {
         if (device == null) throw new NullPointerException("device");
         if (vertexShader == null) throw new NullPointerException("vertexShader");
         if (fragmentShader == null) throw new NullPointerException("fragmentShader");
@@ -320,7 +340,7 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
             // visible-from-camera faces for the cube centered at origin
             // viewed from +Z). The smoke test's -Z face winding was
             // already swapped to 0,3,7 / 0,7,4 to be CCW from -Z.
-            info.set(ValueLayout.JAVA_INT, 56, SDL_GPU_CULLMODE_BACK);
+            info.set(ValueLayout.JAVA_INT, 56, cullMode);
             info.set(ValueLayout.JAVA_INT, 60, SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE);
             info.set(ValueLayout.JAVA_FLOAT, 64, 0.0f);  // depth_bias_constant_factor
             info.set(ValueLayout.JAVA_FLOAT, 68, 0.0f);  // depth_bias_clamp

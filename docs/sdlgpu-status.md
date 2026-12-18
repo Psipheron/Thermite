@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including eight conclusions that were wrong and are
+than re-deriving it — including ten conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -562,6 +562,56 @@ What this does not yet do: draw the captured mesh. It is decoded, not rendered �
 that needs the game's texture atlas, the `ChunkSection` uniform array and the
 quad expansion, and it is the next step.
 
+**15. The game's own section mesh draws with its own atlas, in the game.**
+`./gradlew runClient -PthermiteSectionDraw --args='--quickPlaySingleplayer "New
+World"'` runs a test a few seconds after a world loads, and it is the first one
+whose input nothing in this repository wrote: the atlas comes from the running
+game's texture manager and the vertices from the section the game compiled.
+
+```
+Thermite: atlas 2048x2048, sprite block/redstone_block u=[0.9766,0.9844] v=[0.1953,0.2031]
+Thermite: atlas colours PASSED — sprite png #AF1805 vs atlas region #AF1805
+Thermite: atlas uploaded to SDL (16384 KiB)
+Thermite: atlas sampling PASSED — centre #730C00 expected #7C0E00
+[Section] bounds x[0.0,16.0] y[3.0,15.0] z[0.0,16.0] centre (8.0,9.0,8.0) scale 0.1
+Thermite: section cover 2112 px, 297 distinct colours,
+          bounding box [32,132,287,167] -> [64,132,319,167] with ChunkPosition +2
+Thermite: section draw PASSED
+```
+
+Three pieces had to exist, and each has its own check:
+
+- **Quad expansion** (`SdlGpuQuadIndex`). Vanilla's opaque section meshes are
+  `QUADS` with a null `MeshData.indexBuffer`, so a renderer has to emit
+  `0,1,2, 0,2,3` per quad itself. The block-format test now draws through the
+  expansion rather than a literal index array, and asserts the exact pattern:
+  reversing the winding fails the assertion before it can silently cull.
+- **The atlas as bytes.** The stitched atlas only exists as a GPU texture, so it
+  is read back with `TextureAtlas.dumpContents`, which is asynchronous — the PNG
+  is written from a completion callback. Blocking the render thread to wait for
+  it deadlocks (the callback needs that thread), so the test requests the dump on
+  one tick and polls on later ones. Two checks: the atlas bytes agree with the
+  same sprite's own PNG from the resource pack (`#AF1805` both), and a quad drawn
+  with `core/block` whose UVs span `block/redstone_block` comes back at that
+  sprite's colour (`#730C00` against `#7C0E00` at the sprite's centre).
+- **`ChunkSection`.** Vanilla's `terrain` program takes `ModelViewMat`,
+  `ChunkVisibility`, `TextureSize` and `ChunkPosition` from one std140 block, and
+  `Globals` holds the camera. The section draws once with
+  `ChunkVisibility = 0` — which makes `terrain.fsh` output `FogColor`, giving a
+  coverage mask (2112 pixels) — once normally (297 distinct colours, so the atlas
+  really is being sampled), and once with `ChunkPosition = (2,0,0)`, which must
+  move the mesh by exactly `2 · scale · 160` pixels: it moved 32.
+
+The framing is fitted from the mesh's own vertex bounds rather than fixed: the
+first attempt hard-coded a translation that framed one section, put the next one
+off-screen entirely (coverage 0), and a `0.1 → 0.18` scale change moved the
+geometry out of the frame instead of zooming in. Fitting is the only version that
+keeps working as the world changes what the first compiled section is.
+
+Culling had to become a parameter (`SDL_GPU_CULLMODE_NONE`) to see a mesh of the
+game's winding; vanilla's render types each pick their own, so this was going to
+be needed anyway.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
@@ -665,6 +715,28 @@ through the same wrong number cannot fail. Only a second source of truth — the
 game's own `getVertexSize()` — could catch it, which is why the capture compares
 them explicitly and prints both.
 
+**Blocking the render thread on work whose callback needs the render thread.** The
+atlas readback (`TextureAtlas.dumpContents` → `writeAsPNG`) queues a GPU copy and
+writes the PNG from a completion callback, because that is how Minecraft's own
+diagnostic dump works. The first version of the test called it and then polled for
+the file in a loop — on the render thread — for fifteen seconds. The file never
+appeared: the callback could not run while the thread it needed was busy waiting
+for it. The failure looked like "the dump produces no PNG", which is a misleading
+description of a deadlock. The fix is a two-phase request/poll across client ticks,
+which is also what a real texture-upload path has to do.
+
+**A round trip through one wrong number cannot fail.** Three separate bugs in this
+increment survived every check until an *independent* observation appeared: the
+atlas's ARGB unpacking (redstone came back blue, caught by comparing against the
+sprite's own PNG), the quad's NDC bounds (0.02..0.98 is the right half of the
+screen, not the whole of it, caught by the bounding box), and the section
+transform (a fixed translation framed one section and put the next one off-screen,
+caught by 0 pixels of coverage). In each case the code agreed with itself — wrote
+and read through the same wrong assumption — and only a second source of truth
+(the resource pack, the pixel bounding box, the mesh's own vertex bounds) could
+disagree. That is the same lesson as the 33-byte pitch above, which is why the
+section framing is now fitted from the mesh instead of hard-coded.
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
@@ -709,13 +781,14 @@ The composite proves the boundary; it is not the renderer. Claim 7 reordered thi
 list: transport is cheap, so the work that matters is what gets rendered and
 where it is drawn, not how the pixels cross to GL.
 
-- **Draw the captured section mesh.** Claim 14 decodes a real `MeshData`; it does
-  not render it. Three pieces are missing, in this order: quad expansion into
-  indices (vanilla's opaque meshes carry no index buffer), the game's texture
-  atlas (`TextureManager` gives the atlas texture; SDL needs it uploaded), and
-  `ChunkSection` — a uniform array of section offsets, which vanilla updates per
-  section and the tests have always pushed as zeros. The pixel check would be the
-  first one whose input nothing in this repository wrote.
+- **The game's camera and per-draw state.** Claim 15 draws a section with fitted,
+  made-up matrices. Vanilla computes `ModelViewMat`, `Projection`, `ChunkPosition`
+  and `CameraOffset` per frame and per section; reading them at a defined point in
+  the frame is the next thing that has to work, and the check is that the SDL
+  image lines up with the GL one for the same camera.
+- **Draw a whole view, not one section.** Every visible section of a frame, in
+  `RenderType` order, into a target the size of the window — the composite path
+  from claim 6 already carries the result to the screen.
 - **A camera and the game's matrices.** `DynamicTransforms` and `Projection` are
   hand-written in the tests. Vanilla sets them per frame and per draw from
   `RenderSystem`; reading them is the first step that has to happen at a
@@ -778,9 +851,15 @@ where it is drawn, not how the pixels cross to GL.
   so the pipeline omits the attribute and the bytes stay in the pitch. `terrain`
   does read it, so terrain shading still needs a decision: widen the vertex (a
   copy of every section's data), or drop the normal and light from something else.
-- **Vanilla's sections are `QUADS` meshes with no index buffer.** SDL_GPU has no
-  quad primitive, so the renderer must expand quads to triangles or generate the
-  index buffer vanilla generates during upload.
+- **Quad expansion assumes Minecraft's winding.** `SdlGpuQuadIndex` emits
+  `0,1,2, 0,2,3` per quad; the in-game section test turns culling off to look at
+  it, so the winding has not been confirmed against a culled render.
+- **`ChunkSection.ModelViewMat` is per block, not per draw.** The test fills it
+  from a fitted transform; vanilla updates one `ChunkSection` block per section
+  per frame through a UBO pool, which is a different (and untested) data path.
+- **The atlas has mip levels the test does not upload.** SDL gets mip 0 only, so
+  `terrain`'s RGSS path is bypassed (`UseRgss = 0`) and minified terrain will
+  alias. Vanilla generates a mip chain.
 - **The normalisation mapping is assumed, not yet checked against the game.** The
   bridge maps Minecraft's integer element types to SDL's `_NORM` formats because
   that is the only interpretation that makes a colour byte of 255 white. The
@@ -828,6 +907,8 @@ where it is drawn, not how the pixels cross to GL.
 ./gradlew runVanillaProgram                  # draw with one, pixels checked
 ./gradlew runVanillaTexturedProgram          # textured + packed vertices, pixels checked
 ./gradlew runVanillaBlockMesh                # block format, indexed quads, lightmap
+./gradlew runClient -PthermiteSectionDraw --args='--quickPlaySingleplayer "New World"'
+                                             # in-game: game atlas + real section mesh
 tools/build-shadercross.sh                   # build SDL_shadercross (vendored, once)
 ./gradlew runClient                          # probe only; safe, read-only
 ./gradlew runClient -PthermiteDemoWindow     # SDL-owned window + pixel readback

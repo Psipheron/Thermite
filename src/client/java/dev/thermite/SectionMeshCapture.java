@@ -26,6 +26,21 @@ public final class SectionMeshCapture {
 
     private static final AtomicBoolean DONE = new AtomicBoolean();
 
+    /**
+     * The first solid mesh's data, copied out of the game's buffers so a later test
+     * can draw it. Null until a section is compiled.
+     */
+    public record Captured(byte[] vertices, int vertexCount, int indexCount,
+                           String mode, String indexType, SdlGpuVertexFormat.Layout layout,
+                           String formatName) {}
+
+    private static volatile Captured captured;
+
+    /** The mesh captured so far, or null. */
+    public static Captured captured() {
+        return captured;
+    }
+
     private SectionMeshCapture() {}
 
     /**
@@ -58,6 +73,15 @@ public final class SectionMeshCapture {
                     + " vs bridge pitch " + layout.pitch()
                     + ", mesh holds " + (mesh.vertexBuffer().remaining()
                             / Math.max(1, format.getVertexSize())) + " vertices");
+
+            if (captured == null) {
+                byte[] bytes = new byte[mesh.vertexBuffer().remaining()];
+                mesh.vertexBuffer().duplicate().get(bytes);
+                captured = new Captured(bytes, mesh.drawState().vertexCount(),
+                        mesh.drawState().indexCount(), String.valueOf(mesh.drawState().mode()),
+                        String.valueOf(mesh.drawState().indexType()), layout,
+                        String.valueOf(format));
+            }
 
             // Decode the first two vertices through the bridge's own offsets, so a
             // wrong offset shows up as an implausible number rather than as silence.

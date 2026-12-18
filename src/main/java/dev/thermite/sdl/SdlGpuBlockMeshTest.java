@@ -157,10 +157,16 @@ public final class SdlGpuBlockMeshTest {
             }
 
             byte[] vertices = packQuads();
-            short[] indices = {
-                    0, 1, 2, 0, 2, 3,          // left quad
-                    4, 5, 6, 4, 6, 7,          // right quad
-            };
+            // Vanilla hands over quads with no index buffer; the expansion is what a
+            // renderer has to add, so the test uses it rather than a literal.
+            short[] indices = SdlGpuQuadIndex.expand(8);
+            short[] expectedIndices = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+            if (!java.util.Arrays.equals(indices, expectedIndices)) {
+                throw new IllegalStateException("quad expansion produced "
+                        + java.util.Arrays.toString(indices) + ", expected "
+                        + java.util.Arrays.toString(expectedIndices));
+            }
+            System.out.println("[Block] expanded 2 quads into " + indices.length + " indices");
             if (vertices.length != 8 * LAYOUT.pitch()) {
                 throw new IllegalStateException("packed " + vertices.length + " bytes for 8 vertices,"
                         + " expected " + 8 * LAYOUT.pitch());

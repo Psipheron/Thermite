@@ -78,6 +78,11 @@ public class ThermiteClient implements ClientModInitializer {
                 // here to play Minecraft, not to run our experiments.
                 LOGGER.error("Thermite: capability probe failed unexpectedly", t);
             }
+            if (SectionDrawTest.enabled()) {
+                net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.END_CLIENT_TICK
+                        .register(client -> SectionDrawTest.tick(LOGGER));
+            }
+
             // Cheap and pure Java: translates the game's own vertex format
             // description into the backend's layout, and says whether the result is
             // the one the textured-program test draws with.

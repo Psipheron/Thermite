@@ -45,6 +45,11 @@ What works today:
 - `./gradlew runVanillaBlockMesh` — draws indexed quads with `core/block` in
   Minecraft's real 32-byte block vertex (normal dropped as unused, `UV2` as an
   integer attribute, lightmap bound to the vertex stage), checking pixels.
+- `./gradlew runClient -PthermiteSectionDraw` — opt-in, needs a world: uploads the
+  game's block atlas to SDL_GPU and draws the captured chunk-section mesh with
+  `core/terrain`, checking the atlas colours, the sampled pixels, the coverage
+  mask and that `ChunkSection.ChunkPosition` moves the geometry by the expected
+  number of pixels.
 - `./gradlew runClient` — read-only capability probe: SDL3 loads, video
   initialises, the game's `NSWindow*` is reachable, a Metal device is created.
 - `./gradlew runClient -PthermiteDemoWindow` — opt-in: renders the cube into a
@@ -59,11 +64,12 @@ What does not work yet: **rendering the game with SDL_GPU.** The composite
 above is a diagnostic overlay, not a renderer — the game keeps drawing its own
 world with OpenGL and SDL_GPU only draws a cube over it. Vanilla's own shaders do
 now compile through the pipeline (`runVanillaShaderCensus`), three of them draw
-(`runVanillaProgram`, `runVanillaTexturedProgram`, `runVanillaBlockMesh`), and a
-mixin captures a real chunk-section mesh from the running game to check the
-vertex-format bridge against it (it decodes to plausible coordinates, colours and
-lightmap values). But that captured mesh is decoded, not drawn: there is no quad
-expansion, no game texture atlas and no camera yet. Claiming Minecraft's
+standalone (`runVanillaProgram`, `runVanillaTexturedProgram`,
+`runVanillaBlockMesh`), and in-game a real chunk-section mesh is drawn with
+`core/terrain` using the game's own block atlas — quad expansion, atlas upload and
+all four `terrain` uniform blocks included. What is missing is the game's camera
+and render-type state, and the frame structure: this draws one section with fitted
+matrices, not a world. Claiming Minecraft's
 window directly is deliberately still not done: it would attach a
 `CAMetalLayer` to the view Minecraft draws into with an `NSOpenGLContext`,
 which would likely break the game's rendering for the rest of the session. The
@@ -75,9 +81,9 @@ because the frames are pipelined. SDL 3.4.14 has no API to hand a Metal texture
 to another API, so there is no cheaper handoff available — and none is needed to
 keep going. The transport is not the bottleneck; the missing renderer is.
 
-See `docs/sdlgpu-status.md` for what is proven and how, the eight conclusions that
-turned out to be wrong, and what is next (drawing the captured section mesh, then
-the game's own matrices, and deciding where SDL_GPU output belongs in a frame).
+See `docs/sdlgpu-status.md` for what is proven and how, the ten conclusions that
+turned out to be wrong, and what is next (the game's camera and per-draw state,
+then whole views, and deciding where SDL_GPU output belongs in a frame).
 
 ## Plan
 
@@ -131,9 +137,9 @@ SPIRV-Cross and parts of Iris we modify are LGPL).
   - GLSL preparation: `dev.thermite.glsl.GlslPrep` (Minecraft GLSL → what the
     pipeline accepts) and `MinecraftShaderCorpus` (reads the shader assets out of
     the client jar).
-  - Vertices: `SdlGpuVertexFormat` (packed layout → SDL vertex input state) and
+  - Vertices: `SdlGpuVertexFormat` (packed layout → SDL vertex input state),
     `SpirvBindings` (renumbers descriptor bindings so a dropped block cannot leave
-    a Metal buffer slot unbound).
+    a Metal buffer slot unbound) and `SdlGpuQuadIndex` (QUADS → triangle indices).
   - Scene: `SdlGpuCubeScene` (geometry + MSL + GLSL, no SDL types),
     `SdlGpuCubeRenderer` (resources + draw).
   - Entry points: `SdlGpuSmokeTest` (`runSmokeTest`),
@@ -151,8 +157,9 @@ SPIRV-Cross and parts of Iris we modify are LGPL).
   `SdlGpuCompositeDemo` (opt-in Metal → GL composite with a framebuffer
   check), `MinecraftVertexFormats` (the game's vertex formats → backend
   layouts, self-checked at startup), `SectionMeshCapture` + the
-  `CompiledSectionMesh` mixin (reads one real section mesh and decodes it through
-  the bridge).
+  `CompiledSectionMesh` mixin (reads one real section mesh), `BlockAtlas` (the
+  game's block atlas as RGBA bytes) and `SectionDrawTest` (opt-in: draws that mesh
+  with that atlas, with per-part checks).
 - `tools/` — the FFI layout audit (`check-ffi.sh`, `probe.c`, `ffiprobe.py`,
   which also covers SDL_shadercross's structs when it is built) and
   `build-shadercross.sh`, which builds that library into `vendor/`.
@@ -176,6 +183,8 @@ under `reference/docs-bgfx-era/`.
 ./gradlew runVanillaProgram              # draw with one; pixels checked
 ./gradlew runVanillaTexturedProgram      # textured, packed vertices; pixels checked
 ./gradlew runVanillaBlockMesh            # block format, indexed quads, lightmap
+./gradlew runClient -PthermiteSectionDraw --args='--quickPlaySingleplayer "New World"'
+                                         # opt-in: draw a real section with the game atlas
 tools/build-shadercross.sh               # build SDL_shadercross (once, vendored)
 ./gradlew runClient                      # probe only; safe and read-only
 ./gradlew runClient -PthermiteDemoWindow # opt-in: SDL-owned window + pixel readback
