@@ -27,18 +27,30 @@ public final class SectionMeshCapture {
     private static final AtomicBoolean DONE = new AtomicBoolean();
 
     /**
-     * The first solid mesh's data, copied out of the game's buffers so a later test
-     * can draw it. Null until a section is compiled.
+     * A section's mesh, copied out of the game's buffer so a later test can draw it.
+     *
+     * @param originX/Y/Z the section's origin in world block coordinates, which is
+     *                    what {@code ChunkSection.ChunkPosition} takes
      */
     public record Captured(byte[] vertices, int vertexCount, int indexCount,
                            String mode, String indexType, SdlGpuVertexFormat.Layout layout,
-                           String formatName) {}
+                           String formatName, int originX, int originY, int originZ) {
 
-    private static volatile Captured captured;
+        public String origin() {
+            return "(" + originX + "," + originY + "," + originZ + ")";
+        }
+    }
 
-    /** The mesh captured so far, or null. */
-    public static Captured captured() {
-        return captured;
+    /** How many sections to keep; the test picks one that is in front of the camera. */
+    private static final int MAX_CAPTURED = 40;
+    private static final java.util.List<Captured> CAPTURED =
+            java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+
+    /** Every section captured so far, oldest first. */
+    public static java.util.List<Captured> captured() {
+        synchronized (CAPTURED) {
+            return java.util.List.copyOf(CAPTURED);
+        }
     }
 
     private SectionMeshCapture() {}
@@ -49,17 +61,41 @@ public final class SectionMeshCapture {
      * null for the opaque layers — indices are generated at upload time — so the
      * capture reports both cases rather than requiring one.
      */
-    public static void inspect(String layer, MeshData mesh) {
-        if (mesh == null) {
+    public static void inspect(net.minecraft.core.BlockPos origin, String layer, MeshData mesh) {
+        if (mesh == null || origin == null || !layer.equals("SOLID")) {
             return;
         }
-        if (!layer.equals("SOLID") || !DONE.compareAndSet(false, true)) {
-            return;
+        synchronized (CAPTURED) {
+            if (CAPTURED.size() >= MAX_CAPTURED) {
+                return;
+            }
+            // Sections are re-uploaded whenever they are rebuilt; keep the list to
+            // distinct positions so a rebuilt section does not crowd out its neighbours.
+            for (Captured seen : CAPTURED) {
+                if (seen.originX() == origin.getX() && seen.originY() == origin.getY()
+                        && seen.originZ() == origin.getZ()) {
+                    return;
+                }
+            }
         }
+        boolean firstReport = DONE.compareAndSet(false, true);
         try {
             VertexFormat format = mesh.drawState().format();
             SdlGpuVertexFormat.Layout layout = MinecraftVertexFormats.layout(format);
-            System.out.println("[Section] layer=" + layer
+            byte[] bytes = new byte[mesh.vertexBuffer().remaining()];
+            mesh.vertexBuffer().duplicate().get(bytes);
+            synchronized (CAPTURED) {
+                if (CAPTURED.size() < MAX_CAPTURED) {
+                    CAPTURED.add(new Captured(bytes, mesh.drawState().vertexCount(),
+                            mesh.drawState().indexCount(), String.valueOf(mesh.drawState().mode()),
+                            String.valueOf(mesh.drawState().indexType()), layout,
+                            String.valueOf(format), origin.getX(), origin.getY(), origin.getZ()));
+                }
+            }
+            if (!firstReport) {
+                return;
+            }
+            System.out.println("[Section] layer=" + layer + " origin=" + origin
                     + " format=" + layout.describe()
                     + " vertexBytes=" + mesh.vertexBuffer().remaining()
                     + " indexBytes=" + (mesh.indexBuffer() == null ? "none"
@@ -73,15 +109,6 @@ public final class SectionMeshCapture {
                     + " vs bridge pitch " + layout.pitch()
                     + ", mesh holds " + (mesh.vertexBuffer().remaining()
                             / Math.max(1, format.getVertexSize())) + " vertices");
-
-            if (captured == null) {
-                byte[] bytes = new byte[mesh.vertexBuffer().remaining()];
-                mesh.vertexBuffer().duplicate().get(bytes);
-                captured = new Captured(bytes, mesh.drawState().vertexCount(),
-                        mesh.drawState().indexCount(), String.valueOf(mesh.drawState().mode()),
-                        String.valueOf(mesh.drawState().indexType()), layout,
-                        String.valueOf(format));
-            }
 
             // Decode the first two vertices through the bridge's own offsets, so a
             // wrong offset shows up as an implausible number rather than as silence.

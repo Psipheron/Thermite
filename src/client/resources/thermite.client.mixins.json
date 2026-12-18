@@ -4,7 +4,8 @@
   "package": "dev.thermite.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
-    "CompiledSectionMeshMixin"
+    "LevelRendererMixin",
+    "RenderSectionMixin"
   ],
   "injectors": {
     "defaultRequire": 1

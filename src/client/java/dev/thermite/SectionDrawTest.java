@@ -42,7 +42,7 @@ import static dev.thermite.sdl.SdlNative.*;
  * upload, and vanilla's uniform blocks — including {@code ChunkSection}, which the
  * backend tests always pushed as zeros.
  *
- * <p>Two parts, each with its own verdict:
+ * <p>Three parts, each with its own verdict:
  *
  * <ol>
  *   <li><b>Atlas.</b> A quad drawn with {@code core/block} whose UVs cover
@@ -59,6 +59,11 @@ import static dev.thermite.sdl.SdlNative.*;
  *       with {@code ChunkVisibility = 1} and the textured pixels are checked for
  *       variety, and finally shifted by moving {@code ChunkSection.ChunkPosition}
  *       two blocks and requiring the covered pixels to move with it.</li>
+ *   <li><b>The game's camera.</b> The same mesh, and a box whose corners this file
+ *       knows, drawn with the view matrix, projection and camera the game used for
+ *       its last world frame, at the section's real {@code ChunkPosition}; the
+ *       pixels have to land where a CPU projection of the same vertices says they
+ *       land.</li>
  * </ol>
  *
  * <p>This runs a few seconds after a world loads, from a client tick, because the
@@ -69,6 +74,18 @@ final class SectionDrawTest {
 
     static final String ENABLE_PROPERTY = "thermite.sectionDraw";
 
+    /**
+     * The save folder this test is allowed to open. An instrumented client gets
+     * killed — by a person, by a CI timeout, by a crash — and a kill that lands in
+     * the middle of a chunk write scrambles a region file. The world this test
+     * opens is therefore a disposable copy, and the test refuses to run anywhere
+     * else rather than trust the operator to pass the right world.
+     */
+    static final String TEST_WORLD_PROPERTY = "thermite.testWorld";
+
+    /** Whether to save and quit the game when the test finishes. */
+    static final String QUIT_WHEN_DONE_PROPERTY = "thermite.quitWhenDone";
+
     private static final int WIDTH = 320;
     private static final int HEIGHT = 240;
     private static final SdlGpuRenderPass.SdlFColor CLEAR = SdlGpuRenderPass.SdlFColor.BLACK;
@@ -76,7 +93,14 @@ final class SectionDrawTest {
     /** Red, so covered pixels cannot be confused with the clear colour. */
     private static final float[] FOG_RED = {1f, 0f, 0f, 0f};
 
+    private static final int MESHES_WANTED = 24;
+    private static final long MESH_WAIT_NANOS = 20_000_000_000L;
+
     private static boolean done;
+    private static boolean ran;
+    private static boolean checkedWorld;
+    private static long firstMeshNanos;
+    private static boolean quitAttempted;
     private static boolean logged;
 
     private SectionDrawTest() {}
@@ -90,11 +114,58 @@ final class SectionDrawTest {
         if (done) {
             return;
         }
-        SectionMeshCapture.Captured mesh = SectionMeshCapture.captured();
-        if (mesh == null) {
+        Minecraft client = Minecraft.getInstance();
+        if (done) {
+            if (ran) {
+                quitStep(log, client);
+            }
             return;
         }
-        Minecraft client = Minecraft.getInstance();
+        try {
+            tickOnce(log, client);
+        } finally {
+            if (done && ran) {
+                quitStep(log, client);
+            }
+        }
+    }
+
+    private static void tickOnce(Logger log, Minecraft client) {
+        if (!checkedWorld) {
+            String folder = saveFolder(client);
+            if (folder.equals("<no world>")) {
+                // Ticks start before the world does; the check needs a save folder.
+                return;
+            }
+            checkedWorld = true;
+            String expected = System.getProperty(TEST_WORLD_PROPERTY, "Thermite Test");
+            if (!expected.equals(folder)) {
+                done = true;
+                log.error("Thermite: section draw REFUSED — this client opened save \"{}\", but "
+                        + "the test only runs in the disposable save \"{}\". Copy it there first "
+                        + "(./gradlew prepareTestWorld), or pass "
+                        + "-D{}=<save> if you really mean it. Nothing was drawn and the game "
+                        + "is left running; close it when you are done.", folder, expected,
+                        TEST_WORLD_PROPERTY);
+                return;
+            }
+            log.info("Thermite: section draw in disposable save \"{}\"", folder);
+        }
+        List<SectionMeshCapture.Captured> meshes = SectionMeshCapture.captured();
+        if (meshes.isEmpty()) {
+            firstMeshNanos = System.nanoTime();
+            return;
+        }
+        if (meshes.size() < MESHES_WANTED
+                && System.nanoTime() - firstMeshNanos < MESH_WAIT_NANOS) {
+            // Sections upload near-to-far, so the first one on its own is wherever the
+            // player happens to stand. Wait for a spread of them: the camera test needs
+            // one that is wholly in front of the camera and wholly inside the frame,
+            // and the nearest sections fill the frame.
+            return;
+        }
+        log.info("Thermite: {} captured sections after {} ms",
+                meshes.size(), (System.nanoTime() - firstMeshNanos) / 1_000_000);
         BlockAtlas.Snapshot atlas;
         try {
             if (!BlockAtlas.requested()) {
@@ -114,14 +185,69 @@ final class SectionDrawTest {
             return;
         }
         done = true;
+        ran = true;
         try {
-            run(log, client, mesh, atlas);
+            run(log, client, meshes, atlas);
         } catch (Throwable t) {
             log.error("Thermite: section draw failed", t);
         }
     }
 
-    private static void run(Logger log, Minecraft client, SectionMeshCapture.Captured mesh,
+    /**
+     * The save folder the running client opened, or {@code "<no world>"}.
+     *
+     * <p>{@code getServerDirectory()} is the world's own directory, so this reports
+     * the folder the game is writing to rather than the name inside {@code
+     * level.dat} — a copy keeps the original's level name, which would hide exactly
+     * the mistake this check is for.
+     */
+    private static String saveFolder(Minecraft client) {
+        try {
+            var server = client.getSingleplayerServer();
+            if (server == null) {
+                return "<no world>";
+            }
+            var path = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT);
+            if (path == null) {
+                return "<no world>";
+            }
+            // LevelResource.ROOT is the empty path, so the world path ends with it;
+            // normalise before taking the folder name or it comes back as ".".
+            return path.toAbsolutePath().normalize().getFileName().toString();
+        } catch (Throwable t) {
+            return "<unknown: " + t + ">";
+        }
+    }
+
+    /**
+     * Leaves the world the way the "Save and Quit to Title" button does, then quits.
+     *
+     * <p>The order matters and both halves are load-bearing. {@code Minecraft.stop()}
+     * only clears the run flag; with a world still loaded the loop then exits while
+     * the integrated server is saving, and the game sits on "Saving world" until it
+     * is killed — which is what happened when this called {@code stop()} directly
+     * with a world open. Disconnecting first lets the normal save finish while the
+     * loop is still running, and only then is it safe to stop.
+     */
+    private static void quitStep(Logger log, Minecraft client) {
+        if (!Boolean.parseBoolean(System.getProperty(QUIT_WHEN_DONE_PROPERTY, "true"))) {
+            return;
+        }
+        if (quitAttempted) {
+            return;
+        }
+        quitAttempted = true;
+        // Minecraft.stop() only clears the run flag, and with a world attached the game
+        // then stops ticking while the integrated server is still saving: "Saving world"
+        // forever. destroy() is the same thing the game does after its loop ends --
+        // disconnect (which saves), close, exit -- but called while the loop is still
+        // running, so the save has something to pump it.
+        log.info("Thermite: saving and quitting through Minecraft.destroy()");
+        client.destroy();
+    }
+
+    private static void run(Logger log, Minecraft client,
+                            List<SectionMeshCapture.Captured> meshes,
                             BlockAtlas.Snapshot atlas) throws Throwable {
         log.info("Thermite: atlas {}x{}, sprite {} u=[{},{}] v=[{},{}]",
                 atlas.width(), atlas.height(), atlas.sprite(), atlas.u0(), atlas.u1(),
@@ -149,8 +275,10 @@ final class SectionDrawTest {
                     atlas.rgba().length / 1024);
 
             drawAtlasQuad(log, device, compiler, target, atlas, atlasTexture, lightmap, sampler);
-            drawSection(log, device, compiler, target, mesh, atlas, atlasTexture, lightmap,
-                    sampler);
+            drawSection(log, device, compiler, target, meshes.get(0), atlas, atlasTexture,
+                    lightmap, sampler);
+            drawWithGameCamera(log, device, compiler, target, meshes, atlas, atlasTexture,
+                    lightmap, sampler);
         }
     }
 
@@ -443,6 +571,565 @@ final class SectionDrawTest {
                 + maxY + "] z[" + minZ + "," + maxZ + "] centre (" + cx + "," + cy + ","
                 + cz + ") scale " + scale);
         return multiply(scale(scale), translate(-cx, -cy, -cz));
+    }
+
+    // ── Part 3: the game's own camera ────────────────────────────────────────
+
+    /**
+     * Draws a section with the matrices and camera the game used for its last world
+     * frame, and checks the result against the same projection computed on the CPU.
+     *
+     * <p>The state comes from {@link FrameState}, which a mixin fills at the head of
+     * {@code LevelRenderer.renderLevel}: the view matrix, the projection, and the
+     * camera position that {@code Globals} carries as a block position plus an offset
+     * from it. The section's {@code ChunkPosition} comes from the mixin on
+     * {@code RenderSection.upload}, because the mesh's vertices are section-local.
+     *
+     * <p>The check is that every drawn pixel lands inside the hull the CPU projection
+     * puts the mesh in, that the image is not a sliver of that hull, and that moving
+     * {@code ChunkPosition} two blocks moves the image by what the CPU projection
+     * predicts. Two implementations of the same documented formula (GLSL in the
+     * shader, plain arithmetic here) have to agree; a transposed matrix, a missing
+     * camera offset or a section position of zero would put them in different places.
+     */
+    private static void drawWithGameCamera(Logger log, SdlGpuDevice device,
+                                           SdlGpuShaderCompiler compiler,
+                                           SdlGpuOffscreenTarget target,
+                                           List<SectionMeshCapture.Captured> meshes,
+                                           BlockAtlas.Snapshot atlas, SdlGpuTexture atlasTexture,
+                                           SdlGpuTexture lightmap, SdlGpuSampler sampler)
+            throws Throwable {
+        FrameState.Frame frame = FrameState.latest();
+        if (frame == null || frame.view() == null || frame.projection() == null) {
+            log.warn("Thermite: game camera FAILED — frame state missing (view={}, projection={})",
+                    frame != null && frame.view() != null,
+                    frame != null && frame.projection() != null);
+            return;
+        }
+        log.info("Thermite: game camera at ({}, {}, {}), yaw {} pitch {}, window {}x{} {}",
+                frame.cameraX(), frame.cameraY(), frame.cameraZ(), frame.yaw(), frame.pitch(),
+                frame.windowWidth(), frame.windowHeight(),
+                frame.identified().isEmpty() ? "" : "[" + frame.identified() + "]");
+
+        // The camera's world position split the way Globals wants it.
+        int cameraBlockX = (int) Math.floor(frame.cameraX());
+        int cameraBlockY = (int) Math.floor(frame.cameraY());
+        int cameraBlockZ = (int) Math.floor(frame.cameraZ());
+        // GlobalSettingsUniform writes CameraOffset as blockPos - cameraPos, not the
+        // fractional part the name suggests. With the sign the other way, terrain.vsh
+        // computes Position + origin + camera - 2*blockPos, which puts the geometry
+        // 2*frac from where this file's projection expects it — measured at 9 px in x
+        // and -6 px in y before the sign was corrected.
+        CameraGlobals globals = new CameraGlobals(cameraBlockX, cameraBlockY, cameraBlockZ,
+                (float) (cameraBlockX - frame.cameraX()),
+                (float) (cameraBlockY - frame.cameraY()),
+                (float) (cameraBlockZ - frame.cameraZ()));
+
+        // A section can only be compared with a projection if all of it is in front
+        // of the camera and inside the frame: a clipped vertex has no honest
+        // projected position, and the camera's own section straddles the near plane.
+        SectionMeshCapture.Captured best = null;
+        Projected bestProjection = null;
+        float bestArea = 0;
+        for (SectionMeshCapture.Captured candidate : meshes) {
+            Projected p = project(candidate, frame, 0, 0, 0);
+            if (p == null) {
+                log.info("Thermite: game camera candidate {} — nothing in front",
+                        candidate.origin());
+                continue;
+            }
+            boolean fits = p.box()[0] >= 0 && p.box()[1] >= 0
+                    && p.box()[2] < WIDTH && p.box()[3] < HEIGHT;
+            boolean inFront = p.minW() >= 1f;
+            boolean cameraInside = frame.cameraX() >= candidate.originX() - 1
+                    && frame.cameraX() < candidate.originX() + 17
+                    && frame.cameraY() >= candidate.originY() - 1
+                    && frame.cameraY() < candidate.originY() + 17
+                    && frame.cameraZ() >= candidate.originZ() - 1
+                    && frame.cameraZ() < candidate.originZ() + 17;
+            float area = (float) (p.box()[2] - p.box()[0]) * (p.box()[3] - p.box()[1]);
+            log.info("Thermite: game camera candidate {} {} vertices {} box {} nearest w {} "
+                            + "fits {} inFront {} cameraInside {}",
+                    candidate.origin(), candidate.formatName(), candidate.vertexCount(),
+                    java.util.Arrays.toString(p.box()), String.format("%.2f", p.minW()),
+                    fits, inFront, cameraInside);
+            if (!fits || !inFront || cameraInside || area <= bestArea) {
+                continue;
+            }
+            best = candidate;
+            bestProjection = p;
+            bestArea = area;
+        }
+        if (best == null) {
+            log.warn("Thermite: game camera FAILED — none of {} captured sections is fully in "
+                    + "front of the camera and inside the frame", meshes.size());
+            return;
+        }
+        float[][] hull = convexHull(bestProjection);
+        log.info("Thermite: game camera section {} {} vertices {} box {} hull {} points",
+                best.origin(), best.formatName(), best.vertexCount(),
+                java.util.Arrays.toString(bestProjection.box()), hull.length);
+
+        MinecraftShaderCorpus.Corpus corpus = MinecraftShaderCorpus.read(
+                MinecraftShaderCorpus.locate());
+        GlslPrep.Prepared prepared = GlslPrep.prepare(
+                corpus.pairs().get("core/terrain").vertex(),
+                corpus.pairs().get("core/terrain").fragment(), corpus.includes());
+        SdlGpuShaderCompiler.Compiled vsCompiled = compiler.compileGlsl(
+                "core/terrain.vsh", prepared.vertex(), SdlGpuShaderCompiler.STAGE_VERTEX, "main");
+        SdlGpuShaderCompiler.Compiled fsCompiled = compiler.compileGlsl(
+                "core/terrain.fsh", prepared.fragment(), SdlGpuShaderCompiler.STAGE_FRAGMENT,
+                "main");
+        SdlGpuShaderCompiler.Compiled[] compiled = {vsCompiled, fsCompiled};
+        short[] indices = SdlGpuQuadIndex.expand(best.vertexCount());
+        SdlGpuShader vs = compiler.createShader(device, vsCompiled,
+                vsCompiled.uniformBlocks().size());
+        try (vs) {
+            SdlGpuShader fs = compiler.createShader(device, fsCompiled,
+                    fsCompiled.uniformBlocks().size());
+            try (fs) {
+                SdlGpuGraphicsPipeline pipeline = device.createGraphicsPipeline(
+                        SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, target.format(),
+                        device.preferredDepthStencilFormat(),
+                        best.layout().toVertexInput(vsCompiled.reflection().inputs()), vs, fs,
+                        SDL_GPU_CULLMODE_NONE);
+                try (pipeline) {
+                    SdlGpuBuffer vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX,
+                            best.vertices().length);
+                    try (vertexBuffer) {
+                        SdlGpuBuffer indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX,
+                                indices.length * Short.BYTES);
+                        try (indexBuffer) {
+                            SdlGpuUpload.bytes(device, vertexBuffer, best.vertices(),
+                                    "game camera vertices");
+                            SdlGpuUpload.shorts(device, indexBuffer, indices,
+                                    "game camera indices");
+
+                            float[] pixels = renderGameCamera(device, target, pipeline,
+                                    vertexBuffer, indexBuffer, indices.length, atlasTexture, atlas,
+                                    lightmap, sampler, compiled, frame, globals,
+                                    best.originX(), best.originY(), best.originZ());
+                            int[] drawn = boundingBox(pixels);
+                            String failure = null;
+                            int inside = 0;
+                            int outside = 0;
+                            for (int y = drawn[1]; y <= drawn[3]; y++) {
+                                for (int x = drawn[0]; x <= drawn[2]; x++) {
+                                    int i = (y * WIDTH + x) * 3;
+                                    if (pixels[i] + pixels[i + 1] + pixels[i + 2] <= 24) {
+                                        continue;
+                                    }
+                                    if (insideHull(hull, x, y, 2f)) {
+                                        inside++;
+                                    } else {
+                                        outside++;
+                                    }
+                                }
+                            }
+                            int hullArea = (bestProjection.box()[2] - bestProjection.box()[0])
+                                    * (bestProjection.box()[3] - bestProjection.box()[1]);
+                            int drawnArea = Math.max(0, drawn[2] - drawn[0])
+                                    * Math.max(0, drawn[3] - drawn[1]);
+                            float fill = hullArea <= 0 ? 0 : (float) drawnArea / hullArea;
+                            log.info("Thermite: game camera drawn {} inside the projected hull "
+                                            + "{} — {} px inside, {} outside, {}% of its box",
+                                    java.util.Arrays.toString(drawn),
+                                    java.util.Arrays.toString(bestProjection.box()),
+                                    inside, outside, Math.round(fill * 100));
+
+                            // A wrong matrix, a swapped row or a missing camera offset puts
+                            // geometry outside the hull the camera projects it into. Only
+                            // pixels on the outline may fall outside, from rounding.
+                            // A wrong matrix, a swapped row or a camera offset with the
+                            // wrong sign puts geometry outside the hull the camera
+                            // projects it into. Only pixels on the outline may fall
+                            // outside, from rasterisation and float rounding.
+                            if (outside > Math.max(8, inside / 100)) {
+                                failure = "game camera: " + outside
+                                        + " drawn pixels are outside the hull the camera "
+                                        + "projects the mesh into";
+                            }
+                            // A section that collapsed to a sliver would satisfy containment
+                            // trivially, so the image also has to fill its share of the hull.
+                            if (failure == null && fill < 0.35f) {
+                                failure = "game camera: drawn pixels cover "
+                                        + Math.round(fill * 100) + "% of the projected hull's "
+                                        + "box, so the draw is not the section the camera sees";
+                            }
+
+                            // The mesh is whatever the section builds, so its silhouette can
+                            // be a sliver of the hull. A 16-block box with corners this code
+                            // knows exactly has a definite answer: the silhouette of a
+                            // convex solid is the convex hull of its eight corners, so the
+                            // drawn box and the projected box must agree to a pixel or two.
+                            // Six blocks across, centred in the section: large enough to
+                            // measure, small enough that neither the frame nor the near
+                            // plane clips it, which would make the box comparison lie.
+                            byte[] box = boxMesh(best.layout(), 6f, 5f, atlas.u0(), atlas.v0(),
+                                    atlas.u1(), atlas.v1());
+                            SectionMeshCapture.Captured boxSection = new SectionMeshCapture.Captured(
+                                    box, 24, 36, "QUADS", "SHORT", best.layout(), "synthetic box",
+                                    best.originX(), best.originY(), best.originZ());
+                            SdlGpuBuffer boxVertices = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX,
+                                    box.length);
+                            try (boxVertices) {
+                                SdlGpuUpload.bytes(device, boxVertices, box, "game camera box");
+                                float[] boxPixels = renderGameCamera(device, target, pipeline,
+                                        boxVertices, indexBuffer, 36, atlasTexture, atlas,
+                                        lightmap, sampler, compiled, frame, globals,
+                                        best.originX(), best.originY(), best.originZ());
+                                int[] boxDrawn = boundingBox(boxPixels);
+                                int[] boxExpected = project(boxSection, frame, 0, 0, 0).box();
+                                log.info("Thermite: game camera box drawn {} projected {}",
+                                        java.util.Arrays.toString(boxDrawn),
+                                        java.util.Arrays.toString(boxExpected));
+                                if (!boxNear(boxDrawn, boxExpected, 2)) {
+                                    failure = "a 6-block box centred in the section draws at "
+                                            + java.util.Arrays.toString(boxDrawn) + " but the "
+                                            + "camera projects its corners to "
+                                            + java.util.Arrays.toString(boxExpected);
+                                }
+                            }
+
+                            // Move the section two blocks: the image has to move by what the
+                            // camera's projection says it moves by.
+                            Projected shiftedProjection = project(best, frame, 2, 0, 0);
+                            float[] shiftedPixels = renderGameCamera(device, target, pipeline,
+                                    vertexBuffer, indexBuffer, indices.length, atlasTexture,
+                                    atlas, lightmap, sampler, compiled, frame, globals,
+                                    best.originX() + 2, best.originY(), best.originZ());
+                            int[] drawnShift = boundingBox(shiftedPixels);
+                            int dxDrawn = drawnShift[0] - drawn[0];
+                            int dyDrawn = drawnShift[1] - drawn[1];
+                            int dxExpected = Math.round(shiftedProjection.box()[0]
+                                    - bestProjection.box()[0]);
+                            int dyExpected = Math.round(shiftedProjection.box()[1]
+                                    - bestProjection.box()[1]);
+                            log.info("Thermite: game camera ChunkPosition +2 moved ({}, {}), "
+                                            + "camera predicts ({}, {})",
+                                    dxDrawn, dyDrawn, dxExpected, dyExpected);
+                            if (failure == null
+                                    && (Math.abs(dxDrawn - dxExpected) > 4
+                                    || Math.abs(dyDrawn - dyExpected) > 4)) {
+                                failure = "ChunkPosition +2 moved the mesh ("
+                                        + dxDrawn + ", " + dyDrawn + ") px but the camera "
+                                        + "projects (" + dxExpected + ", " + dyExpected + ")";
+                            }
+                            if (failure != null) {
+                                throw new IllegalStateException(failure);
+                            }
+                            log.info("Thermite: game camera PASSED");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** What {@code Globals} needs: the camera split into block position and offset. */
+    private record CameraGlobals(int blockX, int blockY, int blockZ,
+                                 float offsetX, float offsetY, float offsetZ) {}
+
+    private static float[] renderGameCamera(SdlGpuDevice device, SdlGpuOffscreenTarget target,
+                                            SdlGpuGraphicsPipeline pipeline,
+                                            SdlGpuBuffer vertexBuffer, SdlGpuBuffer indexBuffer,
+                                            int indexCount, SdlGpuTexture atlasTexture,
+                                            BlockAtlas.Snapshot atlas, SdlGpuTexture lightmap,
+                                            SdlGpuSampler sampler,
+                                            SdlGpuShaderCompiler.Compiled[] compiled,
+                                            FrameState.Frame frame, CameraGlobals globals,
+                                            int chunkX, int chunkY, int chunkZ) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment pixels = arena.allocate(target.byteSize());
+            target.renderToRgba(CLEAR, (pass, width, height) -> {
+                SdlGpuCommandBuffer cmdbuf = pass.commandBuffer();
+                try (Arena tmp = Arena.ofConfined()) {
+                    for (int stage = 0; stage < compiled.length; stage++) {
+                        List<String> blocks = compiled[stage].uniformBlocks();
+                        for (int slot = 0; slot < blocks.size(); slot++) {
+                            MemorySegment data = gameBlockData(tmp, blocks.get(slot), frame,
+                                    globals, atlas, chunkX, chunkY, chunkZ);
+                            if (stage == 0) {
+                                cmdbuf.pushVertexUniformData(slot, data, (int) data.byteSize());
+                            } else {
+                                cmdbuf.pushFragmentUniformData(slot, data, (int) data.byteSize());
+                            }
+                        }
+                    }
+                }
+                pass.bindGraphicsPipeline(pipeline.handle());
+                pass.bindVertexBuffers(0, vertexBuffer);
+                pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+                pass.bindVertexSamplers(0, lightmap, sampler);
+                pass.bindFragmentSamplers(0, atlasTexture, sampler);
+                pass.drawIndexedPrimitives(indexCount, 1, 0, 0, 0);
+            }, pixels);
+            return toFloats(pixels);
+        }
+    }
+
+    /**
+     * The uniform block, by name, as the shader declared it. The names come from the
+     * compiled SPIR-V, not from a table, so a block the shader does not use is never
+     * filled and one it does use cannot be silently skipped.
+     */
+    private static MemorySegment gameBlockData(Arena arena, String block, FrameState.Frame frame,
+                                               CameraGlobals globals, BlockAtlas.Snapshot atlas,
+                                               int chunkX, int chunkY, int chunkZ) {
+        switch (block) {
+            case "ChunkSection" -> {
+                MemorySegment data = arena.allocate(96);
+                writeMatrix(data, 0, frame.view());
+                data.set(ValueLayout.JAVA_FLOAT, 64, 1f);           // ChunkVisibility
+                data.set(ValueLayout.JAVA_INT, 72, atlas.width());  // TextureSize
+                data.set(ValueLayout.JAVA_INT, 76, atlas.height());
+                data.set(ValueLayout.JAVA_INT, 80, chunkX);         // ChunkPosition
+                data.set(ValueLayout.JAVA_INT, 84, chunkY);
+                data.set(ValueLayout.JAVA_INT, 88, chunkZ);
+                return data;
+            }
+            case "Globals" -> {
+                MemorySegment data = arena.allocate(64);
+                data.set(ValueLayout.JAVA_INT, 0, globals.blockX());
+                data.set(ValueLayout.JAVA_INT, 4, globals.blockY());
+                data.set(ValueLayout.JAVA_INT, 8, globals.blockZ());
+                data.set(ValueLayout.JAVA_FLOAT, 16, globals.offsetX());
+                data.set(ValueLayout.JAVA_FLOAT, 20, globals.offsetY());
+                data.set(ValueLayout.JAVA_FLOAT, 24, globals.offsetZ());
+                data.set(ValueLayout.JAVA_FLOAT, 32, frame.windowWidth()); // ScreenSize
+                data.set(ValueLayout.JAVA_FLOAT, 36, frame.windowHeight());
+                data.set(ValueLayout.JAVA_FLOAT, 40, 1f);   // GlintAlpha
+                data.set(ValueLayout.JAVA_FLOAT, 44, 0f);   // GameTime
+                data.set(ValueLayout.JAVA_INT, 48, 0);      // MenuBlurRadius
+                data.set(ValueLayout.JAVA_INT, 52, 0);      // UseRgss
+                return data;
+            }
+            case "Projection" -> {
+                MemorySegment data = arena.allocate(64);
+                writeMatrix(data, 0, frame.projection());
+                return data;
+            }
+            case "Fog" -> {
+                // FogColor.a = 0 multiplies every fog contribution away; the distances
+                // are left at zero so the frame shows the section, not the sky.
+                MemorySegment data = arena.allocate(48);
+                writeVec4(data, 0, 0f, 0f, 0f, 0f);
+                return data;
+            }
+            case "DynamicTransforms" -> {
+                MemorySegment data = arena.allocate(160);
+                writeMatrix(data, 0, identity());
+                writeVec4(data, 64, 1f, 1f, 1f, 1f);
+                writeMatrix(data, 96, identity());
+                return data;
+            }
+            default -> throw new IllegalStateException("no uniform data for block " + block);
+        }
+    }
+
+    /** Left, top, right, bottom within {@code tolerance} on every side. */
+    private static boolean boxNear(int[] drawn, int[] expected, int tolerance) {
+        if (drawn[2] < drawn[0] || drawn[3] < drawn[1]) {
+            return false;
+        }
+        return Math.abs(drawn[0] - expected[0]) <= tolerance
+                && Math.abs(drawn[1] - expected[1]) <= tolerance
+                && Math.abs(drawn[2] - expected[2]) <= tolerance
+                && Math.abs(drawn[3] - expected[3]) <= tolerance;
+    }
+
+    /** A projected mesh: pixel coordinates, the nearest vertex, and the box they span. */
+    private record Projected(float[] xs, float[] ys, int[] box, float minW) {}
+
+    /**
+     * Projects the mesh's vertices the way {@code terrain.vsh} does, or returns null
+     * when nothing is in front of the camera.
+     *
+     * <p>{@code chunkDx} shifts {@code ChunkPosition}, which is how the second frame
+     * checks that moving a section moves the geometry by what the camera says.
+     */
+    private static Projected project(SectionMeshCapture.Captured mesh, FrameState.Frame frame,
+                                     int chunkDx, int chunkDy, int chunkDz) {
+        return project(mesh, frame, chunkDx, chunkDy, chunkDz, 0, 0, 0);
+    }
+
+    /** As above, with the camera moved by {@code (camDx, camDy, camDz)} blocks. */
+    private static Projected project(SectionMeshCapture.Captured mesh, FrameState.Frame frame,
+                                     int chunkDx, int chunkDy, int chunkDz,
+                                     float camDx, float camDy, float camDz) {
+        float[] viewProjection = multiply(frame.projection(), frame.view());
+        SdlGpuVertexFormat.Layout layout = mesh.layout();
+        int positionElement = -1;
+        for (int e = 0; e < layout.elements().size(); e++) {
+            if (layout.elements().get(e).attribute().equals("Position")) {
+                positionElement = e;
+            }
+        }
+        if (positionElement < 0) {
+            return null;
+        }
+        int offset = layout.offsets().get(positionElement);
+        java.nio.FloatBuffer floats = ByteBuffer.wrap(mesh.vertices())
+                .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+        int originX = mesh.originX() + chunkDx;
+        int originY = mesh.originY() + chunkDy;
+        int originZ = mesh.originZ() + chunkDz;
+        float[] xs = new float[mesh.vertexCount()];
+        float[] ys = new float[mesh.vertexCount()];
+        int left = Integer.MAX_VALUE, top = Integer.MAX_VALUE;
+        int right = Integer.MIN_VALUE, bottom = Integer.MIN_VALUE;
+        float minW = Float.MAX_VALUE;
+        int n = 0;
+        for (int v = 0; v < mesh.vertexCount(); v++) {
+            int base = v * layout.pitch() + offset;
+            float x = floats.get(base / 4);
+            float y = floats.get(base / 4 + 1);
+            float z = floats.get(base / 4 + 2);
+            // terrain.vsh: Position + (ChunkPosition - CameraBlockPos) + CameraOffset,
+            // and ChunkPosition, CameraBlockPos and CameraOffset add back up to the
+            // section origin minus the camera position. Done in double because a
+            // section can be a long way from the camera.
+            float wx = (float) (x + originX - frame.cameraX() - camDx);
+            float wy = (float) (y + originY - frame.cameraY() - camDy);
+            float wz = (float) (z + originZ - frame.cameraZ() - camDz);
+            float clipW = viewProjection[3] * wx + viewProjection[7] * wy
+                    + viewProjection[11] * wz + viewProjection[15];
+            if (clipW <= 1e-5f) {
+                continue;
+            }
+            float clipX = viewProjection[0] * wx + viewProjection[4] * wy
+                    + viewProjection[8] * wz + viewProjection[12];
+            float clipY = viewProjection[1] * wx + viewProjection[5] * wy
+                    + viewProjection[9] * wz + viewProjection[13];
+            float px = (clipX / clipW + 1f) / 2f * WIDTH;
+            float py = (1f - clipY / clipW) / 2f * HEIGHT;
+            xs[n] = px;
+            ys[n] = py;
+            minW = Math.min(minW, clipW);
+            left = Math.min(left, (int) Math.floor(px));
+            right = Math.max(right, (int) Math.ceil(px));
+            top = Math.min(top, (int) Math.floor(py));
+            bottom = Math.max(bottom, (int) Math.ceil(py));
+            n++;
+        }
+        if (n == 0) {
+            return null;
+        }
+        return new Projected(java.util.Arrays.copyOf(xs, n), java.util.Arrays.copyOf(ys, n),
+                new int[] {left, top, right, bottom}, minW);
+    }
+
+    /** Andrew's monotone chain, counter-clockwise; the meshes are small enough. */
+    private static float[][] convexHull(Projected p) {
+        Integer[] order = new Integer[p.xs().length];
+        for (int i = 0; i < order.length; i++) {
+            order[i] = i;
+        }
+        java.util.Arrays.sort(order, (a, b) -> p.xs()[a] != p.xs()[b]
+                ? Float.compare(p.xs()[a], p.xs()[b]) : Float.compare(p.ys()[a], p.ys()[b]));
+        float[][] chain = new float[2 * order.length + 1][];
+        int k = 0;
+        for (Integer i : order) {
+            float[] point = {p.xs()[i], p.ys()[i]};
+            while (k >= 2 && cross(chain[k - 2], chain[k - 1], point) <= 0) {
+                k--;
+            }
+            chain[k++] = point;
+        }
+        for (int i = order.length - 2, lower = k + 1; i >= 0; i--) {
+            float[] point = {p.xs()[order[i]], p.ys()[order[i]]};
+            while (k >= lower && cross(chain[k - 2], chain[k - 1], point) <= 0) {
+                k--;
+            }
+            chain[k++] = point;
+        }
+        return java.util.Arrays.copyOf(chain, Math.max(0, k - 1));
+    }
+
+    /** A {@code size}³ box of six quads, textured with one atlas sprite. */
+    private static byte[] boxMesh(SdlGpuVertexFormat.Layout layout, float size, float centre,
+                                  float u0, float v0, float u1, float v1) {
+        float[][][] faces = {
+            {{size, 0, 0}, {size, 0, size}, {size, size, size}, {size, size, 0}},
+            {{0, 0, 0}, {0, size, 0}, {0, size, size}, {0, 0, size}},
+            {{0, size, 0}, {size, size, 0}, {size, size, size}, {0, size, size}},
+            {{0, 0, 0}, {0, 0, size}, {size, 0, size}, {size, 0, 0}},
+            {{0, 0, size}, {0, size, size}, {size, size, size}, {size, 0, size}},
+            {{0, 0, 0}, {size, 0, 0}, {size, size, 0}, {0, size, 0}},
+        };
+        float[][] corners = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+        ByteBuffer buffer = ByteBuffer.allocate(24 * layout.pitch())
+                .order(ByteOrder.LITTLE_ENDIAN);
+        int vertex = 0;
+        for (float[][] face : faces) {
+            for (int corner = 0; corner < 4; corner++) {
+                int base = vertex * layout.pitch();
+                float[] position = {face[corner][0] + centre, face[corner][1] + centre,
+                        face[corner][2] + centre};
+                float u = u0 + (u1 - u0) * corners[corner][0];
+                float v = v0 + (v1 - v0) * corners[corner][1];
+                for (int e = 0; e < layout.elements().size(); e++) {
+                    SdlGpuVertexFormat.Element element = layout.elements().get(e);
+                    int offset = base + layout.offsets().get(e);
+                    switch (element.attribute()) {
+                        case "Position" -> {
+                            buffer.putFloat(offset, position[0]);
+                            buffer.putFloat(offset + 4, position[1]);
+                            buffer.putFloat(offset + 8, position[2]);
+                        }
+                        case "Color" -> {
+                            for (int c = 0; c < 4; c++) {
+                                buffer.put(offset + c, (byte) 255);
+                            }
+                        }
+                        case "UV0" -> {
+                            buffer.putFloat(offset, u);
+                            buffer.putFloat(offset + 4, v);
+                        }
+                        case "UV2" -> {
+                            buffer.putShort(offset, (short) 0);
+                            buffer.putShort(offset + 2, (short) 0);
+                        }
+                        case "Normal" -> {
+                            buffer.put(offset, (byte) 0);
+                            buffer.put(offset + 1, (byte) 0);
+                            buffer.put(offset + 2, (byte) 127);
+                        }
+                        default -> throw new IllegalStateException("box " + element.attribute());
+                    }
+                }
+                vertex++;
+            }
+        }
+        return buffer.array();
+    }
+
+    private static float cross(float[] o, float[] a, float[] b) {
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    }
+
+    /** Whether the pixel centre is inside the convex hull, allowing a little slack. */
+    private static boolean insideHull(float[][] hull, int px, int py, float slack) {
+        if (hull.length < 3) {
+            return true;
+        }
+        float x = px + 0.5f;
+        float y = py + 0.5f;
+        for (int i = 0; i < hull.length; i++) {
+            float[] a = hull[i];
+            float[] b = hull[(i + 1) % hull.length];
+            float dx = b[0] - a[0];
+            float dy = b[1] - a[1];
+            float length = (float) Math.sqrt(dx * dx + dy * dy);
+            if (length < 1e-6f) {
+                continue;
+            }
+            // Counter-clockwise hull: inside is to the left of every edge.
+            if ((dx * (y - a[1]) - dy * (x - a[0])) / length < -slack) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // ── Rendering ───────────────────────────────────────────────────────────

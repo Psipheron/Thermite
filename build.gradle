@@ -32,12 +32,47 @@ loom {
 				property 'thermite.composite', 'true'
 			}
 			// Opt-in in-game experiment: upload the game's block atlas to SDL_GPU
-			// and draw the captured section mesh with core/terrain. Needs a world.
-			//   ./gradlew runClient -PthermiteSectionDraw --args='--quickPlaySingleplayer "New World"'
+			// and draw the captured section mesh with core/terrain. Needs a world,
+			// and it opens the disposable copy `prepareTestWorld` makes:
+			//   ./gradlew runClient -PthermiteSectionDraw \
+			//       --args='--quickPlaySingleplayer "Thermite Test"'
+			// The test refuses any other save (it only reads the world, but the
+			// client is killed after a run, and a kill during a chunk write can
+			// scramble a region file) and quits through Minecraft.stop() so the
+			// world is saved on the way out.
 			if (project.hasProperty('thermiteSectionDraw')) {
 				property 'thermite.sectionDraw', 'true'
+				property 'thermite.testWorld', 'Thermite Test'
+				property 'thermite.quitWhenDone', 'true'
 			}
 		}
+	}
+}
+
+/**
+ * Makes the disposable world an instrumented run opens.
+ *
+ * <p>Copied once from {@code run/saves/New World} and reused after that, so a test
+ * run never touches a world anyone cares about: the client is killed after a run,
+ * and a kill that lands inside a region-file write is how a save gets scrambled.
+ * Delete {@code run/saves/Thermite Test} to take a fresh copy.
+ */
+def testWorldSource = layout.projectDirectory.dir('run/saves/New World').asFile
+def testWorldTarget = layout.projectDirectory.dir('run/saves/Thermite Test').asFile
+tasks.register('prepareTestWorld', Copy) {
+	onlyIf { testWorldSource.exists() && !testWorldTarget.exists() }
+	from testWorldSource
+	into testWorldTarget
+	doLast {
+		new File(testWorldTarget, 'session.lock').delete()
+		logger.lifecycle("prepareTestWorld: copied ${testWorldSource.name} -> "
+				+ "${testWorldTarget.name}")
+	}
+}
+
+tasks.matching { it.name == 'runClient' }.configureEach {
+	if (project.hasProperty('thermiteSectionDraw')) {
+		dependsOn 'prepareTestWorld'
 	}
 }
 

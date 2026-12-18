@@ -45,11 +45,13 @@ What works today:
 - `./gradlew runVanillaBlockMesh` — draws indexed quads with `core/block` in
   Minecraft's real 32-byte block vertex (normal dropped as unused, `UV2` as an
   integer attribute, lightmap bound to the vertex stage), checking pixels.
-- `./gradlew runClient -PthermiteSectionDraw` — opt-in, needs a world: uploads the
-  game's block atlas to SDL_GPU and draws the captured chunk-section mesh with
-  `core/terrain`, checking the atlas colours, the sampled pixels, the coverage
-  mask and that `ChunkSection.ChunkPosition` moves the geometry by the expected
-  number of pixels.
+- `./gradlew runClient -PthermiteSectionDraw` — opt-in, needs `prepareTestWorld`
+  first: uploads the game's block atlas to SDL_GPU and draws the captured
+  chunk-section mesh with `core/terrain`, checking the atlas colours, the sampled
+  pixels, the coverage mask, that `ChunkSection.ChunkPosition` moves the geometry
+  by the expected number of pixels, and that the game's own view matrix,
+  projection and camera put a section where a CPU projection of the same vertices
+  says it goes.
 - `./gradlew runClient` — read-only capability probe: SDL3 loads, video
   initialises, the game's `NSWindow*` is reachable, a Metal device is created.
 - `./gradlew runClient -PthermiteDemoWindow` — opt-in: renders the cube into a
@@ -157,9 +159,11 @@ SPIRV-Cross and parts of Iris we modify are LGPL).
   `SdlGpuCompositeDemo` (opt-in Metal → GL composite with a framebuffer
   check), `MinecraftVertexFormats` (the game's vertex formats → backend
   layouts, self-checked at startup), `SectionMeshCapture` + the
-  `CompiledSectionMesh` mixin (reads one real section mesh), `BlockAtlas` (the
-  game's block atlas as RGBA bytes) and `SectionDrawTest` (opt-in: draws that mesh
-  with that atlas, with per-part checks).
+  `RenderSection` mixin (reads real section meshes and their origins),
+  `FrameState` + `LevelRenderer` mixin (the camera, view matrix and projection of
+  the last world frame), `BlockAtlas` (the game's block atlas as RGBA bytes) and
+  `SectionDrawTest` (opt-in: draws that mesh with that atlas and the game's own
+  camera, refusing any save other than the disposable `Thermite Test`).
 - `tools/` — the FFI layout audit (`check-ffi.sh`, `probe.c`, `ffiprobe.py`,
   which also covers SDL_shadercross's structs when it is built) and
   `build-shadercross.sh`, which builds that library into `vendor/`.
@@ -183,8 +187,10 @@ under `reference/docs-bgfx-era/`.
 ./gradlew runVanillaProgram              # draw with one; pixels checked
 ./gradlew runVanillaTexturedProgram      # textured, packed vertices; pixels checked
 ./gradlew runVanillaBlockMesh            # block format, indexed quads, lightmap
-./gradlew runClient -PthermiteSectionDraw --args='--quickPlaySingleplayer "New World"'
-                                         # opt-in: draw a real section with the game atlas
+./gradlew prepareTestWorld                # copy the save instrumented runs may open
+./gradlew runClient -PthermiteSectionDraw --args='--quickPlaySingleplayer "Thermite Test"'
+                                         # opt-in: draw a real section with the game
+                                         # atlas and the game's own camera
 tools/build-shadercross.sh               # build SDL_shadercross (once, vendored)
 ./gradlew runClient                      # probe only; safe and read-only
 ./gradlew runClient -PthermiteDemoWindow # opt-in: SDL-owned window + pixel readback

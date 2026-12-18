@@ -612,12 +612,142 @@ Culling had to become a parameter (`SDL_GPU_CULLMODE_NONE`) to see a mesh of the
 game's winding; vanilla's render types each pick their own, so this was going to
 be needed anyway.
 
+**16. A section draws where the game's own camera projects it.** Part 15 fitted a
+model-view to the mesh's bounds, which proved the pipeline but not the camera:
+the matrices were invented, `ChunkPosition` was chosen, and the camera sat at the
+origin. `runClient -PthermiteSectionDraw` now reads the state the game used for
+its last world frame and draws a section with it.
+
+```
+Thermite: section draw in disposable save "Thermite Test"
+Thermite: game camera at (-338.70001220703125, 66.62000274658203,
+          -196.39288330078125), yaw -132.64 pitch 18.49, window 1708x960
+          [arg0=view(rotation);arg1=projection;arg2=cullingProjection;
+           projection aspect 0.5621 vs window 0.5621;]
+Thermite: game camera section (-320,48,-208) … vertices 48 box [180,97,311,208] hull 8 points
+Thermite: game camera drawn [180,97,309,206] inside the projected hull
+          [180,97,311,208] — 639 px inside, 0 outside, 97% of its box
+Thermite: game camera box drawn [217,113,266,177] projected [217,112,268,179]
+Thermite: game camera ChunkPosition +2 moved (5, -3), camera predicts (5, -3)
+Thermite: game camera PASSED
+```
+
+The state comes from two mixins, because neither value is reachable from a tick:
+
+- `LevelRenderer.renderLevel` is handed the camera, the view matrix, the
+  projection and a culling projection. `LevelRendererMixin` copies them at its
+  head into `FrameState`. Which argument is which is decided from structure, not
+  position: the view matrix is a rotation (bottom row `0,0,0,1`, orthonormal
+  3×3), a projection has a bottom row of about `0,0,-1,0`. The projection's
+  `m00/m11` also has to match the window's aspect, which is a check the matrix
+  cannot accidentally pass: `0.5621` against `0.5621` for 1708×960.
+- A section's position is not in its `MeshData` — the vertices are section-local
+  — so `RenderSectionMixin` reads `RenderSection.getRenderOrigin()` at the head
+  of `upload(Map<ChunkSectionLayer, MeshData>, CompiledSectionMesh)` while both
+  the mesh and the section are in scope. Sections re-upload when they rebuild,
+  so captures are deduplicated by origin; the test waits for 24 of them (uploads
+  arrive near-to-far) before it picks one.
+
+Four checks, each able to fail for its own reason:
+
+- **The drawn pixels lie inside the hull the camera projects the mesh into.** All
+  639 covered pixels, 0 outside. The hull is the convex hull of every projected
+  vertex, so it is an upper bound on the image that needs no knowledge of which
+  faces are visible — cave sections, hillsides and floating quads all qualify.
+- **A box whose corners this code knows.** Six quads on a 6-block cube centred
+  in the section: a convex solid's silhouette *is* the hull, so the drawn box and
+  the projected box have a right answer. They agree to 2 px on every side.
+- **`ChunkPosition` still moves geometry by the projected amount.** `+2` blocks
+  in x moved the image `(5, -3)` px; the projection predicted `(5, -3)`.
+- **The section is worth looking at.** 97% of the hull's box is covered, so a
+  draw that collapsed to a sliver cannot pass the containment test by default.
+
+The checks are ordered so the evidence is logged before any of them throws: the
+first version threw on the first mismatch and hid the two that followed.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
 evidence, a plausible-looking setting that was plainly wrong, an assumption
 carried over from the previous iteration that no longer held, or a measurement
 that could not have failed for the reason under test.
+
+**`CameraOffset` is not the camera's fractional position.** The name says it is,
+and writing `camera - floor(camera)` looked obviously right. `GlobalSettingsUniform`
+writes `blockPos - cameraPos`: the *negative* fractional part. Combined with
+`terrain.vsh`'s `Position + (ChunkPosition - CameraBlockPos) + CameraOffset`, the
+two conventions differ by `2 * frac` — nearly a block. With the wrong sign the
+image sat 9 px right and 6 px up from the projected hull, `274` of `586` covered
+pixels fell outside it, and the six-block box was off by `(9, -6, 9, -8)` px.
+Those measurements are what identified the sign: the CPU projection is
+`Position + origin - camera`, and only `blockPos - cameraPos` makes the shader
+agree with it. After the fix the same run reports 0 pixels outside, a box within
+2 px and a `+2`-block shift of `(5, -3)` against a predicted `(5, -3)`.
+
+**An instrumented client was killing the world it ran in.** Every in-game run so
+far opened the same save (`run/saves/New World`) and was stopped by killing the
+process, and this repository's own notes said to `rm -f session.lock` before
+relaunching. Between 22:43 and 22:49 on Dec 17 the save went from clean to
+scrambled: the session before reported no misplaced chunks, the next one reported
+chunks whose data named a different position (`Expected [-30, -15], got [-31,
+-13]`), and a later session reported 1676 of them. A scan of the region files
+found the shape of the damage: 14007 chunk records, of which 1288 sat in the
+wrong slot, 192 were duplicates of another chunk, and 227 chunks had no data left
+at all; 35 header entries pointed at bytes that were not a chunk (compression
+types of 65, 220, 94 …). Nothing in this mod writes world data — the only file it
+writes is an atlas PNG in a temp directory — so the writes came from the game and
+the trigger was the way it was stopped. `session.lock` exists to stop two
+processes writing one save; removing it, and `SIGKILL`ing a client while its
+integrated server is writing chunks, is how a region header ends up describing
+data that is not there.
+
+The fix is structural, because "be careful when killing it" is not a fix:
+
+- **Tests open a disposable save.** `prepareTestWorld` copies the world to
+  `run/saves/Thermite Test` once, and `-PthermiteSectionDraw` prepares it. A
+  damaged copy costs nothing.
+- **The test refuses any other save.** `SectionDrawTest` compares the save
+  directory the running client opened (`IntegratedServer.getWorldPath(ROOT)`,
+  normalised — the resource is the empty path, so the raw `getFileName()` is
+  `"."`) against `-Dthermite.testWorld`, and refuses to draw anywhere else rather
+  than trust the command line. Verified by pointing a run at the probe copy: it
+  logged `REFUSED — this client opened save "Probe World"` and drew nothing.
+- **The client leaves through the game's own path.** After the last check it
+  calls `Minecraft.destroy()` from the tick: disconnect (which saves), close,
+  exit. The run ends with `Stopping!`, `All dimensions are saved` and exit code
+  0, so nobody has to kill it. `prepareTestWorld`, that interlock and the quit
+  are what keep the real save out of reach: after the switch, `find
+  run/saves/"New World" -newermt 08:30` returns nothing.
+
+Three wrong answers were tried on the way and are worth recording:
+
+- **`Minecraft.stop()` alone hangs on "Saving world".** `stop()` only clears the
+  run flag; `Minecraft.main` then calls `destroy()`, which disconnects the level
+  *after* the game loop has stopped, so the integrated server's save has no frame
+  to pump and the window sits there until it is killed. This was the visible
+  symptom: load a world and the game goes to "Saving world" and stays.
+- **Disconnecting first and stopping later did not fire at all.** After the
+  disconnect the test's handler never ran again: no `level == null` branch, no
+  `isRunning()` false, no `TitleScreen`, and no exit. Two minutes in the game was
+  still on the saving screen, and the run ended only because the window was
+  closed by hand. Whatever the game does between the disconnect and the title
+  screen, "wait for a state that means saved" is not a signal this harness can
+  rely on.
+- **A `SIGKILL` did not reproduce the damage on a copy.** A client was killed
+  mid-load on a copy of the world and the next scan was identical (1288 wrong,
+  227 lost, 35 garbage). That is not evidence the kill is innocent — the write it
+  would have to interrupt lasts microseconds, and one attempt cannot hit it — but
+  it is recorded because it is the closest thing to a reproduction attempt that
+  was made, and it did not settle anything.
+
+The original save has been left exactly as it was, at the user's instruction; a
+read-only copy of its damaged state is at
+`~/thermite-world-backup-20261218-082941`. The 227 chunks whose data is gone are
+listed in that backup's scan (region `r.0.0.mca`-style coordinates); they are in
+the spawn area, and they stay missing unless the world is restored from a backup
+taken before 22:43 on Dec 17. The 1288 misplaced-but-present chunks can still be
+put back in their own slots by rewriting each region from the coordinates inside
+each record.
 
 **GLFW symbol detection via `loaderLookup` does not work.** The first design put
 GLFW handles alongside SDL's and tried to detect Minecraft by asking whether
@@ -907,8 +1037,11 @@ where it is drawn, not how the pixels cross to GL.
 ./gradlew runVanillaProgram                  # draw with one, pixels checked
 ./gradlew runVanillaTexturedProgram          # textured + packed vertices, pixels checked
 ./gradlew runVanillaBlockMesh                # block format, indexed quads, lightmap
-./gradlew runClient -PthermiteSectionDraw --args='--quickPlaySingleplayer "New World"'
-                                             # in-game: game atlas + real section mesh
+./gradlew prepareTestWorld                    # copy the save the tests may open
+./gradlew runClient -PthermiteSectionDraw --args='--quickPlaySingleplayer "Thermite Test"'
+                                             # in-game: game atlas, real section mesh,
+                                             # the game's own camera; refuses other saves,
+                                             # saves and quits by itself
 tools/build-shadercross.sh                   # build SDL_shadercross (vendored, once)
 ./gradlew runClient                          # probe only; safe, read-only
 ./gradlew runClient -PthermiteDemoWindow     # SDL-owned window + pixel readback
@@ -922,5 +1055,11 @@ game receives the second word separately and logs
 `Completely ignored arguments: [World]`:
 
 ```bash
-./gradlew runClient -PthermiteComposite --args='--quickPlaySingleplayer "New World"'
+./gradlew prepareTestWorld
+./gradlew runClient -PthermiteComposite --args='--quickPlaySingleplayer "Thermite Test"'
 ```
+
+Any run that opens a world for an experiment should open the disposable copy, for
+the reason recorded under "an instrumented client was killing the world it ran
+in": a client that gets killed while its integrated server is writing chunks can
+scramble a region file, and the copy is there so that costs nothing.
