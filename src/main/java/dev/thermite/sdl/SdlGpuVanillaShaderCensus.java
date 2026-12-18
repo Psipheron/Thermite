@@ -1,21 +1,14 @@
 package dev.thermite.sdl;
 
 import dev.thermite.glsl.GlslPrep;
+import dev.thermite.glsl.MinecraftShaderCorpus;
+import dev.thermite.glsl.MinecraftShaderCorpus.Corpus;
+import dev.thermite.glsl.MinecraftShaderCorpus.Pair;
 
-import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.Enumeration;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
 
 import static dev.thermite.sdl.SdlNative.*;
 
@@ -43,10 +36,6 @@ import static dev.thermite.sdl.SdlNative.*;
  * {@code -Dthermite.mcJar=/path/to/minecraft-client.jar}.
  */
 public final class SdlGpuVanillaShaderCensus {
-
-    /** Where the client jar lands after Loom has prepared a client. */
-    private static final Path DEFAULT_JAR = Path.of(System.getProperty("user.home"),
-            ".gradle", "caches", "fabric-loom", "1.21.11", "minecraft-client-only.jar");
 
     /**
      * Pairs that are expected to fail, with the reason. Empty means the whole
@@ -88,12 +77,7 @@ public final class SdlGpuVanillaShaderCensus {
     private SdlGpuVanillaShaderCensus() {}
 
     public static void main(String[] args) throws Throwable {
-        Path jar = Path.of(System.getProperty("thermite.mcJar", DEFAULT_JAR.toString()));
-        if (!Files.isReadable(jar)) {
-            throw new IllegalStateException(
-                    "Minecraft client jar not found at " + jar + "; pass "
-                            + "-Dthermite.mcJar=/path/to/minecraft-client.jar");
-        }
+        Path jar = MinecraftShaderCorpus.locate();
         if (!(boolean) SDL_Init.invokeExact(SDL_INIT_VIDEO)) {
             throw SdlNative.fail("SDL_Init",
                     "VIDEO=0x" + Integer.toHexString(SDL_INIT_VIDEO));
@@ -106,9 +90,9 @@ public final class SdlGpuVanillaShaderCensus {
     }
 
     private static void run(Path jar) throws Throwable {
-        Corpus corpus = Corpus.read(jar);
-        System.out.println("[Census] " + corpus.pairs.size() + " shader pairs and "
-                + corpus.includes.size() + " includes from " + jar);
+        Corpus corpus = MinecraftShaderCorpus.read(jar);
+        System.out.println("[Census] " + corpus.pairs().size() + " shader pairs and "
+                + corpus.includes().size() + " includes from " + jar);
 
         try (SdlGpuDevice device = SdlGpuDevice.create();
              SdlGpuShaderCompiler compiler = SdlGpuShaderCompiler.create()) {
@@ -116,12 +100,12 @@ public final class SdlGpuVanillaShaderCensus {
             int compiled = 0;
             int skipped = 0;
             int programs = 0;
-            for (Map.Entry<String, Pair> entry : corpus.pairs.entrySet()) {
+            for (Map.Entry<String, Pair> entry : corpus.pairs().entrySet()) {
                 String name = entry.getKey();
                 Pair pair = entry.getValue();
                 GlslPrep.Prepared prepared;
                 try {
-                    prepared = GlslPrep.prepare(pair.vertex, pair.fragment, corpus.includes);
+                    prepared = GlslPrep.prepare(pair.vertex(), pair.fragment(), corpus.includes());
                 } catch (RuntimeException e) {
                     failures.add(name + ": prepare: " + e.getMessage());
                     continue;
@@ -158,7 +142,7 @@ public final class SdlGpuVanillaShaderCensus {
                 }
             }
 
-            System.out.println("[Census] " + compiled + " of " + corpus.pairs.size()
+            System.out.println("[Census] " + compiled + " of " + corpus.pairs().size()
                     + " pairs (" + programs + " programs, counting define variants) compiled"
                     + " through GLSL -> SPIR-V -> MSL -> SDL_GPUShader"
                     + (skipped == 0 ? "" : ", " + skipped + " allowlisted"));
@@ -166,7 +150,7 @@ public final class SdlGpuVanillaShaderCensus {
                 for (String failure : failures) {
                     System.out.println("[Census] FAILED " + failure);
                 }
-                throw new IllegalStateException(failures.size() + " of " + corpus.pairs.size()
+                throw new IllegalStateException(failures.size() + " of " + corpus.pairs().size()
                         + " pairs failed to compile; see the list above");
             }
             System.out.println("[Census] PASSED — every prepared pair compiled in every "
@@ -224,61 +208,5 @@ public final class SdlGpuVanillaShaderCensus {
         if (message == null) return "(no message)";
         int nl = message.indexOf('\n');
         return nl < 0 ? message : message.substring(0, nl);
-    }
-
-    /** A vertex/fragment source pair. */
-    private record Pair(String vertex, String fragment) {}
-
-    /** The shaders and includes read out of the jar, plus the pairs derived from them. */
-    private record Corpus(Map<String, String> includes, Map<String, Pair> pairs) {
-
-        static Corpus read(Path jar) throws IOException {
-            Map<String, String> includes = new TreeMap<>();
-            Map<String, String> vertex = new TreeMap<>();
-            Map<String, String> fragment = new TreeMap<>();
-            try (ZipFile zip = new ZipFile(jar.toFile())) {
-                Enumeration<? extends ZipEntry> entries = zip.entries();
-                while (entries.hasMoreElements()) {
-                    ZipEntry entry = entries.nextElement();
-                    String path = entry.getName();
-                    if (!path.startsWith("assets/minecraft/shaders/") || entry.isDirectory()) {
-                        continue;
-                    }
-                    if (!path.endsWith(".vsh") && !path.endsWith(".fsh")
-                            && !path.endsWith(".glsl")) {
-                        continue;
-                    }
-                    String body = readEntry(zip, entry);
-                    String relative = path.substring("assets/minecraft/shaders/".length());
-                    if (relative.startsWith("include/")) {
-                        includes.put(relative.substring("include/".length()), body);
-                    } else if (relative.endsWith(".vsh")) {
-                        vertex.put(strip(relative, ".vsh"), body);
-                    } else if (relative.endsWith(".fsh")) {
-                        fragment.put(strip(relative, ".fsh"), body);
-                    }
-                }
-            }
-            Map<String, Pair> pairs = new LinkedHashMap<>();
-            vertex.keySet().stream().sorted(Comparator.naturalOrder()).forEach(name -> {
-                String frag = fragment.get(name);
-                if (frag != null) {
-                    pairs.put(name, new Pair(vertex.get(name), frag));
-                }
-            });
-            return new Corpus(Map.copyOf(includes), Map.copyOf(pairs));
-        }
-
-        private static String readEntry(ZipFile zip, ZipEntry entry) throws IOException {
-            try (InputStream in = zip.getInputStream(entry)) {
-                return new String(in.readAllBytes(), StandardCharsets.UTF_8);
-            }
-        }
-
-        private static String strip(String value, String suffix) {
-            return value.endsWith(suffix)
-                    ? value.substring(0, value.length() - suffix.length())
-                    : value;
-        }
     }
 }

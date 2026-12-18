@@ -165,6 +165,17 @@ tasks.register('runVanillaShaderCensus', JavaExec) {
 	jvmArgs '-XstartOnFirstThread'
 }
 
+// Draws with one of Minecraft's own shaders (core/position_color) and checks the
+// pixels: the census proves vanilla GLSL compiles, this proves it can be bound.
+tasks.register('runVanillaProgram', JavaExec) {
+	group = 'thermite'
+	description = 'Draw with a vanilla shader and verify the pixels.'
+	dependsOn 'compileJava'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = 'dev.thermite.sdl.SdlGpuVanillaProgramTest'
+	jvmArgs '-XstartOnFirstThread'
+}
+
 processResources {
 	def version = project.version
 	inputs.property "version", version

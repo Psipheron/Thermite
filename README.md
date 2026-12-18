@@ -33,6 +33,11 @@ What works today:
   defines, `gl_VertexID` → `gl_VertexIndex`), and compiles both stages through
   shaderc → SDL_shadercross → `SDL_CreateGPUShader`. Currently 34 of 34 pairs
   (38 programs, counting define variants).
+- `./gradlew runVanillaProgram` — takes `core/position_color` out of the client
+  jar, builds a pipeline from its reflection, pushes vanilla's own
+  `DynamicTransforms`/`Projection` uniform blocks, draws a triangle and checks the
+  pixels: vertex colours, `ColorModulator` at its std140 offset, and each uniform
+  block reaching its own slot.
 - `./gradlew runClient` — read-only capability probe: SDL3 loads, video
   initialises, the game's `NSWindow*` is reachable, a Metal device is created.
 - `./gradlew runClient -PthermiteDemoWindow` — opt-in: renders the cube into a
@@ -46,9 +51,9 @@ What works today:
 What does not work yet: **rendering the game with SDL_GPU.** The composite
 above is a diagnostic overlay, not a renderer — the game keeps drawing its own
 world with OpenGL and SDL_GPU only draws a cube over it. Vanilla's own shaders do
-now compile through the pipeline (`runVanillaShaderCensus`), but nothing has
-drawn with one yet: no vertex layout, uniform buffer or texture has been bound
-to a vanilla program. Claiming Minecraft's
+now compile through the pipeline (`runVanillaShaderCensus`), and one of them
+draws (`runVanillaProgram`), but nothing of the game's own frame is rendered:
+there is no geometry, no texture binding and no camera. Claiming Minecraft's
 window directly is deliberately still not done: it would attach a
 `CAMetalLayer` to the view Minecraft draws into with an `NSOpenGLContext`,
 which would likely break the game's rendering for the rest of the session. The
@@ -60,9 +65,9 @@ because the frames are pipelined. SDL 3.4.14 has no API to hand a Metal texture
 to another API, so there is no cheaper handoff available — and none is needed to
 keep going. The transport is not the bottleneck; the missing renderer is.
 
-See `docs/sdlgpu-status.md` for what is proven and how, the five conclusions that
-turned out to be wrong, and what is next (drawing with a vanilla program, and
-deciding where SDL_GPU output belongs in a frame).
+See `docs/sdlgpu-status.md` for what is proven and how, the six conclusions that
+turned out to be wrong, and what is next (a textured vanilla program, a vertex
+format bridge, and deciding where SDL_GPU output belongs in a frame).
 
 ## Plan
 
@@ -114,14 +119,16 @@ SPIRV-Cross and parts of Iris we modify are LGPL).
   - Shaders: `SdlShaderc` (GLSL → SPIR-V), `SdlShaderCross` (SPIR-V → MSL +
     reflection → `SDL_GPUShader`), `SdlGpuShaderCompiler` (runs both).
   - GLSL preparation: `dev.thermite.glsl.GlslPrep` (Minecraft GLSL → what the
-    pipeline accepts).
+    pipeline accepts) and `MinecraftShaderCorpus` (reads the shader assets out of
+    the client jar).
   - Scene: `SdlGpuCubeScene` (geometry + MSL + GLSL, no SDL types),
     `SdlGpuCubeRenderer` (resources + draw).
   - Entry points: `SdlGpuSmokeTest` (`runSmokeTest`),
     `SdlGpuOffscreenReadbackTest` (`runOffscreenReadback`),
     `SdlGpuOffscreenBenchmark` (`runOffscreenBenchmark`),
     `SdlGpuGlslPipelineTest` (`runGlslPipeline`),
-    `SdlGpuVanillaShaderCensus` (`runVanillaShaderCensus`), plus two leftover v9
+    `SdlGpuVanillaShaderCensus` (`runVanillaShaderCensus`),
+    `SdlGpuVanillaProgramTest` (`runVanillaProgram`), plus two leftover v9
     bisecting tests (`runHardcodeTriangle`, `runClearOnly`).
 - `src/client/java/dev/thermite/` — the mod, Minecraft-facing only.
   `ThermiteClient` (entrypoint), `SdlGpuDiagnostics` (read-only probe),
@@ -148,6 +155,7 @@ under `reference/docs-bgfx-era/`.
 ./gradlew runOffscreenBenchmark          # per-frame cost of render + readback
 ./gradlew runGlslPipeline                # GLSL -> SPIR-V -> MSL, rendered
 ./gradlew runVanillaShaderCensus         # every vanilla shader pair compiles
+./gradlew runVanillaProgram              # draw with one; pixels checked
 tools/build-shadercross.sh               # build SDL_shadercross (once, vendored)
 ./gradlew runClient                      # probe only; safe and read-only
 ./gradlew runClient -PthermiteDemoWindow # opt-in: SDL-owned window + pixel readback

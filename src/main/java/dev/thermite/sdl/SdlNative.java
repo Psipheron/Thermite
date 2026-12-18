@@ -801,6 +801,23 @@ public final class SdlNative {
                     ValueLayout.ADDRESS,
                     ValueLayout.JAVA_INT), SDL);
 
+    /**
+     * {@code void SDL_PushGPUFragmentUniformData(SDL_GPUCommandBuffer*,
+     * Uint32 slot, const void *data, Uint32 length)}. The fragment-stage
+     * counterpart of {@link #SDL_PushGPUVertexUniformData}: same slot-indexed
+     * uniform data, same std140 layout rules, but the slots are the fragment
+     * shader's {@code [[buffer(n)]]} indices. Both stages have their own slot
+     * space, so slot 0 of a vertex and of a fragment shader are different data
+     * — which is why vanilla's two-stage uniform blocks are pushed twice.
+     */
+    public static final MethodHandle SDL_PushGPUFragmentUniformData = downcall(
+            "SDL_PushGPUFragmentUniformData",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT,
+                    ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT), SDL);
+
     // ─── Render-pass enum constants ──────────────────────────────────────────
 
     /** {@code SDL_GPU_LOADOP_LOAD=0}. Preserve previous texture contents. */
@@ -1469,6 +1486,14 @@ public final class SdlNative {
      * Used by the v9 step-4 cube mesh (8 vertices × float3).
      */
     public static final int SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3 = 11;
+
+    /**
+     * {@code SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4=12}. Four 32-bit floats. Used by
+     * the vanilla-program test's unpacked vertex colour; vanilla itself packs
+     * colours as {@code UBYTE4_NORM}, which is a different format for the same
+     * shader-side {@code vec4} — the pipeline, not the shader, decides this.
+     */
+    public static final int SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 = 12;
 
     // Index element size — sequential.
     /** {@code SDL_GPU_INDEXELEMENTSIZE_16BIT=0}. */

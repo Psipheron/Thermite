@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including five conclusions that were wrong and are
+than re-deriving it — including six conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -33,6 +33,8 @@ The backend, bottom up:
   SPIR-V), `SdlShaderCross` (FFM bindings to SDL_shadercross, SPIR-V → MSL and
   reflection → `SDL_GPUShader`), and `SdlGpuShaderCompiler` (runs both, in
   order, and wraps the result as an `SdlGpuShader`).
+- `dev.thermite.glsl.MinecraftShaderCorpus` — reads the shader assets out of the
+  client jar, for the census and the drawing test.
 - `dev.thermite.glsl.GlslPrep` — the preparation pass that turns Minecraft's
   own GLSL into what the pipeline accepts: inlines `#moj_import`, raises
   `#version` to 450, assigns `layout(location)` to attributes and varyings,
@@ -373,6 +375,51 @@ What this claim does not cover:
   the define sets only for the shaders listed in `PIPELINE_VARIANTS`; the rest are
   compiled bare, which for their sources is the same program.
 
+**12. A vanilla shader draws, with its own uniform blocks.** `./gradlew
+runVanillaProgram` takes `core/position_color` out of the client jar, prepares
+it, compiles it, builds a pipeline whose vertex input state comes from the
+shader's reflection, pushes vanilla's `DynamicTransforms` and `Projection` blocks
+at their std140 offsets, draws a triangle, and checks the pixels:
+
+```
+[Vanilla] prepared core/position_color: attributes [Position, Color], varyings {vertexColor=0},
+           vertex blocks [DynamicTransforms, Projection], fragment blocks [DynamicTransforms]
+[Vanilla] vertex: 1788 bytes SPIR-V, 2 uniform buffer(s), inputs [Position@0 = 3 float(s), Color@1 = 4 float(s)]
+[Vanilla] plain:                (34,214)=#FC0102~#FF0000 (286,214)=#00FD02~#00FF00
+                                (160,26)=#0102FC~#0000FF (5,5)=#000000~#000000
+[Vanilla] modulator 0.5:        (34,214)=#7E0101~#7F0000 (286,214)=#007E01~#007F00
+                                (160,26)=#01017E~#00007F
+[Vanilla] shrunken and shifted: (34,214)=#000000 ... (192,120)=#5F227E~#602080
+```
+
+Three frames, each a check that fails for a different reason:
+
+- **Colours arrive through the interpolator.** Red, green and blue vertices;
+  pixels next to each vertex must be that colour and pixels outside the triangle
+  must be the clear colour. Sabotaging the attribute locations (swapping 0 and 1)
+  turns the frame black — no SDL call reports that as an error.
+- **`ColorModulator` is read from its std140 offset.** It sits at byte 64 of
+  `DynamicTransforms`, after `ModelViewMat`; drawing the same frame with 0.5 must
+  halve every channel. Writing it at offset 80 instead (`ModelOffset`) turns the
+  frame black, because the shader then multiplies by zero and discards — which is
+  how a wrong uniform layout presents itself.
+- **Each uniform block reaches its own slot.** The last frame makes the block
+  contents non-interchangeable: `Projection` halves the triangle and
+  `DynamicTransforms` shifts it right by 0.6, and the two orders give visibly
+  different images (`0.5·(x+0.6)` puts the left edge at x = 0.1 NDC, `0.5·x + 0.6`
+  at 0.4). The sample at x = 0.2 is inside the triangle only if each matrix
+  arrived at its own block. Swapping the two blocks' data turns that pixel black.
+
+The vertex input state is built from reflection for locations and widths, and
+from the vertex data for formats and offsets: `Position` is `vec3` and `Color` is
+`vec4` in the shader, but the *buffer* could hold either as packed bytes. This
+test uses unpacked floats because Minecraft's packed `UBYTE4_NORM` colour is a
+separate problem — the format belongs to the pipeline, not the shader.
+
+What it does not cover: sampling (no sampler is bound yet), Minecraft's real
+vertex formats, per-draw uniform updates at scale, or the pipeline state vanilla
+chooses (this uses the demo's defaults: triangle list, depth test, no blend).
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
@@ -436,6 +483,22 @@ does not. Comparing the bytes themselves (two different hashes) was the check
 that could actually fail. Same rule as ever — pick the observation that would
 differ if the thing under test were broken, and here "length" was not it.
 
+**"SDL ignores the push slot" was a probe that changed two things at once.** The
+test pushes two uniform blocks per stage; to find out whether the slot index or
+the push order decides which one a block lands in, a probe pushed a half-strength
+`DynamicTransforms` at slot 1 and a full-strength one at slot 0, and the frame came
+back at half strength. That looked conclusive: the first push had reached
+`buffer(0)` regardless of its slot number, contradicting SDL's own Metal backend,
+which binds `vertexUniformBuffers[slot]` at `index:slot`. It was not conclusive.
+`position_color.fsh` multiplies by `ColorModulator` too, and the probe had left
+the *fragment* stage's push at 0.5 — the halving came from there, and the vertex
+stage's slots were never tested. Redoing it with the matrices made
+non-interchangeable (a translation against a scaled projection, which compose to
+different images) showed the slots work exactly as documented, and the test now
+checks that instead. Two lessons, both already written down elsewhere in this
+document: change one thing per probe, and prefer an observation that would differ
+if the thing under test were broken.
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
@@ -480,14 +543,16 @@ The composite proves the boundary; it is not the renderer. Claim 7 reordered thi
 list: transport is cheap, so the work that matters is what gets rendered and
 where it is drawn, not how the pixels cross to GL.
 
-- **Draw something with a vanilla program.** Claim 11 says vanilla's GLSL
-  compiles; nothing has drawn with it. The smallest honest next step is one
-  vanilla pair (terrain, or something simpler like `position_color`) with a real
-  pipeline: reflection → `SDL_GPUVertexInputState`, a uniform buffer laid out
-  from the shader's block, a texture, and a frame whose pixels are checked
-  against a known input. That is where the remaining impedance appears —
-  Minecraft's vertex formats, the `DynamicTransforms`/`Projection` blocks it
-  updates per draw, and the render state that is currently hand-written.
+- **A vanilla program that samples a texture.** Claim 12 draws with
+  `position_color`, which has no sampler. `core/rendertype_text` (or
+  `position_tex_color`) adds the sampler path: `GlslPrep` puts samplers in set 2,
+  `bindFragmentSamplers` fills `texture(0)`/`sampler(0)`, and the filter/sampler
+  objects decide the result. Until a textured vanilla shader draws, the most
+  common vanilla program shape is untested.
+- **A vertex format bridge.** The test supplies unpacked floats. Minecraft's
+  `DefaultVertexFormat` entries are packed (`UBYTE4_NORM` colours, `SHORT` UVs,
+  `USHORT` positions in some formats), and the pipeline's attribute formats must
+  be translated from those declarations — which is where a real renderer starts.
 - **Then feed it the real scene.** With one program drawing, the question is
   what geometry to give it: the block-mesh work described in the integration
   path, or a first pass that renders vanilla's own terrain programs against a
@@ -533,9 +598,13 @@ where it is drawn, not how the pixels cross to GL.
   table (`PIPELINE_VARIANTS`) is hand-written from reading `RenderPipelines`.
   A renderer needs the real (source, defines) pairs at draw time, which is a
   property of the pipeline definition, not of the shader file.
-- **Reflection is not yet turned into an `SDL_GPUVertexInputState`.** `GlslPrep`
-  knows that `a_position` is location 0 and three components; nothing consumes
-  that for pipeline creation.
+- **Turning reflection into an `SDL_GPUVertexInputState` is a test-local
+  method, not an API.** `SdlGpuVanillaProgramTest.vertexInput` does it for one
+  shader, and it has to consult the vertex data for formats and offsets anyway.
+  A renderer needs the same logic keyed on Minecraft's vertex formats.
+- **No vanilla shader with a sampler has been drawn.** Claim 12's shader has no
+  textures; set 2, `bindFragmentSamplers` and sampler state are untested against
+  vanilla GLSL.
 - **SPIR-V is compiled without optimisation and never cached.** Every shader
   costs a shaderc + SPIRV-Cross pass at startup. The prewarm cache from the
   bgfx era is where that goes next, keyed on (asset, stage, defines, backend).
@@ -575,6 +644,7 @@ where it is drawn, not how the pixels cross to GL.
 ./gradlew runOffscreenBenchmark              # per-frame cost of render + readback
 ./gradlew runGlslPipeline                    # GLSL -> SPIR-V -> MSL, rendered + compared
 ./gradlew runVanillaShaderCensus             # compile every vanilla shader pair
+./gradlew runVanillaProgram                  # draw with one, pixels checked
 tools/build-shadercross.sh                   # build SDL_shadercross (vendored, once)
 ./gradlew runClient                          # probe only; safe, read-only
 ./gradlew runClient -PthermiteDemoWindow     # SDL-owned window + pixel readback

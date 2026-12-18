@@ -231,6 +231,26 @@ public final class SdlGpuCommandBuffer {
     }
 
     /**
+     * Pushes uniform data to a fragment-stage slot. Same contract as
+     * {@link #pushVertexUniformData}: the slot is the fragment shader's
+     * {@code [[buffer(slot)]]} index, the stage has its own slot space, and the
+     * push applies to the next indexed draws in this command buffer.
+     *
+     * @param slot        the fragment shader's uniform-buffer slot index
+     * @param data        the data to push, laid out per std140
+     * @param lengthBytes number of bytes to copy
+     * @throws IllegalStateException if the buffer has already been submitted
+     */
+    public void pushFragmentUniformData(int slot, MemorySegment data, int lengthBytes)
+            throws Throwable {
+        checkLive();
+        if (data == null) {
+            throw new NullPointerException("data");
+        }
+        SDL_PushGPUFragmentUniformData.invokeExact(handle, slot, data, lengthBytes);
+    }
+
+    /**
      * Submits this command buffer to the GPU. After submit, this object is
      * invalid and any further method call throws {@link IllegalStateException}.
      *
