@@ -12,6 +12,7 @@ import net.minecraft.client.renderer.LevelRenderer;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -26,6 +27,34 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(LevelRenderer.class)
 abstract class LevelRendererMixin {
+
+    /**
+     * The sections {@code cullTerrain} kept for this frame. Vanilla iterates it in
+     * {@code prepareChunkRenders} to build the per-frame uniform array, which is
+     * exactly the list of sections this frame will draw — so that is where it is
+     * read, rather than at the head of {@code renderLevel}, where the cull has not
+     * run yet and the field still holds the previous frame's list.
+     */
+    @Shadow
+    private it.unimi.dsi.fastutil.objects.ObjectArrayList<
+            net.minecraft.client.renderer.chunk.SectionRenderDispatcher.RenderSection>
+            visibleSections;
+
+    @Inject(method = "prepareChunkRenders", at = @At("HEAD"))
+    private void thermite$captureVisible(org.joml.Matrix4fc matrix, double cameraX,
+                                         double cameraY, double cameraZ,
+                                         org.spongepowered.asm.mixin.injection.callback
+                                                 .CallbackInfoReturnable<
+                                                 net.minecraft.client.renderer.chunk
+                                                         .ChunkSectionsToRender> cir) {
+        java.util.List<FrameState.Origin> origins = new java.util.ArrayList<>(
+                visibleSections.size());
+        for (var section : visibleSections) {
+            var origin = section.getRenderOrigin();
+            origins.add(new FrameState.Origin(origin.getX(), origin.getY(), origin.getZ()));
+        }
+        FrameState.captureVisible(origins);
+    }
 
     @Inject(method = "renderLevel", at = @At("HEAD"))
     private void thermite$captureFrame(GraphicsResourceAllocator allocator,

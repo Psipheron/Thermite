@@ -665,12 +665,84 @@ Four checks, each able to fail for its own reason:
 The checks are ordered so the evidence is logged before any of them throws: the
 first version threw on the first mismatch and hid the two that followed.
 
+**17. The whole view draws in one pass: every section the game culled in.**
+The section draw before this one was a sample. This is the frame: the sections
+are `LevelRenderer.visibleSections` for the frame being drawn, the meshes are the
+ones the game uploaded for them, and the matrices are `renderLevel`'s own.
+
+```
+Thermite: moved to (-339.5, -24.0, -200.5) at surface -64 looking down, for the whole-view pass
+Thermite: whole view — 94 sections visible, 63 drawn, 0 without a mesh, 0 not quads,
+                        31 near plane, 5233 KiB of vertices, 251202 indices
+Thermite: whole view — 167468 vertices in one buffer
+Thermite: whole view — 49946 px covered (65% of the frame), 1695 distinct colours,
+                        bounding box [0, 0, 319, 239]
+Thermite: whole view — 49946 px inside the projected boxes, 0 outside; the boxes cover 74767 px
+Thermite: whole view PASSED
+```
+
+The pieces:
+
+- **The frame's section list.** `LevelRendererMixin` shadows `visibleSections`
+  (an `ObjectArrayList<RenderSection>`) and copies the origins at the head of
+  `prepareChunkRenders` — not at the head of `renderLevel`, where the cull has not
+  run and the field still holds the previous frame. Sections are looked up in a
+  per-origin store that `RenderSection.upload` fills, bounded at 96 MiB with
+  oldest-first eviction, so a frame can draw a thousand sections without keeping
+  a count cap that silently drops them.
+- **Two buffers, one draw per section.** Every section's vertices go into one
+  buffer and every section's indices into another; `firstIndex` and `firstVertex`
+  select a section's slice. 47 sections cost 2 buffer creations, not 94.
+- **Sections that straddle the near plane are left out and counted** (31 of 94
+  here, because the camera was inside a hillside of a corrupted world). Their
+  corners are behind the camera, so a CPU projection cannot say where they belong
+  and drawing them would put pixels outside every box the test can check.
+- **The check.** Every covered pixel must land inside the union of the drawn
+  sections' projected boxes: 49,946 inside, 0 outside. The union is rasterised on
+  the CPU from each section's eight projected corners (scanline fill of the convex
+  hull), so a section drawn at the wrong `ChunkPosition`, or with the wrong
+  matrix, lands outside it. A draw covering less than a fifth of the masked area
+  fails as "sections are missing".
+- **A vantage point, because the world is a copy of a corrupted one.** Before
+  anything is captured the player is teleported 40 blocks above the surface height
+  and pitched 35° down; a camera inside terrain is all near-plane sections and
+  nothing to compare. This writes to the player position of the disposable save.
+
+What the frame does not have yet: any layer other than `SOLID` (cutout leaves,
+translucent water and glass are missing), entities, sky, and compositing into the
+game's own window.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
 evidence, a plausible-looking setting that was plainly wrong, an assumption
 carried over from the previous iteration that no longer held, or a measurement
 that could not have failed for the reason under test.
+
+**Only four uniform pushes take effect, and a whole view needs more.** The
+whole-view pass pushed a `ChunkSection` block per section and drew: 47 pushes, 47
+draws, and a black frame every time. Bisecting it needed seconds, not minutes, so
+it went into a standalone test (`runMultiDraw`) that draws N quads and moves each
+one with its own pushed `ModelOffset`:
+
+```
+[MultiDraw] 1 draw(s):  1482 px, box [6, 101, 44, 138]
+[MultiDraw] 2 draw(s):  2926 px, box [6, 101, 82, 138]
+[MultiDraw] 3 draw(s):  4408 px, box [6, 101, 121, 138]
+[MultiDraw] 4 draw(s):  5852 px, box [6, 101, 159, 138]
+[MultiDraw] 5 draw(s):  5852 px, box [6, 101, 159, 138]   ← unchanged, and so on
+```
+
+Every draw moves its quad one place further right, so the pixel count stops
+growing exactly when the pushes stop being applied: **four pushes per slot per
+command buffer**, matching the four uniform slots SDL_GPU documents. Keeping the
+pushed memory alive until after submit did not change it, so it is not a lifetime
+bug in the harness — SDL_GPU simply holds four blocks. The fix was to stop needing
+a push per draw: each section's `ChunkPosition - CameraBlockPos + CameraOffset` is
+a constant vector, so it is added to the section's vertex positions on the CPU
+while the frame's buffers are built, every uniform is pushed once, and the draws
+select their slice with `firstVertex`/`firstIndex`. 167,468 vertices cost one pass
+of float adds and turn 47 pushes into 4.
 
 **`CameraOffset` is not the camera's fractional position.** The name says it is,
 and writing `camera - floor(camera)` looked obviously right. `GlobalSettingsUniform`
@@ -1037,6 +1109,7 @@ where it is drawn, not how the pixels cross to GL.
 ./gradlew runVanillaProgram                  # draw with one, pixels checked
 ./gradlew runVanillaTexturedProgram          # textured + packed vertices, pixels checked
 ./gradlew runVanillaBlockMesh                # block format, indexed quads, lightmap
+./gradlew runMultiDraw                       # several draws per pass: finds the 4-push limit
 ./gradlew prepareTestWorld                    # copy the save the tests may open
 ./gradlew runClient -PthermiteSectionDraw --args='--quickPlaySingleplayer "Thermite Test"'
                                              # in-game: game atlas, real section mesh,

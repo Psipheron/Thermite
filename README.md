@@ -45,6 +45,10 @@ What works today:
 - `./gradlew runVanillaBlockMesh` — draws indexed quads with `core/block` in
   Minecraft's real 32-byte block vertex (normal dropped as unused, `UV2` as an
   integer attribute, lightmap bound to the vertex stage), checking pixels.
+- `./gradlew runMultiDraw` — draws several quads in one pass, each moved by its
+  own pushed uniform, and counts how many pushes take effect: four, because
+  SDL_GPU holds four per slot. That limit is why the whole-view pass bakes the
+  per-section offset into the vertices instead.
 - `./gradlew runClient -PthermiteSectionDraw` — opt-in, needs `prepareTestWorld`
   first: uploads the game's block atlas to SDL_GPU and draws the captured
   chunk-section mesh with `core/terrain`, checking the atlas colours, the sampled

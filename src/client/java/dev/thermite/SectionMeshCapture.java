@@ -41,15 +41,70 @@ public final class SectionMeshCapture {
         }
     }
 
-    /** How many sections to keep; the test picks one that is in front of the camera. */
+    /** How many sections the single-section test keeps to choose from. */
     private static final int MAX_CAPTURED = 40;
+
+    /**
+     * Keeps every section's SOLID mesh, keyed by origin and layer, so a whole-view
+     * draw can look up the geometry for each section the game culls in.
+     *
+     * <p>Bounded by bytes rather than by count: a section mesh is tens of kilobytes
+     * and a render distance of 8 can hold well over a thousand of them, so a count
+     * cap either wastes memory on a small world or silently drops sections in a big
+     * one. The oldest entries go first, and sections rebuild often enough that
+     * evicting one only costs a redraw.
+     */
+    private static final long MESH_BUDGET_BYTES = 96L * 1024 * 1024;
+
+    private record Key(int x, int y, int z, String layer) {}
+
     private static final java.util.List<Captured> CAPTURED =
             java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+    private static final java.util.LinkedHashMap<Key, Captured> MESHES =
+            new java.util.LinkedHashMap<>(1024, 0.75f, true);
+    private static long meshBytes;
 
     /** Every section captured so far, oldest first. */
     public static java.util.List<Captured> captured() {
         synchronized (CAPTURED) {
             return java.util.List.copyOf(CAPTURED);
+        }
+    }
+
+    /** The mesh the game uploaded for this section and layer, or null. */
+    public static Captured mesh(int x, int y, int z, String layer) {
+        synchronized (MESHES) {
+            return MESHES.get(new Key(x, y, z, layer));
+        }
+    }
+
+    /** How many sections' meshes are held, and how many bytes they take. */
+    public static int held() {
+        synchronized (MESHES) {
+            return MESHES.size();
+        }
+    }
+
+    public static long heldBytes() {
+        synchronized (MESHES) {
+            return meshBytes;
+        }
+    }
+
+    private static void store(int x, int y, int z, String layer, Captured captured) {
+        synchronized (MESHES) {
+            Key key = new Key(x, y, z, layer);
+            Captured previous = MESHES.put(key, captured);
+            if (previous != null) {
+                meshBytes -= previous.vertices().length;
+            }
+            meshBytes += captured.vertices().length;
+            var iterator = MESHES.entrySet().iterator();
+            while (meshBytes > MESH_BUDGET_BYTES && iterator.hasNext()) {
+                var entry = iterator.next();
+                meshBytes -= entry.getValue().vertices().length;
+                iterator.remove();
+            }
         }
     }
 
@@ -65,31 +120,33 @@ public final class SectionMeshCapture {
         if (mesh == null || origin == null || !layer.equals("SOLID")) {
             return;
         }
-        synchronized (CAPTURED) {
-            if (CAPTURED.size() >= MAX_CAPTURED) {
-                return;
-            }
-            // Sections are re-uploaded whenever they are rebuilt; keep the list to
-            // distinct positions so a rebuilt section does not crowd out its neighbours.
-            for (Captured seen : CAPTURED) {
-                if (seen.originX() == origin.getX() && seen.originY() == origin.getY()
-                        && seen.originZ() == origin.getZ()) {
-                    return;
-                }
-            }
-        }
         boolean firstReport = DONE.compareAndSet(false, true);
         try {
             VertexFormat format = mesh.drawState().format();
             SdlGpuVertexFormat.Layout layout = MinecraftVertexFormats.layout(format);
             byte[] bytes = new byte[mesh.vertexBuffer().remaining()];
             mesh.vertexBuffer().duplicate().get(bytes);
+            Captured captured = new Captured(bytes, mesh.drawState().vertexCount(),
+                    mesh.drawState().indexCount(), String.valueOf(mesh.drawState().mode()),
+                    String.valueOf(mesh.drawState().indexType()), layout,
+                    String.valueOf(format), origin.getX(), origin.getY(), origin.getZ());
+            store(origin.getX(), origin.getY(), origin.getZ(), layer, captured);
+            // The small list is for choosing a sample; it wants distinct positions so
+            // one rebuilt section cannot fill it. The store above always keeps the
+            // newest mesh for every position.
             synchronized (CAPTURED) {
-                if (CAPTURED.size() < MAX_CAPTURED) {
-                    CAPTURED.add(new Captured(bytes, mesh.drawState().vertexCount(),
-                            mesh.drawState().indexCount(), String.valueOf(mesh.drawState().mode()),
-                            String.valueOf(mesh.drawState().indexType()), layout,
-                            String.valueOf(format), origin.getX(), origin.getY(), origin.getZ()));
+                if (CAPTURED.size() < MAX_CAPTURED && !CAPTURED.contains(captured)) {
+                    boolean seen = false;
+                    for (Captured known : CAPTURED) {
+                        if (known.originX() == origin.getX() && known.originY() == origin.getY()
+                                && known.originZ() == origin.getZ()) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) {
+                        CAPTURED.add(captured);
+                    }
                 }
             }
             if (!firstReport) {

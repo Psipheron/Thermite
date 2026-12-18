@@ -25,7 +25,10 @@ public final class FrameState {
     public record Frame(float[] view, float[] projection, float[] cullingProjection,
                  double cameraX, double cameraY, double cameraZ,
                  float yaw, float pitch, int windowWidth, int windowHeight,
-                 String identified) {}
+                 String identified, java.util.List<Origin> visible) {}
+
+    /** A section's origin in world blocks, which is what {@code ChunkPosition} takes. */
+    public record Origin(int x, int y, int z) {}
 
     private static volatile Frame frame;
 
@@ -93,10 +96,29 @@ public final class FrameState {
         }
         Vector3f eye = camera == null ? null : new Vector3f((float) camera.position().x,
                 (float) camera.position().y, (float) camera.position().z);
+        java.util.List<Origin> visible = frame == null
+                ? java.util.List.of() : frame.visible();
         frame = new Frame(view == null ? null : toFloats(view), projection, culling,
                 eye == null ? 0 : eye.x, eye == null ? 0 : eye.y, eye == null ? 0 : eye.z,
                 camera == null ? 0 : camera.yRot(), camera == null ? 0 : camera.xRot(),
-                windowWidth, windowHeight, notes.toString());
+                windowWidth, windowHeight, notes.toString(), visible);
+    }
+
+    /**
+     * Called from the mixin on {@code LevelRenderer.prepareChunkRenders}, with the
+     * sections the game culled in for <em>this</em> frame. {@code renderLevel} runs
+     * the cull itself, so its own entry point sees the previous frame's list; this
+     * one runs where the list is read.
+     */
+    public static void captureVisible(java.util.List<Origin> origins) {
+        Frame current = frame;
+        if (current == null) {
+            return;
+        }
+        frame = new Frame(current.view(), current.projection(), current.cullingProjection(),
+                current.cameraX(), current.cameraY(), current.cameraZ(), current.yaw(),
+                current.pitch(), current.windowWidth(), current.windowHeight(),
+                current.identified(), java.util.List.copyOf(origins));
     }
 
     /** A rotation: last row {@code 0,0,0,1} and an orthonormal 3x3 block. */

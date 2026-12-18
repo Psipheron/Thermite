@@ -88,6 +88,10 @@ final class SectionDrawTest {
 
     private static final int WIDTH = 320;
     private static final int HEIGHT = 240;
+
+    /** The whole-view pass renders at the window's aspect at half height. */
+    private static final int VIEW_WIDTH = 320;
+    private static final int VIEW_HEIGHT = 240;
     private static final SdlGpuRenderPass.SdlFColor CLEAR = SdlGpuRenderPass.SdlFColor.BLACK;
 
     /** Red, so covered pixels cannot be confused with the clear colour. */
@@ -98,6 +102,8 @@ final class SectionDrawTest {
 
     private static boolean done;
     private static boolean ran;
+    private static boolean positioned;
+    private static long positionedAtNanos;
     private static boolean checkedWorld;
     private static long firstMeshNanos;
     private static boolean quitAttempted;
@@ -151,6 +157,21 @@ final class SectionDrawTest {
             }
             log.info("Thermite: section draw in disposable save \"{}\"", folder);
         }
+        // Move the player to a viewpoint the whole-view pass can be judged from before
+        // anything is captured: where they happen to log in may be inside a hillside, and
+        // a frame full of sections that straddle the near plane has no projected boxes to
+        // check against. This writes to the player's position in a disposable save.
+        if (!positioned) {
+            if (!positionForView(log, client)) {
+                return;
+            }
+            positioned = true;
+            positionedAtNanos = System.nanoTime();
+            return;
+        }
+        if (System.nanoTime() - positionedAtNanos < 4_000_000_000L) {
+            return;   // let the world stream in and sections compile around the new spot
+        }
         List<SectionMeshCapture.Captured> meshes = SectionMeshCapture.captured();
         if (meshes.isEmpty()) {
             firstMeshNanos = System.nanoTime();
@@ -191,6 +212,38 @@ final class SectionDrawTest {
         } catch (Throwable t) {
             log.error("Thermite: section draw failed", t);
         }
+    }
+
+    /**
+     * Puts the player above their own position, looking down, and returns whether the
+     * teleport was possible.
+     *
+     * <p>Flying was not enough: a camera parked in a hillside sees nothing but sections
+     * that straddle its near plane, and those are the ones the whole-view check cannot
+     * project. Forty blocks of clearance gives the view a horizon.
+     */
+    private static boolean positionForView(Logger log, Minecraft client) {
+        var level = client.level;
+        var player = client.player;
+        var server = client.getSingleplayerServer();
+        if (level == null || player == null || server == null) {
+            return false;
+        }
+        int x = (int) Math.floor(player.getX());
+        int z = (int) Math.floor(player.getZ());
+        int surface = level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types
+                .WORLD_SURFACE, x, z);
+        double targetY = surface + 40;
+        var players = server.getPlayerList().getPlayers();
+        if (players.isEmpty()) {
+            return false;
+        }
+        var serverPlayer = players.get(0);
+        serverPlayer.teleportTo(server.overworld(), x + 0.5, targetY, z + 0.5,
+                java.util.Set.of(), serverPlayer.getYRot(), 35f, true);
+        log.info("Thermite: moved to ({}, {}, {}) at surface {} looking down, for the "
+                        + "whole-view pass", x + 0.5, targetY, z + 0.5, surface);
+        return true;
     }
 
     /**
@@ -279,6 +332,7 @@ final class SectionDrawTest {
                     lightmap, sampler);
             drawWithGameCamera(log, device, compiler, target, meshes, atlas, atlasTexture,
                     lightmap, sampler);
+            drawWholeView(log, device, compiler, atlas, atlasTexture, lightmap, sampler);
         }
     }
 
@@ -826,6 +880,442 @@ final class SectionDrawTest {
         }
     }
 
+    // ── Part 4: the whole view ───────────────────────────────────────────────
+
+    /**
+     * Draws every section the game culled in for this frame, in one pass, with one
+     * draw call per section, and checks the result against a CPU projection of the
+     * same boxes.
+     *
+     * <p>This is the first thing here that is not a sample: the section list is the
+     * game's own {@code LevelRenderer.visibleSections} for the frame, the meshes are
+     * the ones the game uploaded for those sections, and the matrices are the ones
+     * {@code renderLevel} was called with. What is missing from a picture of the world
+     * is what the test reports: layers other than {@code SOLID}, entities, the sky.
+     *
+     * <p>One vertex buffer and one index buffer hold every section, with
+     * {@code vertexOffset} and {@code firstIndex} selecting one section's slice, so a
+     * frame costs two buffer creations instead of one pair per section.
+     */
+    private static void drawWholeView(Logger log, SdlGpuDevice device,
+                                      SdlGpuShaderCompiler compiler, BlockAtlas.Snapshot atlas,
+                                      SdlGpuTexture atlasTexture, SdlGpuTexture lightmap,
+                                      SdlGpuSampler sampler) throws Throwable {
+        FrameState.Frame frame = FrameState.latest();
+        if (frame == null || frame.view() == null || frame.projection() == null) {
+            log.warn("Thermite: whole view FAILED — frame state missing");
+            return;
+        }
+        List<FrameState.Origin> visible = frame.visible();
+        if (visible.isEmpty()) {
+            log.warn("Thermite: whole view FAILED — no visible sections captured");
+            return;
+        }
+
+        // Collect the geometry first: everything in one vertex buffer, one index
+        // buffer, and a per-section slice.
+        List<SectionMeshCapture.Captured> drawn = new ArrayList<>();
+        List<FrameState.Origin> drawnOrigins = new ArrayList<>();
+        int missing = 0;
+        int skipped = 0;
+        int nearClipped = 0;
+        int vertexBytes = 0;
+        int indexCount = 0;
+        for (FrameState.Origin origin : visible) {
+            SectionMeshCapture.Captured mesh = SectionMeshCapture.mesh(origin.x(), origin.y(),
+                    origin.z(), "SOLID");
+            if (mesh == null) {
+                missing++;
+                continue;
+            }
+            if (!mesh.mode().equals("QUADS") || mesh.vertexCount() <= 0) {
+                skipped++;
+                continue;
+            }
+            if (nearestCornerClipW(origin, frame) < 1f) {
+                // A section that straddles the near plane has no projected box: some of
+                // its corners are behind the camera, so a CPU projection cannot say where
+                // it should appear. Drawing it would put pixels outside every box the test
+                // can check, so it is left out and counted.
+                nearClipped++;
+                continue;
+            }
+            drawn.add(mesh);
+            drawnOrigins.add(origin);
+            vertexBytes += mesh.vertices().length;
+            indexCount += mesh.vertexCount() / 4 * 6;
+        }
+        log.info("Thermite: whole view — {} sections visible, {} drawn, {} without a mesh, "
+                        + "{} not quads, {} near plane, {} KiB of vertices, {} indices",
+                visible.size(), drawn.size(), missing, skipped, nearClipped,
+                vertexBytes / 1024, indexCount);
+        if (drawn.isEmpty()) {
+            log.warn("Thermite: whole view FAILED — nothing to draw");
+            return;
+        }
+
+        try (SdlGpuOffscreenTarget view = SdlGpuOffscreenTarget.create(device, VIEW_WIDTH,
+                VIEW_HEIGHT)) {
+            MinecraftShaderCorpus.Corpus corpus = MinecraftShaderCorpus.read(
+                    MinecraftShaderCorpus.locate());
+            GlslPrep.Prepared prepared = GlslPrep.prepare(
+                    corpus.pairs().get("core/terrain").vertex(),
+                    corpus.pairs().get("core/terrain").fragment(), corpus.includes());
+            SdlGpuShaderCompiler.Compiled vsCompiled = compiler.compileGlsl("core/terrain.vsh",
+                    prepared.vertex(), SdlGpuShaderCompiler.STAGE_VERTEX, "main");
+            SdlGpuShaderCompiler.Compiled fsCompiled = compiler.compileGlsl("core/terrain.fsh",
+                    prepared.fragment(), SdlGpuShaderCompiler.STAGE_FRAGMENT, "main");
+            SdlGpuShaderCompiler.Compiled[] compiled = {vsCompiled, fsCompiled};
+            SdlGpuVertexFormat.Layout layout = drawn.get(0).layout();
+            SdlGpuShader vs = compiler.createShader(device, vsCompiled,
+                    vsCompiled.uniformBlocks().size());
+            try (vs) {
+                SdlGpuShader fs = compiler.createShader(device, fsCompiled,
+                        fsCompiled.uniformBlocks().size());
+                try (fs) {
+                    SdlGpuGraphicsPipeline pipeline = device.createGraphicsPipeline(
+                            SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, view.format(),
+                            device.preferredDepthStencilFormat(),
+                            layout.toVertexInput(vsCompiled.reflection().inputs()), vs, fs,
+                            SDL_GPU_CULLMODE_NONE);
+                    try (pipeline) {
+                        byte[] vertices = new byte[vertexBytes];
+                        short[] indices = new short[indexCount];
+                        int[] vertexStart = new int[drawn.size()];
+                        int[] firstIndex = new int[drawn.size()];
+                        int[] indexLength = new int[drawn.size()];
+                        int vertexCursor = 0;
+                        int indexCursor = 0;
+                        int quadVertexCursor = 0;
+                        int positionOffset = layout.offsets().get(0);
+                        java.nio.FloatBuffer vertexFloats = ByteBuffer.wrap(vertices)
+                                .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+                        for (int i = 0; i < drawn.size(); i++) {
+                            SectionMeshCapture.Captured mesh = drawn.get(i);
+                            System.arraycopy(mesh.vertices(), 0, vertices, vertexCursor,
+                                    mesh.vertices().length);
+                            // Bake the section's camera-relative offset into its positions:
+                            // terrain.vsh adds (ChunkPosition - CameraBlockPos) + CameraOffset,
+                            // and only four uniform pushes per slot take effect in a pass, so
+                            // 47 sections cannot each have their own. Moving the vertices is
+                            // exact — the same float addition the shader would do — and lets
+                            // one push serve every draw.
+                            FrameState.Origin origin = drawnOrigins.get(i);
+                            float offsetX = (float) (origin.x() - frame.cameraX());
+                            float offsetY = (float) (origin.y() - frame.cameraY());
+                            float offsetZ = (float) (origin.z() - frame.cameraZ());
+                            int firstFloat = vertexCursor / Float.BYTES;
+                            int stride = layout.pitch() / Float.BYTES;
+                            for (int v = 0; v < mesh.vertexCount(); v++) {
+                                int base = firstFloat + v * stride + positionOffset / Float.BYTES;
+                                vertexFloats.put(base, vertexFloats.get(base) + offsetX);
+                                vertexFloats.put(base + 1, vertexFloats.get(base + 1) + offsetY);
+                                vertexFloats.put(base + 2, vertexFloats.get(base + 2) + offsetZ);
+                            }
+                            vertexStart[i] = vertexCursor / layout.pitch();
+                            System.arraycopy(SdlGpuQuadIndex.expand(mesh.vertexCount()), 0,
+                                    indices, indexCursor, mesh.vertexCount() / 4 * 6);
+                            firstIndex[i] = indexCursor;
+                            indexLength[i] = mesh.vertexCount() / 4 * 6;
+                            vertexCursor += mesh.vertices().length;
+                            indexCursor += mesh.vertexCount() / 4 * 6;
+                            quadVertexCursor += mesh.vertexCount();
+                        }
+                        log.info("Thermite: whole view — {} vertices in one buffer",
+                                quadVertexCursor);
+                        int mismatched = 0;
+                        for (SectionMeshCapture.Captured mesh : drawn) {
+                            if (mesh.vertices().length != mesh.vertexCount() * layout.pitch()) {
+                                mismatched++;
+                            }
+                        }
+                        log.info("Thermite: whole view — pitch {}; {} sections whose bytes are "
+                                        + "not vertices*pitch",
+                                layout.pitch(), mismatched);
+
+                        SdlGpuBuffer vertexBuffer = device.createBuffer(
+                                SDL_GPU_BUFFERUSAGE_VERTEX, vertices.length);
+                        try (vertexBuffer) {
+                            SdlGpuBuffer indexBuffer = device.createBuffer(
+                                    SDL_GPU_BUFFERUSAGE_INDEX,
+                                    indices.length * Short.BYTES);
+                            try (indexBuffer) {
+                                SdlGpuUpload.bytes(device, vertexBuffer, vertices,
+                                        "whole view vertices");
+                                SdlGpuUpload.shorts(device, indexBuffer, indices,
+                                        "whole view indices");
+
+                                // The vertices are camera-relative now, so the shader's
+                                // camera block is zero and ChunkPosition is zero for every
+                                // section: one push of each block covers the whole frame.
+                                CameraGlobals globals = new CameraGlobals(0, 0, 0, 0f, 0f, 0f);
+
+                                float[] pixels = renderWholeView(view, pipeline, vertexBuffer,
+                                        indexBuffer, drawnOrigins, vertexStart, firstIndex,
+                                        indexLength, atlasTexture, atlas, lightmap, sampler,
+                                        compiled, frame, globals, layout);
+
+                                writePng(pixels, VIEW_WIDTH, VIEW_HEIGHT,
+                                        "whole-view-" + VIEW_WIDTH + "x" + VIEW_HEIGHT + ".png");
+                                int[] drawnBox = boundingBox(pixels, VIEW_WIDTH, VIEW_HEIGHT);
+                                int covered = countCovered(pixels, VIEW_WIDTH, VIEW_HEIGHT);
+                                int colours = distinctColours(pixels, VIEW_WIDTH, VIEW_HEIGHT);
+                                log.info("Thermite: whole view — {} px covered ({}% of the "
+                                                + "frame), {} distinct colours, bounding box {}",
+                                        covered, Math.round(100f * covered
+                                                / (VIEW_WIDTH * (long) VIEW_HEIGHT)), colours,
+                                        java.util.Arrays.toString(drawnBox));
+
+                                // Every covered pixel has to fall inside the union of the
+                                // boxes the camera projects the drawn sections into. A
+                                // section drawn at the wrong ChunkPosition, or with the
+                                // wrong matrix, lands outside that union.
+                                boolean[] mask = new boolean[VIEW_WIDTH * VIEW_HEIGHT];
+                                int masked = 0;
+                                for (FrameState.Origin origin : drawnOrigins) {
+                                    masked += fillProjectedBox(mask, frame, origin);
+                                }
+                                int inside = 0;
+                                int outside = 0;
+                                for (int y = 0; y < VIEW_HEIGHT; y++) {
+                                    for (int x = 0; x < VIEW_WIDTH; x++) {
+                                        int i = (y * VIEW_WIDTH + x) * 3;
+                                        if (pixels[i] + pixels[i + 1] + pixels[i + 2] <= 24) {
+                                            continue;
+                                        }
+                                        if (mask[y * VIEW_WIDTH + x]) {
+                                            inside++;
+                                        } else {
+                                            outside++;
+                                        }
+                                    }
+                                }
+                                log.info("Thermite: whole view — {} px inside the projected boxes,"
+                                                + " {} outside; the boxes cover {} px",
+                                        inside, outside, masked);
+                                String failure = null;
+                                if (outside > Math.max(64, inside / 100)) {
+                                    failure = outside + " covered pixels are outside every "
+                                            + "projected section box";
+                                } else if (inside < maskCoverageFloor(masked)) {
+                                    failure = "only " + inside + " of " + masked + " masked "
+                                            + "pixels were drawn, so sections are missing";
+                                }
+                                if (failure != null) {
+                                    throw new IllegalStateException("whole view: " + failure);
+                                }
+                                log.info("Thermite: whole view PASSED");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Draws every collected section; the uniform blocks are pushed per draw. */
+    private static float[] renderWholeView(SdlGpuOffscreenTarget view,
+                                           SdlGpuGraphicsPipeline pipeline,
+                                           SdlGpuBuffer vertexBuffer, SdlGpuBuffer indexBuffer,
+                                           List<FrameState.Origin> origins, int[] vertexStart,
+                                           int[] firstIndex, int[] indexLength,
+                                           SdlGpuTexture atlasTexture, BlockAtlas.Snapshot atlas,
+                                           SdlGpuTexture lightmap, SdlGpuSampler sampler,
+                                           SdlGpuShaderCompiler.Compiled[] compiled,
+                                           FrameState.Frame frame, CameraGlobals globals,
+                                           SdlGpuVertexFormat.Layout layout) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment pixels = arena.allocate(view.byteSize());
+            view.renderToRgba(CLEAR, (pass, width, height) -> {
+                SdlGpuCommandBuffer cmdbuf = pass.commandBuffer();
+                try (Arena tmp = Arena.ofConfined()) {
+                    for (int stage = 0; stage < compiled.length; stage++) {
+                        for (int slot = 0; slot < compiled[stage].uniformBlocks().size(); slot++) {
+                            String block = compiled[stage].uniformBlocks().get(slot);
+                            MemorySegment data = gameBlockData(tmp, block, frame, globals, atlas,
+                                    0, 0, 0);
+                            if (stage == 0) {
+                                cmdbuf.pushVertexUniformData(slot, data, (int) data.byteSize());
+                            } else {
+                                cmdbuf.pushFragmentUniformData(slot, data, (int) data.byteSize());
+                            }
+                        }
+                    }
+                }
+                pass.bindGraphicsPipeline(pipeline.handle());
+                pass.bindVertexBuffers(0, vertexBuffer);
+                pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+                pass.bindVertexSamplers(0, lightmap, sampler);
+                pass.bindFragmentSamplers(0, atlasTexture, sampler);
+                for (int i = 0; i < origins.size(); i++) {
+                    pass.drawIndexedPrimitives(indexLength[i], 1, firstIndex[i],
+                            vertexStart[i], 0);
+                }
+            }, pixels);
+            return toFloats(pixels, VIEW_WIDTH, VIEW_HEIGHT);
+        }
+    }
+
+    /** Pixel box of a section's eight projected corners, or null when one is behind. */
+    private static int[] projectBox(FrameState.Origin origin, FrameState.Frame frame) {
+        float[] viewProjection = multiply(frame.projection(), frame.view());
+        int left = Integer.MAX_VALUE, top = Integer.MAX_VALUE;
+        int right = Integer.MIN_VALUE, bottom = Integer.MIN_VALUE;
+        for (int corner = 0; corner < 8; corner++) {
+            float x = (float) (origin.x() + ((corner & 1) == 0 ? 0 : 16) - frame.cameraX());
+            float y = (float) (origin.y() + ((corner & 2) == 0 ? 0 : 16) - frame.cameraY());
+            float z = (float) (origin.z() + ((corner & 4) == 0 ? 0 : 16) - frame.cameraZ());
+            float clipW = viewProjection[3] * x + viewProjection[7] * y
+                    + viewProjection[11] * z + viewProjection[15];
+            if (clipW <= 1e-5f) {
+                return null;
+            }
+            float clipX = viewProjection[0] * x + viewProjection[4] * y
+                    + viewProjection[8] * z + viewProjection[12];
+            float clipY = viewProjection[1] * x + viewProjection[5] * y
+                    + viewProjection[9] * z + viewProjection[13];
+            int px = Math.round((clipX / clipW + 1f) / 2f * VIEW_WIDTH);
+            int py = Math.round((1f - clipY / clipW) / 2f * VIEW_HEIGHT);
+            left = Math.min(left, px);
+            right = Math.max(right, px);
+            top = Math.min(top, py);
+            bottom = Math.max(bottom, py);
+        }
+        return new int[] {left, top, right, bottom};
+    }
+
+    /** The smallest clip-space w of a section's eight corners: below 1 it straddles the near plane. */
+    private static float nearestCornerClipW(FrameState.Origin origin, FrameState.Frame frame) {
+        float[] viewProjection = multiply(frame.projection(), frame.view());
+        float min = Float.MAX_VALUE;
+        for (int corner = 0; corner < 8; corner++) {
+            float x = (float) (origin.x() + ((corner & 1) == 0 ? 0 : 16) - frame.cameraX());
+            float y = (float) (origin.y() + ((corner & 2) == 0 ? 0 : 16) - frame.cameraY());
+            float z = (float) (origin.z() + ((corner & 4) == 0 ? 0 : 16) - frame.cameraZ());
+            float clipW = viewProjection[3] * x + viewProjection[7] * y
+                    + viewProjection[11] * z + viewProjection[15];
+            min = Math.min(min, clipW);
+        }
+        return min;
+    }
+
+    /**
+     * Rasterises the convex hull of a section's eight projected corners into
+     * {@code mask} and returns how many pixels it set.
+     */
+    private static int fillProjectedBox(boolean[] mask, FrameState.Frame frame,
+                                        FrameState.Origin origin) {
+        float[] viewProjection = multiply(frame.projection(), frame.view());
+        float[][] points = new float[8][];
+        int n = 0;
+        for (int corner = 0; corner < 8; corner++) {
+            float x = origin.x() + ((corner & 1) == 0 ? 0 : 16);
+            float y = origin.y() + ((corner & 2) == 0 ? 0 : 16);
+            float z = origin.z() + ((corner & 4) == 0 ? 0 : 16);
+            float wx = (float) (x - frame.cameraX());
+            float wy = (float) (y - frame.cameraY());
+            float wz = (float) (z - frame.cameraZ());
+            float clipW = viewProjection[3] * wx + viewProjection[7] * wy
+                    + viewProjection[11] * wz + viewProjection[15];
+            if (clipW <= 1e-5f) {
+                return 0;   // straddles the near plane: no honest projected box
+            }
+            float clipX = viewProjection[0] * wx + viewProjection[4] * wy
+                    + viewProjection[8] * wz + viewProjection[12];
+            float clipY = viewProjection[1] * wx + viewProjection[5] * wy
+                    + viewProjection[9] * wz + viewProjection[13];
+            points[n++] = new float[] {(clipX / clipW + 1f) / 2f * VIEW_WIDTH,
+                    (1f - clipY / clipW) / 2f * VIEW_HEIGHT};
+        }
+        float[][] hull = convexHull(points, n);
+        if (hull.length < 3) {
+            return 0;
+        }
+        float minY = Float.MAX_VALUE;
+        float maxY = -Float.MAX_VALUE;
+        for (float[] point : hull) {
+            minY = Math.min(minY, point[1]);
+            maxY = Math.max(maxY, point[1]);
+        }
+        int set = 0;
+        int firstRow = Math.max(0, (int) Math.floor(minY));
+        int lastRow = Math.min(VIEW_HEIGHT - 1, (int) Math.ceil(maxY));
+        float[] crossings = new float[hull.length];
+        for (int row = firstRow; row <= lastRow; row++) {
+            float sample = row + 0.5f;
+            int count = 0;
+            for (int i = 0; i < hull.length; i++) {
+                float[] a = hull[i];
+                float[] b = hull[(i + 1) % hull.length];
+                if ((a[1] <= sample && b[1] > sample) || (b[1] <= sample && a[1] > sample)) {
+                    float t = (sample - a[1]) / (b[1] - a[1]);
+                    crossings[count++] = a[0] + t * (b[0] - a[0]);
+                }
+            }
+            java.util.Arrays.sort(crossings, 0, count);
+            for (int i = 0; i + 1 < count; i += 2) {
+                int from = Math.max(0, (int) Math.ceil(crossings[i] - 2f));
+                int to = Math.min(VIEW_WIDTH - 1, (int) Math.floor(crossings[i + 1] + 2f));
+                for (int x = from; x <= to; x++) {
+                    if (!mask[row * VIEW_WIDTH + x]) {
+                        mask[row * VIEW_WIDTH + x] = true;
+                        set++;
+                    }
+                }
+            }
+        }
+        return set;
+    }
+
+    /** A draw that covers less of the projected boxes than this is missing sections. */
+    private static int maskCoverageFloor(int masked) {
+        return masked / 5;
+    }
+
+    /** Convex hull of {@code n} points (Andrew's monotone chain, counter-clockwise). */
+    private static float[][] convexHull(float[][] points, int n) {
+        Integer[] order = new Integer[n];
+        for (int i = 0; i < n; i++) {
+            order[i] = i;
+        }
+        java.util.Arrays.sort(order, (a, b) -> points[a][0] != points[b][0]
+                ? Float.compare(points[a][0], points[b][0])
+                : Float.compare(points[a][1], points[b][1]));
+        float[][] chain = new float[2 * n + 1][];
+        int k = 0;
+        for (Integer i : order) {
+            while (k >= 2 && cross(chain[k - 2], chain[k - 1], points[i]) <= 0) {
+                k--;
+            }
+            chain[k++] = points[i];
+        }
+        for (int i = n - 2, lower = k + 1; i >= 0; i--) {
+            while (k >= lower && cross(chain[k - 2], chain[k - 1], points[order[i]]) <= 0) {
+                k--;
+            }
+            chain[k++] = points[order[i]];
+        }
+        return java.util.Arrays.copyOf(chain, Math.max(0, k - 1));
+    }
+
+    private static void writePng(float[] pixels, int width, int height, String name) {
+        try {
+            java.awt.image.BufferedImage image = new java.awt.image.BufferedImage(width, height,
+                    java.awt.image.BufferedImage.TYPE_INT_RGB);
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) {
+                    int i = (y * width + x) * 3;
+                    int rgb = ((int) pixels[i] << 16) | ((int) pixels[i + 1] << 8)
+                            | (int) pixels[i + 2];
+                    image.setRGB(x, y, rgb);
+                }
+            }
+            javax.imageio.ImageIO.write(image, "png", new java.io.File("thermite-" + name));
+        } catch (Throwable t) {
+            System.out.println("[WholeView] could not write " + name + ": " + t);
+        }
+    }
+
     /** What {@code Globals} needs: the camera split into block position and offset. */
     private record CameraGlobals(int blockX, int blockY, int blockZ,
                                  float offsetX, float offsetY, float offsetZ) {}
@@ -1310,8 +1800,12 @@ final class SectionDrawTest {
     }
 
     private static float[] toFloats(MemorySegment pixels) {
-        float[] out = new float[WIDTH * HEIGHT * 3];
-        for (int i = 0; i < WIDTH * HEIGHT; i++) {
+        return toFloats(pixels, WIDTH, HEIGHT);
+    }
+
+    private static float[] toFloats(MemorySegment pixels, int width, int height) {
+        float[] out = new float[width * height * 3];
+        for (int i = 0; i < width * height; i++) {
             out[i * 3] = pixels.get(ValueLayout.JAVA_BYTE, i * 4) & 0xFF;
             out[i * 3 + 1] = pixels.get(ValueLayout.JAVA_BYTE, i * 4 + 1) & 0xFF;
             out[i * 3 + 2] = pixels.get(ValueLayout.JAVA_BYTE, i * 4 + 2) & 0xFF;
@@ -1321,8 +1815,12 @@ final class SectionDrawTest {
 
     /** Pixels that are not the clear colour (black). */
     private static int countCovered(float[] pixels) {
+        return countCovered(pixels, WIDTH, HEIGHT);
+    }
+
+    private static int countCovered(float[] pixels, int width, int height) {
         int count = 0;
-        for (int i = 0; i < WIDTH * HEIGHT; i++) {
+        for (int i = 0; i < width * height; i++) {
             if (pixels[i * 3] + pixels[i * 3 + 1] + pixels[i * 3 + 2] > 24) {
                 count++;
             }
@@ -1331,8 +1829,12 @@ final class SectionDrawTest {
     }
 
     private static int distinctColours(float[] pixels) {
+        return distinctColours(pixels, WIDTH, HEIGHT);
+    }
+
+    private static int distinctColours(float[] pixels, int width, int height) {
         Map<Integer, Boolean> seen = new HashMap<>();
-        for (int i = 0; i < WIDTH * HEIGHT; i++) {
+        for (int i = 0; i < width * height; i++) {
             if (pixels[i * 3] + pixels[i * 3 + 1] + pixels[i * 3 + 2] <= 24) {
                 continue;
             }
@@ -1345,10 +1847,14 @@ final class SectionDrawTest {
 
     /** Left, top, right, bottom of the covered pixels, or zeros when nothing drew. */
     private static int[] boundingBox(float[] pixels) {
-        int left = WIDTH, top = HEIGHT, right = -1, bottom = -1;
-        for (int y = 0; y < HEIGHT; y++) {
-            for (int x = 0; x < WIDTH; x++) {
-                int i = (y * WIDTH + x) * 3;
+        return boundingBox(pixels, WIDTH, HEIGHT);
+    }
+
+    private static int[] boundingBox(float[] pixels, int width, int height) {
+        int left = width, top = height, right = -1, bottom = -1;
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int i = (y * width + x) * 3;
                 if (pixels[i] + pixels[i + 1] + pixels[i + 2] <= 24) {
                     continue;
                 }
