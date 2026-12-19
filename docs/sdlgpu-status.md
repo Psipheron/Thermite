@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including thirty-three conclusions that were wrong and are
+than re-deriving it — including thirty-four conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1398,6 +1398,42 @@ happen on the client tick, between frames, and a frame that needs a fresh copy d
 copy it already has. This is recorded as fixed by construction, not by eye: the run that
 would have watched the game's window for a flash did not get far enough to be watched.
 
+**30. One vertex buffer per section, uploaded once: the frame is a draw list.**
+
+The whole-view pass no longer packs anything. `WholeViewScene.build` returns the sections
+it draws (`List<Captured>`), their quad index counts and the layer ranges; `SectionBuffers`
+holds one vertex buffer per cached section mesh, uploaded the first time a frame draws it;
+`record` binds that buffer and draws `6 * quads` from index 0, because every section's
+indices are the same `0,1,2, 0,2,3` pattern and the draw's `vertexOffset` is 0 in a buffer
+that starts at the section's own first vertex. `Buffers` keeps only the shared index
+pattern, sized to the largest section.
+
+Uploads happen before the pass is recording, never inside the draw loop: a buffer created
+mid-pass would acquire and submit a command buffer of its own for every section.
+
+```
+2047 sections visible, 4323 drawn, section buffers 219 MiB on the GPU, 12983 uploads,
+heap 1648/2048 MiB, 1484 live after a collection, swapchain 1708x960, 39 fps, 26 ms
+```
+
+Against the packed frame's `30 fps, 33 ms` at the same view, and no 300 MB array built four
+times a second.
+
+*The budget was not enough to make it a cache.* With only a byte budget the section
+buffers reached 511 MiB and 11,239 uploads for 2,792 drawn sections — each section
+re-uploaded about four times as it fell out of the back of the cache and later came back
+into view, because a section behind the player keeps its buffer until the budget forces
+the eldest out. Dropping everything the frame does not draw (`retain`) took the cache to
+219 MiB and made the upload count track the number of sections ever seen rather than the
+number of frames.
+
+*And the live set did not move, which is the lesson.* 1,484 MiB live at 2,047 sections
+against 1,413 at 1,934 with the packed frame. The pack was never live — it was freed
+right after the upload (claim 28), so it was churn, not retention. What the packing cost
+was allocation and bandwidth, which is where the 33 ms → 26 ms came from; what is still
+held is the ~293 MiB of section meshes the capture keeps on the CPU, and that is the next
+and only remaining copy.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
@@ -1912,6 +1948,15 @@ in the mesh store, one packed for the frame. Reuse converts garbage into retenti
 peak had nowhere to fall to, because the array that used to be dropped between rebuilds
 is now simply there. The fix is to stop having the second copy, not to allocate it
 better.
+
+**Removing the per-frame pack would halve the live set.** It looked like the obvious
+half of the memory story: 293 MiB of stored section meshes plus ~300 MiB of packed frame
+vertices is the same geometry twice, so uploading each section once should have taken the
+live set from 1,413 MiB to about 800. It did not move at all — 1,484 MiB at a slightly
+larger view. The pack was never live: it was freed immediately after the upload, so the
+300 MiB was garbage, not retention, and the live figure had never included it. The saving
+was real but it was in allocation and bandwidth (33 ms to 26 ms a frame), not in bytes
+held. The bytes held are the capture's own CPU copies.
 
 ## Why we are not claiming Minecraft's window
 

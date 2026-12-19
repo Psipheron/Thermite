@@ -174,8 +174,8 @@ final class WholeViewWindow {
 
     private WholeViewScene scene;
 
-    /** The reusable vertex array a rebuild fills; see {@link WholeViewScene.Scratch}. */
-    private final WholeViewScene.Scratch scratch = new WholeViewScene.Scratch();
+    /** One GPU vertex buffer per cached section mesh; see {@link SectionBuffers}. */
+    private SectionBuffers sectionBuffers;
     private WholeViewScene.Buffers buffers;
     private long lastBuildNanos;
 
@@ -383,6 +383,7 @@ final class WholeViewWindow {
             return false;
         }
         device = SdlGpuDevice.create();
+        sectionBuffers = new SectionBuffers(device);
         window = device.createWindow("Thermite — Minecraft on SDL_GPU", WIDTH, HEIGHT);
 
         if (!(boolean) SDL_SetWindowPosition.invokeExact(window.handle(), WINDOW_X, WINDOW_Y)) {
@@ -570,11 +571,11 @@ final class WholeViewWindow {
                 return true;   // keep the last frame's geometry; see REBUILD_INTERVAL_NANOS
             }
         }
-        WholeViewScene rebuilt = WholeViewScene.build(frame, scratch);
+        WholeViewScene rebuilt = WholeViewScene.build(frame);
         if (rebuilt == null) {
             return false;
         }
-        WholeViewScene.Buffers fresh = rebuilt.upload(device);
+        WholeViewScene.Buffers fresh = rebuilt.upload(device, sectionBuffers);
         if (buffers != null) {
             buffers.close();
         }
@@ -636,7 +637,7 @@ final class WholeViewWindow {
                     continue;
                 }
                 pass.bindGraphicsPipeline(pipelines.handle(layer));
-                scene.record(pass, buffers, layer);
+                scene.record(pass, buffers, layer, sectionBuffers);
             }
             weather.draw(pass, frame, atlas);
             entities.draw(pass, frame, atlas);
@@ -801,7 +802,7 @@ final class WholeViewWindow {
                     continue;
                 }
                 pass.bindGraphicsPipeline(referencePipelines.handle(layer));
-                scene.record(pass, buffers, layer);
+                scene.record(pass, buffers, layer, sectionBuffers);
             }
             weather.draw(pass, frame, atlas);
             entities.draw(pass, frame, atlas);
@@ -1062,14 +1063,19 @@ final class WholeViewWindow {
         }
         log.info("Thermite: SDL window view — {} frames ({} presented, {} skipped), {} sections "
                         + "visible, {} drawn ({}; {} near plane, {} with no mesh), {} vertices, "
-                        + "{} stored meshes ({} KiB), weather {} frames ({} vertices last), "
+                        + "{} stored meshes ({} KiB), section buffers {} ({}, {} uploads), "
+                        + "weather {} frames ({} vertices last), "
                         + "entities {}/{} batches ({} vertices last), {} without a texture, "
                         + "{} stale, lightmap {}, fog {}, GUI {}, pushes {}, "
                         + "heap {}, swapchain {}x{}, {} fps, {} ms per frame",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
                         - scene.nearPlane()), scene.vertexCount(), SectionMeshCapture.held(),
-                SectionMeshCapture.heldBytes() / 1024, weather.drawnFrames(),
+                SectionMeshCapture.heldBytes() / 1024,
+                sectionBuffers == null ? -1 : sectionBuffers.bytes() / 1024 / 1024,
+                sectionBuffers == null ? "no cache" : "MiB on the GPU",
+                sectionBuffers == null ? 0 : sectionBuffers.uploads(),
+                weather.drawnFrames(),
                 weather.lastVertices(), entities.lastBatches(), entities.lastCaptured(),
                 entities.lastVertices(), entities.lastSkippedTexture(), EntityCapture.stale(),
                 lightmapLayer.describe(), fogDescription(frame), gui.describe(),
@@ -1129,6 +1135,8 @@ final class WholeViewWindow {
         closeQuietly(buffers);
         buffers = null;
         scene = null;
+        closeQuietly(sectionBuffers);
+        sectionBuffers = null;
         closeQuietly(swapchain);
         closeQuietly(weather);
         closeQuietly(entities);

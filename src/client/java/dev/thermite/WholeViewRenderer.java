@@ -226,6 +226,7 @@ final class WholeViewRenderer {
             return false;
         }
         device = SdlGpuDevice.create();
+        sectionBuffers = new SectionBuffers(device);
         compiler = SdlGpuShaderCompiler.create();
         target = SdlGpuOffscreenTarget.create(device, WIDTH, HEIGHT);
         frameByteSize = target.byteSize();
@@ -282,13 +283,13 @@ final class WholeViewRenderer {
         return true;
     }
 
-    /** The reusable vertex array a rebuild fills; see {@link WholeViewScene.Scratch}. */
-    private final WholeViewScene.Scratch scratch = new WholeViewScene.Scratch();
+    /** One GPU vertex buffer per cached section mesh; see {@link SectionBuffers}. */
+    private SectionBuffers sectionBuffers;
 
     /** Renders the frame and returns its RGBA pixels, or null when nothing is visible. */
     private float[] renderFrame(FrameState.Frame frame, BlockAtlas.Snapshot atlas)
             throws Throwable {
-        WholeViewScene scene = WholeViewScene.build(frame, scratch);
+        WholeViewScene scene = WholeViewScene.build(frame);
         if (scene == null) {
             lastSections = 0;
             lastNearPlane = 0;
@@ -299,7 +300,7 @@ final class WholeViewRenderer {
 
         // Buffers are released once the fence has been waited on, so nothing is
         // still in flight when the command buffer that read them is gone.
-        try (WholeViewScene.Buffers buffers = scene.upload(device);
+        try (WholeViewScene.Buffers buffers = scene.upload(device, sectionBuffers);
              Arena arena = Arena.ofConfined()) {
             MemorySegment pixels = arena.allocate(frameByteSize);
             long t0 = System.nanoTime();
@@ -312,7 +313,7 @@ final class WholeViewRenderer {
                         continue;
                     }
                     pass.bindGraphicsPipeline(pipelines.handle(layer));
-                    scene.record(pass, buffers, layer);
+                    scene.record(pass, buffers, layer, sectionBuffers);
                 }
             }, pixels);
             submitNanos += System.nanoTime() - t0;
@@ -481,6 +482,8 @@ final class WholeViewRenderer {
         closeQuietly(lightmap);
         closeQuietly(target);
         closeQuietly(compiler);
+        closeQuietly(sectionBuffers);
+        sectionBuffers = null;
         closeQuietly(device);
     }
 
