@@ -223,12 +223,7 @@ public final class EntityCapture {
             }
             PENDING.add(new Batch(vertices, mesh.drawState().vertexCount(), indices, indices32,
                     mesh.drawState().indexCount(), modelView, name, texture,
-                    kind == Kind.LINES
-                            // SDL has no BYTE x3: the normal is dropped rather than the batch.
-                            ? MinecraftVertexFormats.layoutIgnoring(mesh.drawState().format(),
-                                    "Normal")
-                            : MinecraftVertexFormats.layout(mesh.drawState().format()), kind,
-                    System.nanoTime()));
+                    layout(mesh.drawState().format(), kind), kind, System.nanoTime()));
         } catch (Throwable ignored) {
             // The capture must never break the frame it is observing.
         }
@@ -289,7 +284,33 @@ public final class EntityCapture {
         return null;
     }
 
-    /** The first texture the render setup names, or null if it names none. */
+    /**
+     * The batch's vertex layout, dropping Minecraft's packed normal when SDL cannot take it.
+     *
+     * <p>{@code Position, Color, UV0, UV1, UV2, Normal} is the item-entity format at pitch
+     * 36, and {@code Normal} is three {@code BYTE}s - a component count SDL does not have.
+     * That is what threw "BYTE has no 3-component SDL format" and cost the thrown items
+     * their batch: an ender pearl, a snowball, a splash potion and an arrow all draw
+     * through {@code core/rendertype_item_entity_translucent_cull}, so all of them were
+     * missing for the same line of code.
+     *
+     * <p>Dropping the element is right here rather than merely tolerable: the entity
+     * programs are compiled with {@code NO_CARDINAL_LIGHTING}, so they declare no
+     * {@code Normal} at all and the input could not be bound if it were described. The
+     * lines program does declare it and reads it as zero, which only narrows its lines.
+     */
+    private static SdlGpuVertexFormat.Layout layout(
+            com.mojang.blaze3d.vertex.VertexFormat format, Kind kind) {
+        // The entity program declares Normal (that is what the CPU bake shades with), so
+        // its layout keeps it. The other three are compiled with NO_CARDINAL_LIGHTING and
+        // declare no Normal at all, and SDL cannot describe a 3-byte BYTE anyway: keeping
+        // the element in the layout is what failed the conversion for thrown items (pitch
+        // 36) and for lines (pitch 23), and the failure skipped the whole batch.
+        return kind == Kind.ENTITY
+                ? MinecraftVertexFormats.layout(format)
+                : MinecraftVertexFormats.layoutIgnoring(format, "Normal");
+    }
+
     private static Identifier textureOf(String renderTypeText) {
         Matcher matcher = TEXTURE.matcher(renderTypeText);
         if (!matcher.find()) {

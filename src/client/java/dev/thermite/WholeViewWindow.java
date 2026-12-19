@@ -370,9 +370,21 @@ final class WholeViewWindow {
                         player.getX(), player.getY() + 1.0, player.getZ(),
                         (i % 8 - 4) * 0.02, 0.02, (i / 8 - 2) * 0.02);
             }
-            log.info("Thermite: SDL window view — {} particles spawned, to exercise the "
-                    + "particle program; the line program is exercised by whatever vanilla "
-                    + "draws as lines (the block outline, the debug boxes)", 32);
+            // A thrown item, because that is the shape the packed normal broke: the ender
+            // pearl, snowball and potion all draw as core/rendertype_item_entity_translucent_cull
+            // with the 36-byte format.
+            try {
+                var pearl = new net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl(
+                        net.minecraft.world.entity.EntityType.ENDER_PEARL, minecraft.level);
+                pearl.setPos(player.getX() + 2.0, player.getY() + 1.0, player.getZ());
+                minecraft.level.addFreshEntity(pearl);
+            } catch (Throwable t) {
+                log.warn("Thermite: could not spawn an ender pearl for the diagnostic ({})",
+                        t.toString());
+            }
+            log.info("Thermite: SDL window view — {} particles and an ender pearl spawned, to "
+                    + "exercise the particle and item-entity programs; the line program is "
+                    + "exercised by whatever vanilla draws as lines", 32);
         }
         if (OPEN_INVENTORY && !screenOpened && frames > SCREEN_FRAME && minecraft.player != null) {
             screenOpened = true;

@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including thirty-six conclusions that were wrong and are
+than re-deriving it — including thirty-seven conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1528,6 +1528,34 @@ That is the new render system's particle path: `ParticleEngine.extract` fills a
 `RenderPass` — no `MeshData`, no `RenderType`. So drawing particles means capturing either
 that ring buffer's bytes (with the layer's texture and format) or the float array and
 rebuilding the quads, not adding accept-rules to the existing capture.
+
+**34. Thrown items bind: the packed normal is dropped, not the batch.**
+
+An ender pearl, a snowball, a splash potion and an arrow are entities, drawn through
+`core/rendertype_item_entity_translucent_cull` with the 36-byte item format. Their batches
+were captured and then dropped by the pipeline:
+
+```
+cannot be given pitch 36: Position@0=float3, Color@12=ubyte4, UV0@16=float2, UV1@24=short2,
+    UV2@28=short2, Normal@32=byte3 — BYTE has no 3-component SDL format (only 2 or 4)
+cannot be given pitch 23: Position@0=float3, Color@12=ubyte4, Normal@16=byte3,
+    LineWidth@19=float1 — same
+```
+
+The fix is one decision: the entity program declares `Normal` (that is what the CPU bake
+shades with) and keeps it, while `ITEM`, `PARTICLE` and `LINES` are compiled with
+`NO_CARDINAL_LIGHTING`, declare no `Normal` at all, and must have the element *omitted* from
+the layout. The first attempt only fell back when the layout itself threw, which it never
+does — `MinecraftVertexFormats` maps `BYTE` happily and the failure is in `toVertexInput` —
+so the batch still failed and lines lost their fix for a run. After the change no batch
+reports an unbindable format, the funnel draws 3 of 3 batches, and the line batch is back
+(`416 vertices, 624 indices`).
+
+*The ender pearl itself is still unobserved.* A client cannot add an entity the integrated
+server does not know about — `addFreshEntity` on `ClientLevel` does nothing useful — so the
+diagnostic spawns one and no pearl batch appears. The format that broke thrown items is what
+was fixed and measured; the pearl is the same format, but "same format, therefore fixed" is
+an inference, and the way to close it is a `/summon` on the disposable save's server.
 
 ## Things we got wrong
 
