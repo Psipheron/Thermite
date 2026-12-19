@@ -67,6 +67,15 @@ loom {
 				property 'thermite.renderTypeCensus', 'true'
 				property 'thermite.testWorld', 'Thermite Test'
 			}
+			// Opt-in: count what the GUI draws through GuiRenderer, a different
+			// funnel from RenderType.draw and invisible to the census above:
+			// pipelines, shader pairs, vertex formats, textures, draws per frame.
+			//   ./gradlew runClient -PthermiteGuiCensus \
+			//       --args='--quickPlaySingleplayer "Thermite Test"'
+			if (project.hasProperty('thermiteGuiCensus')) {
+				property 'thermite.guiCensus', 'true'
+				property 'thermite.testWorld', 'Thermite Test'
+			}
 			if (project.hasProperty('thermiteSectionDraw')) {
 				property 'thermite.sectionDraw', 'true'
 				property 'thermite.testWorld', 'Thermite Test'
@@ -100,7 +109,8 @@ tasks.register('prepareTestWorld', Copy) {
 tasks.matching { it.name == 'runClient' }.configureEach {
 	if (project.hasProperty('thermiteSectionDraw')
 			|| project.hasProperty('thermiteWholeViewWindow')
-			|| project.hasProperty('thermiteRenderTypeCensus')) {
+			|| project.hasProperty('thermiteRenderTypeCensus')
+			|| project.hasProperty('thermiteGuiCensus')) {
 		dependsOn 'prepareTestWorld'
 	}
 }

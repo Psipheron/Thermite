@@ -122,6 +122,16 @@ public class ThermiteClient implements ClientModInitializer {
                     RenderTypeCensus.ENABLE_PROPERTY);
         }
 
+        // Opt-in, off by default: counts what the GUI draws and with which shaders.
+        // RenderTypeCensus never sees it — the HUD does not go through
+        // RenderType.draw — so its funnel is GuiRenderer.recordMesh.
+        if (GuiCensus.enabled()) {
+            ClientTickEvents.END_CLIENT_TICK.register(client -> GuiCensus.report(LOGGER));
+        } else {
+            LOGGER.debug("Thermite: GUI census disabled (pass -D{}=true to run it)",
+                    GuiCensus.ENABLE_PROPERTY);
+        }
+
         // Opt-in, off by default: draws the world with SDL_GPU into a window SDL
         // owns and claims, and presents it through that window's swapchain.
         // This is the first path that needs neither Minecraft's window nor its

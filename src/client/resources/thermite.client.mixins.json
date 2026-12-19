@@ -4,7 +4,9 @@
   "package": "dev.thermite.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
+    "BufferBuilderMixin",
     "FogRendererMixin",
+    "GuiRendererMixin",
     "LevelRendererMixin",
     "LightTextureMixin",
     "RenderSectionMixin",

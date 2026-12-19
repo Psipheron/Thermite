@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including twenty-seven conclusions that were wrong and are
+than re-deriving it — including twenty-eight conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1077,6 +1077,85 @@ consistent with removing a haze that was too strong, and it is not a measurement
 could have failed for the reason under test. The controlled evidence is the block's
 contents above; a controlled tone measurement needs both fogs in one run.
 
+**25. The GUI is a different funnel, counted: five pipelines and 84 vertices a frame.**
+Claim 20 found the HUD and text absent from `RenderType.draw` and left the census to be
+extended to "whatever that is". It is `GuiRenderer`: a screen collects render state,
+`GuiRenderer` turns it into meshes, and each mesh becomes a `Draw` with its own
+pipeline, textures, scissor and index buffer. `GuiRenderer.recordMesh` is called once
+per finished mesh, with the builder, pipeline, texture setup and scissor all in hand,
+and immediately builds the mesh — so a head injection there is the last point that can
+see the geometry without consuming it (`BufferBuilder` keeps its vertex count private,
+which is what `VertexCounter` and a two-line mixin are for). `GuiCensus`
+(`-PthermiteGuiCensus`) counts it; a second injection at `GuiRenderer.render` counts GUI
+frames, because a rate per second is not a count per frame (see the entry below).
+
+The numbers below are from one run that enabled **both** censuses, so "the GUI is not in
+the render-type census" is an observation from a single frame sequence rather than a
+comparison across runs. In the disposable save, 5 s each:
+
+```
+render type census — 3 render types, 1799 batches/s, 589038 vertices/s over 5.0 s
+  lines, entity_cutout, debug_point  (no gui_*, and no text)
+GUI census — 5 pipelines, 2946 GUI frames, 5.0 draws/frame, 2947/s draws,
+             49505/s vertices over 5.0 s
+```
+
+| pipeline | draws/frame | vertices | format | shaders | blend (src / dst) | textures |
+| --- | --- | --- | --- | --- | --- | --- |
+| `gui_textured_premultiplied_alpha` | 1 | 40 | `Position, UV0, Color` | `position_tex_color` | `ONE` / `ONE_MINUS_SRC_ALPHA` | UI items atlas 512² |
+| `gui_text` | 1 | 24 | `Position, Color, UV0, UV2` | `rendertype_text` | `SRC_ALPHA` / `ONE_MINUS_SRC_ALPHA` | font 256² + `Light Texture` 16² |
+| `gui_textured` | 1 | 12 | `Position, UV0, Color` | `position_tex_color` | `SRC_ALPHA` / `ONE_MINUS_SRC_ALPHA` | GUI atlas 1024² |
+| `vignette` | 1 | 4 | `Position, UV0, Color` | `position_tex_color` | `ZERO` / `ONE_MINUS_SRC_COLOR` | 256² |
+| `crosshair` | 1 | 4 | `Position, UV0, Color` | `position_tex_color` | `ONE_MINUS_DST_COLOR` / `ONE_MINUS_SRC_COLOR` | GUI atlas 1024² |
+
+Every pipeline reports exactly `1.0 draws/frame` and `noDepthTest=true`, and the whole
+HUD is 5 draws, 84 vertices and 4 textures a frame. That is the number to hold against
+the world's 4,348 draws and 9.7 million vertices: **the GUI is not a throughput problem,
+it is a data-model problem.** One small vertex buffer, one draw per pipeline, nothing
+worth batching harder than vanilla already does.
+
+Only one of those textures carries a label (`UI items atlas`), so the census prints
+labels where the game set one and sizes where it did not; the 256² beside
+`rendertype_text` is the font atlas and the 1024² the widget atlas by pipeline and size,
+not by name. That is a limitation of what a `GpuTextureView` exposes, not of the count.
+
+What the count decides:
+
+- **Three vertex formats, and none of them is the terrain's.** `Position, UV0, Color` is
+  24 bytes, `Position, Color, UV0, UV2` is 28, and a screen's background
+  (`minecraft:pipeline/gui`, `core/gui`, 1648 vertices in one draw, no textures) is
+  `Position, Color` at 16. The terrain's 32-byte `Position, Color, UV0, UV2, Normal` is
+  not one of them, so the GUI needs its own `SdlGpuVertexFormat.Layout`s; it is not a
+  reuse of the section layout.
+- **Blend state is what multiplies the pipelines, not shaders.** Three of the five share
+  `core/position_tex_color` and the same format and differ only in blend, and two of
+  those are not alpha blending at all: the vignette mixes by `ZERO/ONE_MINUS_SRC_COLOR`
+  (it can only darken) and the crosshair by `ONE_MINUS_DST_COLOR/ONE_MINUS_SRC_COLOR`
+  (it inverts). SDL_GPU has all four factors, so this costs one pipeline object each and
+  no new code.
+- **Text is lit by the world's lightmap.** `core/rendertype_text` fetches
+  `texelFetch(Sampler2, UV2 / 16, 0)` in the vertex stage — the lightmap as a vertex
+  sampler, indexed by `UV2`, exactly the arrangement the terrain pass already has — and
+  the census shows the `Light Texture` 16² bound alongside the font atlas. Claim 23's
+  table is therefore already the right one for the HUD.
+- **The GUI draws with the fog off, and it has to.** `GameRenderer` calls
+  `guiRenderer.render(fogRenderer.getBuffer(FogMode.NONE))`, and `getBuffer(NONE)` is the
+  empty block: `FogColor = (0, 0, 0, 0)` with all six distances at `3.4e38`. `apply_fog`
+  mixes by `fogValue * FogColor.a`, so alpha 0 disables it. A GUI pass that pushed the
+  world's `Fog` block (claim 24) would fade the HUD towards the sky by its distance from
+  the screen origin — a wrong pixel that looks like a wrong shader.
+- **A screen is not the HUD.** The same run's first report caught the loading screen: 7
+  pipelines, adding `core/gui` and `mojang_logo` with a `SRC_ALPHA/ONE` blend. The GUI
+  pass will need that set too, but it is a different set, and the census separates them
+  by pipeline name.
+
+The check that could fail: the two censuses ran in one process and neither lists the
+other's pipelines — `lines`, `entity_cutout` and `debug_point` are in the render-type
+census and the five `gui_*`/`vignette`/`crosshair` pipelines are in the GUI census, with
+no overlap. Both hooks are separate code paths into separate classes, so a `recordMesh`
+that also served non-GUI draws, or a GUI element that still went through
+`RenderType.draw`, would show up as an overlap in exactly that pair of lists.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
@@ -1520,6 +1599,17 @@ honest form of this increment is the block's contents, checked against
 `FogRenderer`'s own arithmetic, and the per-pixel agreement in the same run — with
 the tone attribution left open until both fogs can be rendered in one run.
 
+**"3009 draws/s, so about 20 draws a frame" was a frame rate wearing a count's
+clothes.** The first GUI census had no frame counter and reported 3009 draws/s across
+five pipelines and 50,558 vertices/s. Divided by the 30 fps the window renderer showed
+in the previous run, that reads as twenty meshes per pipeline per frame — which is not
+what a HUD does, and the arithmetic looked consistent enough not to question. Adding a
+counter at `GuiRenderer.render` settled it in one report: 2,946 GUI frames in 5 s (the
+client had nothing else to draw and was running at ~590 fps), 5.0 draws per frame, one
+mesh per pipeline. The rate had been right all along and the frame rate had been
+borrowed from a different run. A quantity per second is only a quantity once the
+denominator is measured in the same run.
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
@@ -1588,11 +1678,15 @@ noticed, and each step has a check that can fail for the reason it is testing.
    `FogRenderer.updateBuffer`, and checked against `setupFog`'s arithmetic
    (`403.20 = 448 − clamp(448 / 10, 4, 64)` at 28 chunks). Both frames in the same run
    now agree to a median of 6 levels out of 255 over the world region.
-4. **GUI and 2D.** The census says the HUD and text do not go through
-   `RenderType.draw` at all, so the first job is to find their real funnel
-   (`GuiRenderer`) and count it the same way, rather than assuming the terrain
-   path. Expect the same shape as the world: `core/gui`/`core/position_tex_color`,
-   one batch, blended, no depth.
+4. **GUI and 2D — counted (claim 25), not drawn yet.** The funnel is
+   `GuiRenderer.recordMesh`, and the HUD is 5 pipelines, 5 draws, 84 vertices and 4
+   textures a frame — three vertex formats (24, 28 and 16 bytes), five blend states,
+   text lit by the lightmap and the fog disabled with an empty `Fog` block. The
+   expectation above ("one batch, blended, no depth") held for the vertex count and
+   failed for the pipeline count: it is five pipelines, because three of them differ
+   only in blend and two of those are not alpha blending. The next increment is that
+   pipeline set plus one pass, checked against the game's own frame the way the world
+   pass is.
 5. **A buffer per section, not a buffer per frame.** The vertices are world space
    and never change when the camera moves, so re-packing them every frame is pure
    waste: it is what makes a 2000-section view cost 39 ms a frame at 26 fps.
@@ -1726,6 +1820,11 @@ tools/build-shadercross.sh                   # build SDL_shadercross (vendored, 
 ./gradlew runClient -PthermiteRenderTypeCensus --args='--quickPlaySingleplayer "Thermite Test"'
                                              # count what every render type submits, with its
                                              # pipeline, shader pair and vertex format
+./gradlew runClient -PthermiteGuiCensus -PthermiteRenderTypeCensus \
+    --args='--quickPlaySingleplayer "Thermite Test"'
+                                             # count what GuiRenderer records — pipelines,
+                                             # shaders, formats, textures, draws per frame —
+                                             # beside the render-type census, in one run
 ./gradlew runClient -PthermiteWholeViewWindow --args='--quickPlaySingleplayer "Thermite Test"'
                                              # the world in a window SDL owns and claims;
                                              # refuses other saves, writes
