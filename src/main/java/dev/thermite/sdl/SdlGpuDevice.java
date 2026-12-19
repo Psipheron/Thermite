@@ -820,7 +820,9 @@ public final class SdlGpuDevice implements AutoCloseable {
                 minFilter, magFilter, mipmapMode,
                 addressModeU, addressModeV, addressModeW,
                 /* mipLodBias=      */ 0.0f,
-                /* maxAnisotropy=   */ 1.0f,
+                // 16x when the caller asks for it, which is what vanilla's atlas asks for;
+                // 1.0 is the "no thanks" value the smoke test's cube wants.
+                /* maxAnisotropy=   */ enableAnisotropy ? 16.0f : 1.0f,
                 /* compareOp=       */ SDL_GPU_COMPAREOP_NEVER,
                 /* minLod=          */ 0.0f,
                 /* maxLod=          */ Float.MAX_VALUE,

@@ -198,6 +198,17 @@ final class WholeViewWindow {
     private int atlasTicks;
 
     /** {@code -Dthermite.openInventory=true}: open the inventory mid-run, for the GUI pass. */
+    /**
+     * Whether the game's own GL window keeps rendering beside the SDL one.
+     *
+     * <p>Always true today - nothing has been removed from the GL path yet, and the
+     * reference frame is drawn by it. The flag is here so that dual-window stays a
+     * deliberate mode once GL starts coming out, rather than a property of not having
+     * finished: with it set, a frame can still be compared against vanilla's.
+     */
+    private static final boolean DUAL_WINDOW =
+            Boolean.parseBoolean(System.getProperty("thermite.dualWindow", "true"));
+
     private static final boolean OPEN_INVENTORY =
             Boolean.parseBoolean(System.getProperty("thermite.openInventory", "false"));
 
@@ -211,8 +222,9 @@ final class WholeViewWindow {
 
     static WholeViewWindow arm(Logger log) {
         log.info("Thermite: SDL window view armed — {}x{} points SDL-owned window, {} px magenta "
-                + "marker in the corner, reference frame at {} (or later, while a "
-                + "texture is still loading)", WIDTH, HEIGHT, MARKER, REFERENCE_FRAME);
+                        + "marker in the corner, reference frame at {} (or later, while a "
+                        + "texture is still loading), dual window {}", WIDTH, HEIGHT, MARKER,
+                REFERENCE_FRAME, DUAL_WINDOW ? "on" : "off");
         return new WholeViewWindow(log);
     }
 
@@ -455,10 +467,15 @@ final class WholeViewWindow {
         // Minification reads the mips with a linear filter; magnification stays nearest so
         // a block seen close up keeps its texels. The sampler without mips is kept for the
         // reference frame's A/B, so "mips help" is measured on the same view.
+        // Anisotropic: vanilla asks for 16x (GlStateManager/RenderSystem.setShaderTexture
+        // with the atlas's own sampler state). Without it a plane seen at a grazing angle —
+        // the ground, a grass plant's diagonal quads — takes its mip level from the
+        // longest axis, so the level jumps as the camera turns and the texels crawl and
+        // pop. This is the shimmer, not the mip levels themselves.
         sampler = device.createSampler(SDL_GPU_FILTER_LINEAR, SDL_GPU_FILTER_NEAREST,
                 SDL_GPU_SAMPLERMIPMAPMODE_LINEAR, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
                 SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
-                SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, false, false);
+                SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, true, false);
         samplerNoMips = device.createSampler(SDL_GPU_FILTER_NEAREST, SDL_GPU_FILTER_NEAREST,
                 SDL_GPU_SAMPLERMIPMAPMODE_NEAREST, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
                 SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,

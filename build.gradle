@@ -80,6 +80,14 @@ loom {
 			// GUI pipelines are exercised without a human at the keyboard.
 			//   ./gradlew runClient -PthermiteWholeViewWindow -PthermiteOpenInventory \
 			//       --args='--quickPlaySingleplayer "Thermite Test"'
+			// Keep the game's own GL window rendering beside the SDL one, so the two
+			// frames can be compared while GL is removed piece by piece. On by default
+			// today because nothing has been removed yet; the flag exists so that the
+			// dual-window mode survives the point where it stops being free.
+			//   ./gradlew runClient -PthermiteWholeViewWindow -PthermiteDualWindow
+			if (project.hasProperty('thermiteDualWindow')) {
+				property 'thermite.dualWindow', 'true'
+			}
 			if (project.hasProperty('thermiteOpenInventory')) {
 				property 'thermite.openInventory', 'true'
 			}

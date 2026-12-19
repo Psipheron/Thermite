@@ -1434,6 +1434,30 @@ was allocation and bandwidth, which is where the 33 ms → 26 ms came from; what
 held is the ~293 MiB of section meshes the capture keeps on the CPU, and that is the next
 and only remaining copy.
 
+**31. Anisotropic sampling, and the dual-window flag.**
+
+The atlas sampler filtered linearly in both directions, which is wrong for a plane seen
+at a grazing angle: the mip level is chosen from the longest axis, so the ground's and a
+grass plant's diagonal quads crawl and pop as the camera turns, even with the mip levels
+present. Vanilla asks for 16x anisotropy. `createSampler` now sets `maxAnisotropy = 16`
+when its `enableAnisotropy` argument is set, and the atlas is created with it:
+
+```
+speckle in band [213, 240, 1281, 240] of 1708x960: 16.3% of adjacent pixel pairs differ
+    by more than 12 levels with mipmaps, 20.7% without them
+```
+
+16.3% against 17.0% for mips alone is a small change in a still-frame metric, which is the
+point: the artefact this addresses is motion, and a single frame can only show the texel
+pattern, not the crawl. The A/B is now mips+anisotropy against neither, so the two
+variables are no longer separated — the earlier 17.0/20.6 measurement is the one that
+isolates the mip levels, and this one is only "the sampler is closer to vanilla's".
+
+`-PthermiteDualWindow` sets `-Dthermite.dualWindow=true`, logged in the arming line. It is
+true by default because the reference frame is drawn by the game's own GL path and nothing
+has been removed yet; the flag exists so that keeping both windows stays a deliberate mode
+once GL starts coming out, rather than something that quietly disappears with it.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
