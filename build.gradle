@@ -76,6 +76,13 @@ loom {
 				property 'thermite.guiCensus', 'true'
 				property 'thermite.testWorld', 'Thermite Test'
 			}
+			// Opt-in: with the window renderer, open the inventory mid-run so a screen's
+			// GUI pipelines are exercised without a human at the keyboard.
+			//   ./gradlew runClient -PthermiteWholeViewWindow -PthermiteOpenInventory \
+			//       --args='--quickPlaySingleplayer "Thermite Test"'
+			if (project.hasProperty('thermiteOpenInventory')) {
+				property 'thermite.openInventory', 'true'
+			}
 			if (project.hasProperty('thermiteSectionDraw')) {
 				property 'thermite.sectionDraw', 'true'
 				property 'thermite.testWorld', 'Thermite Test'

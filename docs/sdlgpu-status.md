@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including thirty conclusions that were wrong and are
+than re-deriving it — including thirty-two conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1244,6 +1244,75 @@ vanilla puts it. The metric can fail for the reason under test — a HUD drawn a
 scale, the wrong corner or the wrong blend would drop the "with" number towards the "without"
 one — and the two images differ only in the `gui.draw` call, which is why both are measured.
 
+**27. The atlas is mipmapped, and a GUI texture is re-read when it changes.**
+
+**Mip levels.** The block atlas is 2048x2048 and was sampled with no mip levels, so
+the distant terrain in the SDL window shimmered into speckle where the game's own
+frame is smooth. It now has all twelve levels, generated on the GPU once:
+
+```
+Thermite: SDL window view — atlas 2048x2048 uploaded with 12 mip levels, generated on the GPU
+```
+
+`SDL_GenerateMipmapsForGPUTexture` aborts on a texture that lacks `COLOR_TARGET` (an
+SDL debug assertion, `GenerateMipmaps texture must be created with SAMPLER and
+COLOR_TARGET usage flags!`), so the atlas is created with both flags and the
+generation is waited on before the first frame samples it. Two samplers are built from
+one description: `sampler` minifies `LINEAR` with mip filtering and magnifies `NEAREST`
+(vanilla's atlas is nearest above and linear below), and `samplerNoMips` is identical
+except that it samples level 0 only.
+
+The reference frame is then rendered **three** times: with the GUI, without it, and
+with it using `samplerNoMips`. The first two answer "is the HUD there"; the second and
+third answer "did the mip levels help", and the only difference between them is the
+sampler:
+
+```
+distant terrain speckle in band [213, 240, 1281, 240] of 1708x960: 17.1% of adjacent
+    pixel pairs differ by more than 12 levels with mipmaps, 20.6% without them
+    (atlas mips generated, 12 levels)
+```
+
+Same frame, same tick, same vertices, same passes; 17.1% against 20.6% is the claim.
+The metric can fail for the reason under test — a sampler that ignored the levels
+would give the same number twice, and a wrong minification filter would push the
+mipmapped number *up* — and the band is the far half of the screen where minification
+is strongest by construction.
+
+**A GUI texture is not a constant.** The HUD worked and screens did not: some
+characters were blank and only some inventory icons appeared. The cause was that each
+of the game's GUI textures was dumped **once**. The font atlas gains a glyph the first
+time it is drawn, and the item atlas is *repacked* as more items are needed — opening
+the inventory changed it from 512x512 to 1024x1024 in the run that found this:
+
+```
+GUI texture UI_items_atlas-512x512 uploaded at 512x512
+GUI texture 718-256x256 uploaded at 256x256              ← a new font atlas, from the screen
+GUI texture UI_items_atlas-1024x1024 uploaded at 1024x1024   ← the same atlas, repacked
+```
+
+So a texture is re-read when what is asked of it changes. The signal is the vertices of
+the batches that sample it, hashed each frame: a new glyph or a newly packed icon
+arrives as new UVs, and nothing else in the HUD moves. The copy in use stays bound until
+its replacement lands, and is released only then, so a frame never draws a hole. Three
+guards make that affordable:
+
+- **Once per frame, not once per batch.** Several batches sample the item atlas; asking
+  the same question per batch counted the same frame several times and re-read the atlas
+  every frame (seventy-five reads in two minutes, with nothing on screen changing).
+- **The request must hold for three frames.** Vanilla only rebuilds a GUI mesh when its
+  content changes, so the captured set alternates between "everything" and "the ones
+  that were rebuilt", and its hash alternates with it. A real change stays in the set.
+- **At most one read per texture per half second, and one every 30 s regardless.** The
+  item atlas is repacked while an animated icon is on screen, so the request changes
+  several times a second; the 30 s read is the net for content that changes without the
+  geometry moving.
+
+Measured over a two-minute run that includes opening the inventory: forty-two reads
+in total, thirty of them the startup burst where each texture is first seen and then
+re-read as its content settles, and the steady state **exactly five reads per 30 s** —
+one per texture, all of them the age net. Before the three guards it was eighty.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
@@ -1723,6 +1792,29 @@ died of `OutOfMemoryError` a minute later — the entity capture queue was still
 batches, 256 GUI meshes), and the progress line carries the heap in MiB so the next one is
 visible before it is fatal.
 
+**A GUI texture can be dumped once.** The HUD drew, so the four textures it
+samples were dumped once at first use and kept, and the window looked right. It was
+wrong the moment a screen opened: the font atlas gains a glyph the first time it is
+drawn, and the item atlas is repacked as more items are needed (512x512 → 1024x1024
+when the inventory opened), so the copy held only the characters and icons that had
+existed at the moment it was taken. What the window showed was not "some glyphs are
+missing from the atlas" — it was "this copy of the atlas is old", and only the meshes
+that did not exist then were affected. A GPU texture is not a constant; the game owns
+it and changes it behind the renderer's back, and the only honest signal is what is
+being asked of it.
+
+**The mesh hash says when a texture changed — asked once per batch.** The first fix
+hashed the vertices of every batch that sampled a texture and re-read on a different
+hash, at a one-second poll. It re-read the item atlas 75 times in two minutes with
+nothing on screen changing, so the trigger looked wrong in principle. It was not: the
+hash is a good signal, but it was consulted inside the batch loop, so a texture used by
+six batches counted as six frames of the same request, and `GuiRenderer`'s habit of only
+rebuilding a mesh when its content changes makes the captured set alternate frame to
+frame anyway. Resolving each texture once per frame and requiring the new request to
+hold for three frames moved the steady state from about eighty reads to exactly five
+per thirty seconds — and the remaining five are the age net, not the hash, which is the
+measurement that says the flapping is gone rather than merely quieter.
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
@@ -1797,9 +1889,18 @@ noticed, and each step has a check that can fail for the reason it is testing.
    of the game's own frame, against 7.0% for the same frame without the GUI. Three
    vertex formats, five blend equations, text lit by the lightmap, the fog off. What is
    *not* drawn is a screen's `core/gui` background (`Position, Color`, 16 bytes, no
-   textures) and the `mojang_logo`: both appear only on a screen, and both would push
-   past the four-push ceiling the current pass already reaches, so they need their own
-   uniform route before they can be added.
+   textures) and the `mojang_logo`: both appear only on a screen, so both need a screen
+   open to be exercised at all. With one open (`-PthermiteOpenInventory`) the funnel
+   reports `GUI 19/20 meshes, 636 vertices, 19 draws, 6 textures, 1 without a program` —
+   the one without a program is the background — and `pushes vertex=[10, 10, 1]`, which
+   is past the four-per-slot ceiling claim 18 measured, while the window keeps presenting
+   and the screen's own text and item icons draw. Either the ceiling is narrower than
+   the count suggests or the counter is counting something a rebind resets; the frames
+   that would tell the two apart are not being compared yet, because the reference frame
+   is taken before the screen opens. Moving it after the screen opens, and comparing the
+   hotbar and the panel's rectangle against the game's own frame, is the experiment that
+   settles it — and it is the prerequisite for `core/gui`, since the background is a
+   fifth program with its own uniforms.
 5. **A buffer per section, not a buffer per frame — and the heap that comes with it.**
    The vertices are world space and never change when the camera moves, so re-packing
    them every frame is pure waste: it is what makes a 2000-section view cost 39 ms a
@@ -1807,11 +1908,20 @@ noticed, and each step has a check that can fail for the reason it is testing.
    `byte[]` is ~310 MB of the ~1.5 GiB in use, next to 303 MB of stored section meshes,
    and a rebuild holds both the old and the new copy at once. Upload each section's mesh
    once into its own vertex and index buffer, keep them in a cache keyed by the capture,
-   and draw with `CameraOffset` alone. The cheap half of this — dropping the CPU copy
-   after the upload instead of holding it for the frame's lifetime — is worth doing
-   first, because it is one field and a third of the live heap.
-6. **Mip the atlas.** `SDL_GenerateMipmapsForGPUTexture` plus a linear mip filter
-   removes the speckle on distant leaves and grass.
+   and draw with `CameraOffset` alone. The cheap half of this — dropping the CPU copies
+   after the upload instead of holding them for the frame's lifetime — is done (claim
+   27's run), and it is worth knowing exactly what it bought and what it did not:
+   `SectionMeshCapture` held a whole view's packed vertices and indices alive after the
+   upload, and the reference frame held two 1708x960 RGBA images (13 MB) after the
+   comparison. Both are now freed where they are last read. The heap in the same run
+   still swings between 1243 and 2024 MiB with 4307 stored section meshes at 287 MiB and
+   9.4 M vertices a frame, and the run has no `-Xmx`, so on this 8 GiB machine the JVM's
+   default ceiling is 2 GiB: the whole-view scene is sitting on it. That is the number
+   the per-section cache has to move, and the way to prove it is the same progress line
+   before and after, with the section count held equal.
+6. **Mip the atlas — done (claim 27).** Twelve levels generated on the GPU, a
+   linear mip filter, and a same-frame A/B that differs only in the sampler: 17.1% of
+   the adjacent pixel pairs in the distant band against 20.6% without the levels.
 7. **Clouds, the sun and the moon.** `rendertype_clouds` needs its
    `isamplerBuffer` uploaded as the 4096-wide texture SDL_shadercross emulates, so
    this is a data-layout job before it is a rendering one.

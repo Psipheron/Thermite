@@ -251,6 +251,25 @@ public final class SdlGpuCommandBuffer {
     }
 
     /**
+     * Fills every mip level above zero of {@code texture} from level zero.
+     *
+     * <p>The texture must have been created with more than one level and with
+     * {@code SDL_GPU_TEXTUREUSAGE_SAMPLER}. The work runs on the GPU timeline of this
+     * command buffer, so the levels are only readable once it has been submitted (and,
+     * for a one-shot startup upload, waited on).
+     *
+     * @param texture the texture whose mips to generate
+     * @throws IllegalStateException if this pass has already been ended
+     */
+    public void generateMipmaps(SdlGpuTexture texture) throws Throwable {
+        checkLive();
+        if (texture == null) {
+            throw new NullPointerException("texture");
+        }
+        SDL_GenerateMipmapsForGPUTexture.invokeExact(handle, texture.handle());
+    }
+
+    /**
      * Submits this command buffer to the GPU. After submit, this object is
      * invalid and any further method call throws {@link IllegalStateException}.
      *

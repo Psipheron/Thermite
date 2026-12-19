@@ -128,8 +128,63 @@ final class GuiLayer implements AutoCloseable {
     private final int depthFormat;
     private final Map<String, Program> programs = new LinkedHashMap<>();
     private final Map<PipelineKey, SdlGpuGraphicsPipeline> pipelines = new HashMap<>();
-    private final Map<GpuTexture, SdlGpuTexture> textures = new HashMap<>();
+    /**
+     * An uploaded copy of one of the game's GUI textures, and when it was read.
+     *
+     * <p>GUI textures are not static. The font atlas gains a glyph the first time it is
+     * needed, and the item atlas is painted item by item — opening the inventory asks for
+     * block models and names that were not there before. A dump taken once therefore
+     * holds the characters and icons that existed at that moment, and the rest are simply
+     * absent, which is exactly what the window showed. So a texture is re-read when what
+     * is asked of it changes (see {@link #MAX_AGE_NANOS}), and the copy in use stays
+     * bound until its replacement lands.
+     */
+    private record Uploaded(SdlGpuTexture texture, long nanos, long meshHash) {}
+
+    /**
+     * How long an uploaded GUI texture is trusted when nothing that samples it changed.
+     *
+     * <p>Reading a texture is not free — a 1024x1024 dump is 4 MB through the game's PNG
+     * writer and back — so a plain timer is the wrong trigger: at one second it re-read
+     * four textures a second, which is several megabytes and a PNG decode per second for
+     * an atlas that had not changed. The meshes that sample a texture say when it changed:
+     * a new glyph or a newly painted item arrives as new UVs in the vertices, so the
+     * vertices of the batches using that texture are hashed each frame and a different
+     * hash is what triggers a re-read. The age is then only a safety net for content that
+     * changes without the geometry moving (an animated sprite).
+     */
+    private static final long MAX_AGE_NANOS = 30_000_000_000L;
+
+    /**
+     * The shortest time between two reads of the same texture.
+     *
+     * <p>The item atlas is repacked as icons arrive, so the positions of its sprites — and
+     * with them the UVs of the vertices that sample it — move several times a second while
+     * an animated icon is on screen. Each of those is a real change, and each one cost a
+     * 4 MB PNG encode and decode: measured over a two-minute run, seventy-five re-reads.
+     * Half a second bounds it at two a second in the worst case, and the copy that stays
+     * bound is at most that stale.
+     */
+    private static final long MIN_INTERVAL_NANOS = 500_000_000L;
+
+    /**
+     * How many frames a changed request has to hold before a texture is re-read.
+     *
+     * <p>The hash is over the vertices of the batches captured <em>this</em> frame, and
+     * vanilla only rebuilds a GUI mesh when its content changes: a text mesh drawn from
+     * the same buffer two frames running is captured once and not again until it is
+     * built. So the captured set alternates between every mesh and the ones that were
+     * rebuilt, and the hash alternates with it.
+     */
+    private static final int STABLE_FRAMES = 3;
+
+    /** A texture request seen on the last frame, and how many frames it has held. */
+    private record Pending(long meshHash, int frames) {}
+
+    private final Map<GpuTexture, Uploaded> textures = new HashMap<>();
+    private final Map<GpuTexture, Pending> candidates = new HashMap<>();
     private final Map<GpuTexture, Path> pendingDumps = new HashMap<>();
+    private final java.util.Set<String> skippedDraws = new java.util.HashSet<>();
     private final java.util.Set<GpuTexture> failedTextures =
             java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private final Map<Integer, Long> warnedAbout = new HashMap<>();
@@ -271,34 +326,67 @@ final class GuiLayer implements AutoCloseable {
         lastSkippedProgram = 0;
         lastSkippedTexture = 0;
         lastSkippedPipeline = 0;
+        // What each texture is being asked to show this frame: the vertices of every batch
+        // that samples it. A change there is the signal that the texture itself changed.
+        Map<GpuTexture, Long> meshHashes = new HashMap<>();
         for (GuiCapture.Batch batch : batches) {
-            Program program = programs.get(programName(batch.pipeline()));
-            if (program == null) {
-                lastSkippedProgram++;
-                continue;
+            if (batch.texture() != null) {
+                long hash = hash(batch.vertices());
+                meshHashes.merge(batch.texture(), hash,
+                        (first, next) -> first * 0x9E3779B97F4A7C15L + next);
             }
-            int count = batch.indexCount();
-            if (batch.vertexCount() <= 0 || count <= 0 || vertices + batch.vertexCount() > MAX_VERTICES) {
+        }
+        // Resolved once per texture per frame, not once per batch: several batches sample
+        // the item atlas, and asking the same question several times in one frame counted
+        // as several frames of it holding still (see STABLE_FRAMES) and re-read the atlas
+        // every frame anyway.
+        Map<GpuTexture, SdlGpuTexture> resolved = new HashMap<>();
+        for (Map.Entry<GpuTexture, Long> request : meshHashes.entrySet()) {
+            try {
+                resolved.put(request.getKey(), texture(request.getKey(), request.getValue()));
+            } catch (Throwable t) {
+                warnOnce(System.identityHashCode(request.getKey()),
+                        "texture " + name(request.getKey()) + " cannot be read: " + t);
+            }
+        }
+        for (GuiCapture.Batch batch : batches) {
+            try {
+                Program program = programs.get(programName(batch.pipeline()));
+                if (program == null) {
+                    lastSkippedProgram++;
+                    continue;
+                }
+                int count = batch.indexCount();
+                if (batch.vertexCount() <= 0 || count <= 0
+                        || vertices + batch.vertexCount() > MAX_VERTICES) {
+                    lastSkippedPipeline++;
+                    continue;
+                }
+                SdlGpuTexture texture = resolved.get(batch.texture());
+                if (texture == null) {
+                    lastSkippedTexture++;
+                    continue;
+                }
+                SdlGpuGraphicsPipeline pipeline = pipeline(program, colourFormat, batch);
+                if (pipeline == null) {
+                    lastSkippedPipeline++;
+                    continue;
+                }
+                // Vertex buffers must hold 4-byte words between meshes; both GUI formats
+                // are multiples of four, but the alignment is applied rather than assumed.
+                vertexBytes = (vertexBytes + 3) & ~3;
+                packed.add(new Packed(batch, program, pipeline, texture, vertexBytes,
+                        indexCount, count));
+                vertexBytes += batch.vertices().length;
+                indexCount += count;
+                vertices += batch.vertexCount();
+            } catch (Throwable t) {
                 lastSkippedPipeline++;
-                continue;
+                if (skippedDraws.add(programName(batch.pipeline()) + " " + t)) {
+                    log.warn("Thermite: GUI batch {} could not be prepared — {}",
+                            programName(batch.pipeline()), String.valueOf(t));
+                }
             }
-            SdlGpuTexture texture = texture(batch.texture());
-            if (texture == null) {
-                lastSkippedTexture++;
-                continue;
-            }
-            SdlGpuGraphicsPipeline pipeline = pipeline(program, colourFormat, batch);
-            if (pipeline == null) {
-                lastSkippedPipeline++;
-                continue;
-            }
-            // Vertex buffers must hold 4-byte words between meshes; both GUI formats are
-            // multiples of four, but the alignment is applied rather than assumed.
-            vertexBytes = (vertexBytes + 3) & ~3;
-            packed.add(new Packed(batch, program, pipeline, texture, vertexBytes, indexCount, count));
-            vertexBytes += batch.vertices().length;
-            indexCount += count;
-            vertices += batch.vertexCount();
         }
         if (packed.isEmpty()) {
             return;
@@ -324,13 +412,26 @@ final class GuiLayer implements AutoCloseable {
 
             int drawn = 0;
             for (Packed entry : packed) {
-                pushUniforms(pass.commandBuffer(), entry.program(), projection);
-                pass.bindGraphicsPipeline(entry.pipeline().handle());
-                pass.bindVertexBuffers(0, vertexBuffer, entry.vertexBase());
-                pass.bindFragmentSamplers(0, entry.texture(), sampler);
-                bindVertexSamplers(pass, entry.program());
-                pass.drawIndexedPrimitives(entry.count(), 1, entry.firstIndex(), 0, 0);
-                drawn++;
+                try {
+                    pushUniforms(pass.commandBuffer(), entry.program(), projection);
+                    pass.bindGraphicsPipeline(entry.pipeline().handle());
+                    pass.bindVertexBuffers(0, vertexBuffer, entry.vertexBase());
+                    pass.bindFragmentSamplers(0, entry.texture(), sampler);
+                    bindVertexSamplers(pass, entry.program());
+                    pass.drawIndexedPrimitives(entry.count(), 1, entry.firstIndex(), 0, 0);
+                    drawn++;
+                } catch (Throwable t) {
+                    // One batch the GUI pass cannot describe — a screen's block, a
+                    // sampler this renderer has no texture for, a format SDL cannot
+                    // bind — is one batch, not the frame and not the window. Opening the
+                    // inventory drew pipelines the HUD never uses and took the whole
+                    // renderer down; this is the same lesson as the entity format.
+                    lastSkippedPipeline++;
+                    if (skippedDraws.add(entry.program().name + " " + t)) {
+                        log.warn("Thermite: GUI batch {} skipped — {}", entry.program().name,
+                                String.valueOf(t));
+                    }
+                }
             }
             lastDrawn = drawn;
             lastVertices = vertices;
@@ -381,6 +482,15 @@ final class GuiLayer implements AutoCloseable {
             }
         }
         return out;
+    }
+
+    /** FNV-1a over a mesh's bytes: cheap, and enough to notice different geometry. */
+    private static long hash(byte[] bytes) {
+        long hash = 0xcbf29ce484222325L;
+        for (byte value : bytes) {
+            hash = (hash ^ (value & 0xFF)) * 0x100000001b3L;
+        }
+        return hash;
     }
 
     /** {@code core/position_tex_color} or {@code core/rendertype_text}, by the pipeline's own name. */
@@ -599,16 +709,28 @@ final class GuiLayer implements AutoCloseable {
      * GPU and writes from a completion callback), which is why this returns {@code null}
      * until the PNG appears and the mesh that needed it is skipped and counted.
      */
-    private SdlGpuTexture texture(GpuTexture source) throws Throwable {
+    private SdlGpuTexture texture(GpuTexture source, long meshHash) throws Throwable {
         if (source == null) {
             return null;
         }
-        SdlGpuTexture uploaded = textures.get(source);
-        if (uploaded != null) {
-            return uploaded;
+        Uploaded uploaded = textures.get(source);
+        long now = System.nanoTime();
+        if (uploaded != null && uploaded.meshHash() == meshHash
+                && now - uploaded.nanos() < MAX_AGE_NANOS) {
+            return uploaded.texture();
         }
         if (failedTextures.contains(source)) {
-            return null;
+            return uploaded == null ? null : uploaded.texture();
+        }
+        Pending pending = candidates.get(source);
+        int frames = pending != null && pending.meshHash() == meshHash
+                ? pending.frames() + 1 : 1;
+        candidates.put(source, new Pending(meshHash, frames));
+        if (uploaded != null && (frames < STABLE_FRAMES
+                || now - uploaded.nanos() < MIN_INTERVAL_NANOS)) {
+            // A change that came too soon after the last read, or one that has not held
+            // still yet. The copy already bound is what the frame draws with.
+            return uploaded.texture();
         }
         Path dir = pendingDumps.get(source);
         if (dir == null) {
@@ -624,19 +746,28 @@ final class GuiLayer implements AutoCloseable {
                 warnOnce(System.identityHashCode(source),
                         "texture " + name(source) + " cannot be copied out: " + t);
             }
-            return null;
+            return uploaded == null ? null : uploaded.texture();
         }
         Optional<Path> png = firstPng(dir);
         if (png.isEmpty()) {
-            return null;
+            // The dump is still in flight: the previous copy, if there is one, is what the
+            // frame draws with rather than a hole where the HUD is.
+            return uploaded == null ? null : uploaded.texture();
         }
         try (NativeImage image = NativeImage.read(Files.newInputStream(png.get()))) {
-            SdlGpuTexture texture = upload(image, name(source));
-            textures.put(source, texture);
+            SdlGpuTexture fresh = upload(image, name(source));
             pendingDumps.remove(source);
-            log.info("Thermite: GUI texture {} uploaded at {}x{}", name(source),
-                    image.getWidth(), image.getHeight());
-            return texture;
+            textures.put(source, new Uploaded(fresh, now, meshHash));
+            if (uploaded != null) {
+                // Releasing a texture an in-flight command buffer reads is what SDL_GPU
+                // defers until that submission completes; the entity layer relies on the
+                // same deferral for its buffers.
+                uploaded.texture().close();
+            }
+            log.info("Thermite: GUI texture {} {} at {}x{}", name(source),
+                    uploaded == null ? "uploaded" : "refreshed", image.getWidth(),
+                    image.getHeight());
+            return fresh;
         }
     }
 
@@ -725,8 +856,8 @@ final class GuiLayer implements AutoCloseable {
             program.close();
         }
         programs.clear();
-        for (SdlGpuTexture texture : textures.values()) {
-            texture.close();
+        for (Uploaded texture : textures.values()) {
+            texture.texture().close();
         }
         textures.clear();
     }

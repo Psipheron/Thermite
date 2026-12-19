@@ -691,6 +691,19 @@ public final class SdlNative {
                     ValueLayout.ADDRESS, ValueLayout.JAVA_BOOLEAN), SDL);
 
     /**
+     * {@code void SDL_GenerateMipmapsForGPUTexture(SDL_GPUCommandBuffer*,
+     * SDL_GPUTexture*)}.
+     *
+     * <p>Fills every mip level above zero from level zero, on the GPU timeline of the
+     * given command buffer. The texture must have been created with more than one
+     * level and with {@code SDL_GPU_TEXTUREUSAGE_SAMPLER}; the command buffer must be
+     * submitted (and the work complete) before anything samples those levels.
+     */
+    public static final MethodHandle SDL_GenerateMipmapsForGPUTexture = downcall(
+            "SDL_GenerateMipmapsForGPUTexture",
+            FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
      * {@code void SDL_DownloadFromGPUTexture(SDL_GPUCopyPass*,
      * const SDL_GPUTextureRegion*, const SDL_GPUTextureTransferInfo*)}.
      * The mirror image of {@link #SDL_UploadToGPUTexture}: copies texels from

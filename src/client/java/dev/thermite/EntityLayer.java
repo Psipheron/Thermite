@@ -123,6 +123,7 @@ final class EntityLayer implements AutoCloseable {
     private final Map<Identifier, Path> pendingAtlasDumps = new HashMap<>();
     private final Map<Identifier, Long> warnedAbout = new HashMap<>();
     private final Set<String> reportedBoxes = new HashSet<>();
+    private final Set<String> skippedFormats = new HashSet<>();
 
     /** This frame's batches, taken once so both of a frame's passes see them. */
     private List<EntityCapture.Batch> frameBatches = List.of();
@@ -229,14 +230,32 @@ final class EntityLayer implements AutoCloseable {
         }
         if (program.pipeline != null) {
             program.pipeline.close();
+            program.pipeline = null;
+        }
+        SdlGpuGraphicsPipeline.VertexInputDescription input;
+        try {
+            input = layout.toVertexInput(program.compiled[0].reflection().inputs());
+        } catch (Throwable t) {
+            // A vertex format this program cannot be given is one batch, not the frame:
+            // the batch is skipped and named. The failure that made this necessary was a
+            // batch whose layout carries Minecraft's 3-byte normal while the compiled
+            // program still asked for `Normal` — the entity program is compiled without
+            // cardinal lighting precisely so that input disappears, so either a program
+            // here needs a different define or a format needs a different layout.
+            if (skippedFormats.add(program.name + " " + description + " "
+                    + program.compiled[0].reflection().inputs())) {
+                log.warn("Thermite: entity program {} cannot be given {} — {} ({})",
+                        program.name, description, t.getMessage(),
+                        program.compiled[0].reflection().inputs());
+            }
+            return null;
         }
         // The entity program is a cutout: opaque for the depth buffer, no blending. The
         // item program is translucent in vanilla and its shader already discards alpha
         // below 0.1.
         boolean translucent = kind == EntityCapture.Kind.ITEM;
         program.pipeline = device.createGraphicsPipeline(SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-                colourFormat, depthFormat,
-                layout.toVertexInput(program.compiled[0].reflection().inputs()),
+                colourFormat, depthFormat, input,
                 program.vs, program.fs, SDL_GPU_CULLMODE_NONE,
                 /* blend= */ translucent, /* depthWrite= */ !translucent, /* depthTest= */ true);
         program.pipelineLayout = description;

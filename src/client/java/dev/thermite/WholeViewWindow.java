@@ -4,6 +4,7 @@ import com.mojang.blaze3d.platform.NativeImage;
 
 import dev.thermite.glsl.GlslPrep;
 import dev.thermite.glsl.MinecraftShaderCorpus;
+import dev.thermite.sdl.SdlGpuCommandBuffer;
 import dev.thermite.sdl.SdlGpuDevice;
 import dev.thermite.sdl.SdlGpuGraphicsPipeline;
 import dev.thermite.sdl.SdlGpuOffscreenTarget;
@@ -163,6 +164,8 @@ final class WholeViewWindow {
     private GuiLayer gui;
     private SolidFill sky;
     private SdlGpuSampler sampler;
+    private SdlGpuSampler samplerNoMips;
+    private boolean mipmapsGenerated;
     private SdlGpuTexture atlasTexture;
     private SdlGpuTexture lightmap;
 
@@ -180,10 +183,17 @@ final class WholeViewWindow {
     private int referenceHeight;
     private long referenceTakenMillis;
     private boolean referenceCompared;
+    private boolean screenOpened;
+    private double speckleWith;
+    private double speckleWithout;
 
     private BlockAtlas.Snapshot atlas;
     private boolean atlasRequested;
     private int atlasTicks;
+
+    /** {@code -Dthermite.openInventory=true}: open the inventory mid-run, for the GUI pass. */
+    private static final boolean OPEN_INVENTORY =
+            Boolean.parseBoolean(System.getProperty("thermite.openInventory", "false"));
 
     private WholeViewWindow(Logger log) {
         this.log = log;
@@ -310,6 +320,15 @@ final class WholeViewWindow {
         }
         // Once the game's own frame has been written: is the HUD where vanilla puts it?
         compareWithGameFrame();
+        // Opt-in: open the inventory a few seconds in, so a screen's pipelines — which the
+        // HUD never uses — are exercised without a human at the keyboard.
+        if (OPEN_INVENTORY && !screenOpened && frames > 400 && minecraft.player != null) {
+            screenOpened = true;
+            log.info("Thermite: SDL window view — opening the inventory to exercise a screen's "
+                    + "GUI pipelines");
+            minecraft.setScreen(new net.minecraft.client.gui.screens.inventory.InventoryScreen(
+                    minecraft.player));
+        }
         if (System.nanoTime() - positionedAtNanos < 3_000_000_000L) {
             return;   // the world is still streaming in around the new viewpoint
         }
@@ -404,15 +423,36 @@ final class WholeViewWindow {
                 fsCutout);
         sky = SolidFill.create(device, compiler, swapFormat,
                 device.preferredDepthStencilFormat());
+        // Mips, as vanilla's atlases have them: a two-texel-wide leaf block minified into
+        // one pixel of distant terrain aliases without them, which is the speckle that
+        // covers every far hill. The level count is the atlas's own size, and the levels
+        // are generated on the GPU once, here, rather than per frame.
+        int atlasLevels = 1 + Integer.numberOfTrailingZeros(
+                Integer.highestOneBit(Math.max(1, Math.max(atlas.width(), atlas.height()))));
+        // SDL_GPU refuses to generate mips for a texture that is not also a colour
+        // target ("GenerateMipmaps texture must be created with SAMPLER and COLOR_TARGET
+        // usage flags!", asserted in SDL_gpu.c), so the atlas is created as both.
         atlasTexture = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
-                SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                atlas.width(), atlas.height(), 1, 1, SDL_GPU_SAMPLECOUNT_1);
-        sampler = device.createSampler(SDL_GPU_FILTER_NEAREST, SDL_GPU_FILTER_NEAREST,
+                SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+                atlas.width(), atlas.height(), 1, atlasLevels, SDL_GPU_SAMPLECOUNT_1);
+        // Minification reads the mips with a linear filter; magnification stays nearest so
+        // a block seen close up keeps its texels. The sampler without mips is kept for the
+        // reference frame's A/B, so "mips help" is measured on the same view.
+        sampler = device.createSampler(SDL_GPU_FILTER_LINEAR, SDL_GPU_FILTER_NEAREST,
+                SDL_GPU_SAMPLERMIPMAPMODE_LINEAR, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, false, false);
+        samplerNoMips = device.createSampler(SDL_GPU_FILTER_NEAREST, SDL_GPU_FILTER_NEAREST,
                 SDL_GPU_SAMPLERMIPMAPMODE_NEAREST, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
                 SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
                 SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, false, false);
         SdlGpuUpload.rgba8Texture(device, atlasTexture, atlas.rgba(), atlas.width(),
                 atlas.height(), "sdl window atlas");
+        mipmapsGenerated = generateAtlasMipmaps();
+        log.info("Thermite: SDL window view — atlas {}x{} uploaded with {} mip levels, {}",
+                atlas.width(), atlas.height(), atlasLevels,
+                mipmapsGenerated ? "generated on the GPU" : "NOT generated");
         // The lightmap is not a white placeholder any more: it is the table vanilla
         // renders from the game's own LightmapInfo numbers, and every world pass
         // samples it as Sampler2. Created here so the weather and entity layers get
@@ -527,6 +567,31 @@ final class WholeViewWindow {
         scene = rebuilt;
         lastBuildNanos = System.nanoTime();
         return true;
+    }
+
+    /**
+     * Fills the atlas's mip levels once, and waits for them.
+     *
+     * <p>The work is a GPU operation on a command buffer of its own, submitted before the
+     * first frame that samples the atlas. Waiting once at startup is what keeps level 0
+     * and the generated levels from being read in the same submission that filled them.
+     */
+    private boolean generateAtlasMipmaps() {
+        try {
+            SdlGpuCommandBuffer cmdbuf = device.acquireCommandBuffer();
+            cmdbuf.generateMipmaps(atlasTexture);
+            MemorySegment fence = cmdbuf.submitAndAcquireFence();
+            try {
+                cmdbuf.waitForFence(fence);
+            } finally {
+                SdlNative.SDL_ReleaseGPUFence.invokeExact(device.handle(), fence);
+            }
+            return true;
+        } catch (Throwable t) {
+            log.warn("Thermite: SDL window view — atlas mipmap generation failed ({})",
+                    t.toString());
+            return false;
+        }
     }
 
     private void draw(SdlGpuSwapchain.Frame present, FrameState.Frame frame) throws Throwable {
@@ -661,14 +726,24 @@ final class WholeViewWindow {
                     try (Arena arena = Arena.ofConfined()) {
                         MemorySegment pixels = arena.allocate(target.byteSize());
                         renderReference(target, referenceSky, referencePipelines, viewport,
-                                frame, target.format(), true, pixels);
+                                frame, target.format(), true, sampler, pixels);
                         analyse(pixels, width, height, viewport, frame);
                         // The same frame without the HUD, kept for the comparison against
                         // the game's own frame: "the HUD is where vanilla puts it" is only
                         // a measurement if the version without it is measured too.
                         MemorySegment without = arena.allocate(target.byteSize());
                         renderReference(target, referenceSky, referencePipelines, viewport,
-                                frame, target.format(), false, without);
+                                frame, target.format(), false, sampler, without);
+                        // And once more with the atlas sampled without its mip levels, so
+                        // the speckle the mips are supposed to remove is measured on the
+                        // same view rather than asserted.
+                        MemorySegment noMips = arena.allocate(target.byteSize());
+                        renderReference(target, referenceSky, referencePipelines, viewport,
+                                frame, target.format(), true, samplerNoMips, noMips);
+                        speckleWith = speckle(pixels, width, height);
+                        speckleWithout = speckle(noMips, width, height);
+                        logSpeckle(width, height);
+
                         keepReference(copy(pixels), copy(without), width, height);
                     }
                 } finally {
@@ -695,7 +770,8 @@ final class WholeViewWindow {
     private void renderReference(SdlGpuOffscreenTarget target, SolidFill referenceSky,
                                  TerrainPipelines referencePipelines, int[] viewport,
                                  FrameState.Frame frame, int colourFormat, boolean withGui,
-                                 MemorySegment pixels) throws Throwable {
+                                 SdlGpuSampler textureSampler, MemorySegment pixels)
+            throws Throwable {
         target.renderToRgba(CLEAR, (pass, w, h) -> {
             pass.setViewport(viewport[0], viewport[1], viewport[2], viewport[3], 0f, 1f);
             float[] skyColour = frame.skyColour();
@@ -703,8 +779,8 @@ final class WholeViewWindow {
                 referenceSky.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f);
             }
             scene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame);
-            pass.bindVertexSamplers(0, lightmap, sampler);
-            pass.bindFragmentSamplers(0, atlasTexture, sampler);
+            pass.bindVertexSamplers(0, lightmap, textureSampler);
+            pass.bindFragmentSamplers(0, atlasTexture, textureSampler);
             for (int layer = 0; layer < scene.layerCount(); layer++) {
                 if (scene.layerSections(layer) == 0) {
                     continue;
@@ -724,7 +800,58 @@ final class WholeViewWindow {
         }, pixels);
     }
 
-    /** A tight copy of an RGBA image, so it outlives the arena that held it. */
+    /**
+     * How speckled a band of the frame is: the fraction of horizontally adjacent pixel
+     * pairs whose luminance differs by more than 12 levels.
+     *
+     * <p>This is the artifact mipmaps remove. A leaf or grass texture minified into one
+     * pixel without a mip chain picks one texel out of four or sixteen, so neighbouring
+     * pixels jump between unrelated texels; with mips the level is filtered first and the
+     * jumps shrink. The band is the middle of the frame — far enough that blocks are
+     * sub-pixel, near enough that the terrain still fills it.
+     */
+    private void logSpeckle(int width, int height) {
+        log.info("Thermite: SDL window view — distant terrain speckle in band [{}] of {}x{}: "
+                        + "{}% of adjacent pixel pairs differ by more than 12 levels with "
+                        + "mipmaps, {}% without them (atlas mips {}, {} levels)",
+                band(width, height), width, height, String.format("%.1f", speckleWith * 100),
+                String.format("%.1f", speckleWithout * 100),
+                mipmapsGenerated ? "generated" : "not generated", atlasTexture.numLevels());
+    }
+
+    private static String band(int width, int height) {
+        return (width / 8) + ", " + (height / 4) + ", " + (3 * width / 4) + ", "
+                + (height / 4);
+    }
+
+    /** Fraction of adjacent pixel pairs in the band that differ by more than 12 levels. */
+    static double speckle(MemorySegment pixels, int width, int height) {
+        int x0 = width / 8;
+        int x1 = width - width / 8;
+        int y0 = height / 4;
+        int y1 = height / 2;
+        long noisy = 0;
+        long total = 0;
+        for (int y = y0; y < y1; y++) {
+            float previous = Float.NaN;
+            for (int x = x0; x < x1; x++) {
+                long offset = ((long) y * width + x) * 4;
+                float lum = 0.2126f * (pixels.get(ValueLayout.JAVA_BYTE, offset) & 0xFF)
+                        + 0.7152f * (pixels.get(ValueLayout.JAVA_BYTE, offset + 1) & 0xFF)
+                        + 0.0722f * (pixels.get(ValueLayout.JAVA_BYTE, offset + 2) & 0xFF);
+                if (!Float.isNaN(previous)) {
+                    total++;
+                    if (Math.abs(lum - previous) > 12f) {
+                        noisy++;
+                    }
+                }
+                previous = lum;
+            }
+        }
+        return total == 0 ? 0 : (double) noisy / total;
+    }
+
+    /** A tight copy of an RGBA image, so it outlives the arena that held it. */    /** A tight copy of an RGBA image, so it outlives the arena that held it. */
     private static byte[] copy(MemorySegment pixels) {
         return pixels.reinterpret(Long.MAX_VALUE).asSlice(0, pixels.byteSize()).toArray(
                 ValueLayout.JAVA_BYTE);
@@ -843,6 +970,9 @@ final class WholeViewWindow {
                         region.width(), region.height(), scale, with, without);
             }
             referenceCompared = true;
+            // The two images were ~13 MB of heap kept only for this comparison.
+            referenceWithGui = null;
+            referenceWithoutGui = null;
         } catch (Throwable t) {
             log.warn("Thermite: SDL window view — comparing with the game's frame failed ({})",
                     t.toString());

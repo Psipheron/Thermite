@@ -52,8 +52,18 @@ final class WholeViewScene {
             .withPadding(1);
 
     private final long signature;
-    private final byte[] vertices;
-    private final short[] indices;
+    /**
+     * This frame's packed geometry, dropped as soon as it is uploaded.
+     *
+     * <p>A whole view is about 310 MB of vertices at 2,000 sections. Keeping it for
+     * the frame's lifetime means the CPU copy and the GPU copy are both live, and a
+     * rebuild holds the old frame and the new one at once — 600 MB of packed geometry
+     * in a process that also stores every section's own mesh. Nothing reads it after
+     * {@link #upload}: the draws select slices with the integer arrays below.
+     */
+    private byte[] vertices;
+    private short[] indices;
+    private int verticesInFrame;
     private final int[] vertexStart;
     private final int[] firstIndex;
     private final int[] indexLength;
@@ -67,6 +77,7 @@ final class WholeViewScene {
         this.signature = signature;
         this.vertices = vertices;
         this.indices = indices;
+        this.verticesInFrame = vertices.length / LAYOUT.pitch();
         this.vertexStart = vertexStart;
         this.firstIndex = firstIndex;
         this.indexLength = indexLength;
@@ -269,7 +280,7 @@ final class WholeViewScene {
 
     /** Total vertices across all sections, i.e. what one frame moves to the GPU. */
     int vertexCount() {
-        return vertices.length / LAYOUT.pitch();
+        return verticesInFrame;
     }
 
     /** Creates and fills this frame's vertex and index buffer. */
@@ -292,6 +303,10 @@ final class WholeViewScene {
             indexBuffer.close();
             throw t;
         }
+        // The GPU has it now. Nothing below reads the packed arrays, and holding them
+        // would keep ~310 MB alive for the whole frame — and twice that during a rebuild.
+        vertices = null;
+        indices = null;
         return new Buffers(vertexBuffer, indexBuffer);
     }
 
