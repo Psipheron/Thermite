@@ -169,6 +169,22 @@ public final class SdlGpuOffscreenTarget implements AutoCloseable {
         return byteSize;
     }
 
+    /**
+     * The colour texture, for a scene that opens a second render pass into it.
+     * The handle belongs to this target; do not close it.
+     */
+    public SdlGpuTexture colourTexture() {
+        return color;
+    }
+
+    /**
+     * The depth texture, for a scene that opens a second render pass into it.
+     * The handle belongs to this target; do not close it.
+     */
+    public SdlGpuTexture depthTexture() {
+        return depth;
+    }
+
     /** Human-readable name of an SDL_GPU texture format, for log lines. */
     public static String formatName(int format) {
         if (format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM) return "R8G8B8A8_UNORM";
@@ -322,10 +338,14 @@ public final class SdlGpuOffscreenTarget implements AutoCloseable {
         boolean ended = false;
         try {
             scene.drawInto(pass, width, height);
-            pass.end();
+            // A scene may open and end passes of its own on the same target; the
+            // handle it was given is then already closed.
+            if (!pass.ended()) {
+                pass.end();
+            }
             ended = true;
         } finally {
-            if (!ended) {
+            if (!ended && !pass.ended()) {
                 endQuietly(pass);
             }
         }

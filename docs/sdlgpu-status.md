@@ -898,14 +898,60 @@ one with its own pushed `ModelOffset`:
 
 Every draw moves its quad one place further right, so the pixel count stops
 growing exactly when the pushes stop being applied: **four pushes per slot per
-command buffer**, matching the four uniform slots SDL_GPU documents. Keeping the
-pushed memory alive until after submit did not change it, so it is not a lifetime
-bug in the harness — SDL_GPU simply holds four blocks. The fix was to stop needing
+command buffer**. Keeping the pushed memory alive until after submit did not
+change it, so it is not a lifetime bug in the harness. The fix was to stop needing
 a push per draw: each section's `ChunkPosition - CameraBlockPos + CameraOffset` is
 a constant vector, so it is added to the section's vertex positions on the CPU
 while the frame's buffers are built, every uniform is pushed once, and the draws
 select their slice with `firstVertex`/`firstIndex`. 167,468 vertices cost one pass
 of float adds and turn 47 pushes into 4.
+
+**The number was right; the explanation was not.** That entry first said the
+ceiling "matched the four uniform slots SDL_GPU documents". It does not: those are
+four *slots* — four different blocks per stage, each of which can be pushed again
+and again — while the ceiling is a count of *pushes into one slot*. The two fours
+are unrelated, and saying they matched made the behaviour look understood when it
+was not.
+
+Bounding it took three more arrangements in the same harness, each reporting
+coverage per column band so that "drawn in the wrong place" and "drawn on top of
+the previous one" could not be confused:
+
+```
+ 8 draw(s), push per draw:    5852 px, bands [1292, 1520, 1520, 1520, 0, 0, 0, 0]
+ 8 draw(s), one push:         1482 px, box [6, 101, 44, 138]
+ 8 draw(s), two pushes each:  5852 px, bands [1292, 1520, 1520, 1520, 0, 0, 0, 0]
+ 8 draw(s), all pushes first: 1482 px, box [275, 101, 313, 138]
+ 8 draw(s), one pass each:    5852 px, bands [1292, 1520, 1520, 1520, 0, 0, 0, 0]
+ 8 one-quad command buffers: 11704 px, box [6, 101, 313, 138]
+```
+
+- **Pushes are state, not a queue.** Pushing all eight blocks first puts every draw
+  on the *last* one's offset, so a push means "the value for subsequent draws".
+- **Not a count of pushes.** Two pushes before each draw — 16 pushes, 8 draws —
+  still places four quads, exactly as one push per draw does.
+- **Not a count of draws.** The terrain pass issues thousands of draws from one
+  push and every one of them appears.
+- **Per command buffer, not per pass.** Eight render passes inside one command
+  buffer, each with its own push and draw, still places four; eight separate
+  command buffers place all eight (11704 px covering every band). The vertex data,
+  the layout, the matrix, the sampler bindings and the memory lifetime are
+  therefore all fine.
+
+So the phenomenon is reproducible and bounded, and its cause is *not* established.
+SDL 3.4.14's Metal backend appends every push to a 32 KiB per-slot ring
+(`UNIFORM_BUFFER_SIZE 32768`, 256-byte aligned) and rebinds from that buffer's
+`drawOffset` at each draw — the dynamic-offset design that should make this work.
+Either something in this build differs from that source or the ceiling is upstream
+of it; it is recorded as measured, not as explained, and the renderer is built so
+that it does not depend on the answer.
+
+A colour-per-quad variant was tried to tell "the same quad drawn twice" from "the
+later quad drawn with a stale transform", and it could not be read: the fragment
+shader multiplies the vertex colour by an atlas sample whose four texels differ,
+so the red channel came back as `35, 79, 124, 169` for four quads baked as
+`40, 66, 92, 118`. A measurement whose two possible outcomes are indistinguishable
+is not a measurement.
 
 **`CameraOffset` is not the camera's fractional position.** The name says it is,
 and writing `camera - floor(camera)` looked obviously right. `GlobalSettingsUniform`
@@ -1232,69 +1278,67 @@ realistic shapes, and where each stands now:
 
 ## What is next
 
-Claims 18 and 19 put a whole world on screen; what is left is everything else a
-frame has, and the cost of drawing it.
+Claims 19, 20 and 21 put the world, the sky, fog and the weather on screen, and
+the census said what the rest of the frame costs. The order below comes from that
+measurement, not from the order things are noticed, and each step has a check that
+can fail for the reason it is testing.
 
-- **A buffer per section, not a buffer per frame.** The vertices are world space
-  and never change when the camera moves, so re-packing them every frame is pure
-  waste: it is what makes a 2000-section view cost 100 ms a frame. Upload each
-  section's mesh once into its own vertex and index buffer, keep them in a
-  cache keyed by the capture, and draw with `CameraOffset` alone.
-- **Mip the atlas.** `SDL_GenerateMipmapsForGPUTexture` plus a linear mip filter
-  removes the speckle on distant leaves and grass.
-- **The rest of the frame.** Clouds and the sun/moon come from
-  `CloudRenderer`/`SkyRenderer`, entities from `EntityRenderDispatcher`, the HUD
-  from `Gui` — each a separate renderer with its own shader and vertex format.
-  The sky fill and the fog block are already here; what is missing is everything
-  drawn over them.
-- **Input, or a decision not to have any.** A presentation window with no input
-  is a viewer. Making the SDL window playable means either forwarding events into
+1. **Per-draw state, without a push per draw — measured, not built.** SDL_GPU
+   3.4.14 has no uniform-buffer binding at all: the only uniform interface is four
+   pushed slots per stage, plus storage buffers, which
+   `SDL_BindGPUVertexStorageBuffers` binds with no offset. Per-draw pushes stop
+   taking effect after four per command buffer (`runMultiDraw`), so per-draw data
+   cannot be pushed. What works, and is what the terrain pass already does, is to
+   bake the per-draw matrix into the vertices while copying the batch and push
+   once. Entities are the first consumer.
+2. **Entities.** `core/entity`, `Position, Color, UV0, UV1, UV2, Normal` (36-byte
+   pitch — the terrain layout plus the overlay `UV1`), plus the two samplers the
+   shader asks for (`Sampler1` overlay, `Sampler2` lightmap) and the `Lighting`
+   block. 26k vertices/s in the rain, so baking per-entity `ModelViewMat` into the
+   vertex positions costs nothing measurable. The check is that the dropped items
+   and mobs in the game's own frame appear in the same places in ours.
+3. **The real lightmap.** Today a white 16×16 texture, so the world is lit at full
+   brightness and `ColorModulator` carries a single number for the day; measured
+   at 1.55× too bright in a rain frame (claim 21). 1.21.11 no longer builds the
+   lightmap on the CPU: it renders `core/lightmap` into a 16×16 target from a
+   `LightmapInfo` block (ambient light, sky factor, block factor, night vision,
+   darkness, brightness, sky-light and ambient colours) each frame. Compiling that
+   program and running the same pass is how this gets fixed properly — it brings
+   torch light and night vision with it, which a colour modulator cannot.
+4. **GUI and 2D.** The census says the HUD and text do not go through
+   `RenderType.draw` at all, so the first job is to find their real funnel
+   (`GuiRenderer`) and count it the same way, rather than assuming the terrain
+   path. Expect the same shape as the world: `core/gui`/`core/position_tex_color`,
+   one batch, blended, no depth.
+5. **A buffer per section, not a buffer per frame.** The vertices are world space
+   and never change when the camera moves, so re-packing them every frame is pure
+   waste: it is what makes a 2000-section view cost 39 ms a frame at 26 fps.
+   Upload each section's mesh once into its own vertex and index buffer, keep them
+   in a cache keyed by the capture, and draw with `CameraOffset` alone.
+6. **Mip the atlas.** `SDL_GenerateMipmapsForGPUTexture` plus a linear mip filter
+   removes the speckle on distant leaves and grass.
+7. **Clouds, the sun and the moon.** `rendertype_clouds` needs its
+   `isamplerBuffer` uploaded as the 4096-wide texture SDL_shadercross emulates, so
+   this is a data-layout job before it is a rendering one.
+
+Beyond that, unchanged from earlier rounds:
+
+- **Input, or a decision not to have any.** A presentation window with no input is
+  a viewer. Making the SDL window playable means either forwarding events into
   GLFW (fragile) or replacing the game's window and input loop outright (shape 3
   above), which is the point where "replace the GL path" stops being an
   experiment.
-- **Then the frame, not the triangle.** Once a section draws, render a whole
-  view offscreen and composite it — the composite path from claim 6 already
-  exists, so what is new is the render target structure (vanilla has around ten),
-  clearing rules, and the cost at window resolution.
-- **Make the composite a real render target.** Today the overlay is a GUI blit
-  in a diagnostic window. The next question is where SDL_GPU output belongs in a
-  frame: over the world, instead of the world, or as a post process.
-
-- **The game's camera and per-draw state.** Claim 15 draws a section with fitted,
-  made-up matrices. Vanilla computes `ModelViewMat`, `Projection`, `ChunkPosition`
-  and `CameraOffset` per frame and per section; reading them at a defined point in
-  the frame is the next thing that has to work, and the check is that the SDL
-  image lines up with the GL one for the same camera.
-- **Draw a whole view, not one section.** Every visible section of a frame, in
-  `RenderType` order, into a target the size of the window — the composite path
-  from claim 6 already carries the result to the screen.
-- **A camera and the game's matrices.** `DynamicTransforms` and `Projection` are
-  hand-written in the tests. Vanilla sets them per frame and per draw from
-  `RenderSystem`; reading them is the first step that has to happen at a
-  well-defined point in the game's frame.
-- **Then the frame, not the triangle.** Once a section draws, render a whole
-  view offscreen and composite it — the composite path from claim 6 already
-  exists, so what is new is the render target structure (vanilla has around ten),
-  clearing rules, and the cost at window resolution.
-- **Make the composite a real render target.** Today the overlay is a GUI blit
-  in a diagnostic window. The next question is where SDL_GPU output belongs in a
-  frame: over the world, instead of the world, or as a post process. That decides
-  whether the integration point is a HUD element, a world-render hook, or a
-  replacement for `GameRenderer`'s pass.
 - **Drop the intermediate copy if resolution grows.** The readback lands in a
-  `NativeImage` that `DynamicTexture.upload()` then reads. Uploading straight
-  from the mapped readback buffer
-  (`CommandEncoder.writeToTexture(GpuTexture, ByteBuffer, …)`) removes that
+  `NativeImage` that `DynamicTexture.upload()` then reads. Uploading straight from
+  the mapped readback buffer (`CommandEncoder.writeToTexture(...)`) removes that
   memcpy — 0.22 ms per frame at 1080p, noise at 320×240, which is why it is not
   done yet.
 - **GPU-side handoff, only if SDL grows it.** Sharing the Metal texture with GL
   needs external-texture support that SDL 3.4.14 does not have (claim 8). Worth
-  revisiting when the SDL version is bumped or the project vendors SDL, not
-  before.
-- **Decide on `SDL_ClaimWindowForGPUDevice` for the long term.** If the
-  wholesale replacement in shape 3 happens, the claim becomes safe by
-  construction, because Minecraft's GL context is gone. That is a reason to
-  defer it, not to test it.
+  revisiting when the SDL version is bumped or the project vendors SDL, not before.
+- **Decide on `SDL_ClaimWindowForGPUDevice` for the long term.** If the wholesale
+  replacement in shape 3 happens, the claim becomes safe by construction, because
+  Minecraft's GL context is gone. That is a reason to defer it, not to test it.
 
 ## Other known gaps
 
@@ -1386,7 +1430,7 @@ frame has, and the cost of drawing it.
 ./gradlew runVanillaProgram                  # draw with one, pixels checked
 ./gradlew runVanillaTexturedProgram          # textured + packed vertices, pixels checked
 ./gradlew runVanillaBlockMesh                # block format, indexed quads, lightmap
-./gradlew runMultiDraw                       # several draws per pass: finds the 4-push limit
+./gradlew runMultiDraw                       # per-draw pushes: what takes effect, what does not
 ./gradlew prepareTestWorld                    # copy the save the tests may open
 ./gradlew runClient -PthermiteSectionDraw --args='--quickPlaySingleplayer "Thermite Test"'
                                              # in-game: game atlas, real section mesh,
@@ -1396,6 +1440,9 @@ tools/build-shadercross.sh                   # build SDL_shadercross (vendored, 
 ./gradlew runClient                          # probe only; safe, read-only
 ./gradlew runClient -PthermiteDemoWindow     # SDL-owned window + pixel readback
 ./gradlew runClient -PthermiteComposite      # composite into the game's GL frame
+./gradlew runClient -PthermiteRenderTypeCensus --args='--quickPlaySingleplayer "Thermite Test"'
+                                             # count what every render type submits, with its
+                                             # pipeline, shader pair and vertex format
 ./gradlew runClient -PthermiteWholeViewWindow --args='--quickPlaySingleplayer "Thermite Test"'
                                              # the world in a window SDL owns and claims;
                                              # refuses other saves, writes

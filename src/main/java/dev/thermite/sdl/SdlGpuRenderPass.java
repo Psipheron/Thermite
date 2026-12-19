@@ -475,6 +475,16 @@ public final class SdlGpuRenderPass {
         ended = true;
     }
 
+    /**
+     * Whether {@link #end()} has been called. A caller that opens its own
+     * passes inside a scene callback — a second pass over the same texture, for
+     * instance — ends them itself, and needs this to know whether the pass it
+     * was handed is still open.
+     */
+    public boolean ended() {
+        return ended;
+    }
+
     private void checkLive() {
         if (ended) {
             throw new IllegalStateException(
@@ -563,6 +573,27 @@ public final class SdlGpuRenderPass {
                     /* layerOrDepthPlane= */ 0,
                     new SdlFColor(r, g, b, a),
                     /* loadOp=           */ SdlNative.SDL_GPU_LOADOP_CLEAR,
+                    /* storeOp=          */ SdlNative.SDL_GPU_STOREOP_STORE,
+                    /* resolveTexture=   */ MemorySegment.NULL,
+                    /* resolveMipLevel=  */ 0,
+                    /* resolveLayer=     */ 0,
+                    /* cycle=            */ false,
+                    /* cycleResolveTexture= */ false);
+        }
+
+        /**
+         * Convenience factory for a target that keeps what an earlier pass in
+         * the same command buffer drew: {@code LOAD} instead of {@code CLEAR}.
+         *
+         * @param tex the {@code SDL_GPUTexture*} to render into
+         */
+        public static ColorTargetInfo forLoad(MemorySegment tex) {
+            return new ColorTargetInfo(
+                    tex,
+                    /* mipLevel=         */ 0,
+                    /* layerOrDepthPlane= */ 0,
+                    new SdlFColor(0f, 0f, 0f, 0f),
+                    /* loadOp=           */ SdlNative.SDL_GPU_LOADOP_LOAD,
                     /* storeOp=          */ SdlNative.SDL_GPU_STOREOP_STORE,
                     /* resolveTexture=   */ MemorySegment.NULL,
                     /* resolveMipLevel=  */ 0,
