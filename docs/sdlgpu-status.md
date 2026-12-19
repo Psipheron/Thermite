@@ -1592,35 +1592,45 @@ mixin implements; and everything in `dev.thermite.mixin` is owned by the mixin c
 such interfaces cannot live there either ("is in a defined mixin package") — both were
 startup crashes, not wrong pixels.
 
-**36. Particles: captured, drawn, and not on screen - the data does not survive to the draw.**
+**36. Particles draw, in front of the camera, where they were spawned.**
 
-The capture runs, the vertices it produces are right, and the batch is drawn; the window
-still shows nothing. Two diagnostics had to be fixed before that sentence could be written
-honestly, and one of them was hiding a real bug elsewhere:
-
-- `box()` multiplied the batch's byte offset by the pitch before using it, so every batch that
-  was not first read past where it lived. Entities happened to start at offset 0, so their
-  boxes were sane and the diagnostic looked trustworthy.
-- The particle burst was spawned at the player's feet and measured two seconds later, by which
-  time it was 10 blocks off to the side: `viewport box [-530, 918, -114, 1343]` with positions
-  `(-10.3, -4.3, -5.5)`. Drawn, and nowhere near the frame.
-
-Spawned in front of the camera instead, the positions the draw sees are garbage:
+Particles never reach `RenderType.draw`, so the entity funnel's accept-rules could not help:
+`ParticleEngine.extract` fills a `QuadParticleRenderState` with a `float[]` and an `int[]` per
+particle, and `ParticleFeatureRenderer` writes those into a ring buffer and draws them through
+a `RenderPass`. The capture runs there, and it does not reimplement the quad maths: the
+state's own `renderRotatedQuad(VertexConsumer, 12 floats, light, colour)` is called with a
+consumer that writes the particle layout (`Position, UV0, Color, UV2`, pitch 28). The twelve
+floats are position, a rotation quaternion and four corner radii - particle parameters, not
+vertices - which is why calling its builder is the only way to get the quads right.
 
 ```
-entity particle textures/atlas/particles.png — viewport box [0, 0, 0, 0]
-    positions (NaN, 0.6875, 0.40625) (-40.87685, -101.54072, NaN)
-              (0.9921875, 63.87637, -40.82811) (9.18355E-40, 2.2040519E-38, -1.9567448E-31)
+particle harvest — 2 layer(s), counts 163 19
+particle packing check — batch 542e24c0 942bebbf 70ab953f ... , packed 542e24c0 942bebbf 70ab953f ..., pitch 28
+entity particle textures/atlas/particles.png — viewport box [774, 364, 939, 554] vertices 192
+    positions (0.42028856, 0.0921444, -3.3424551) (0.42028844, 0.37345192, -3.342455) ...
+entities 9/9 batches (4032 vertices last)
 ```
 
-`0.6875`, `0.40625` and `0.9921875` are UV values sitting where positions should be, so the
-bytes that reach the draw are shifted with respect to the layout the draw believes in, and
-the rest is uninitialised. The capture's own log of the same vertex, taken before the pack,
-reads `(-9.03, -7.73, -1.72), uv (0.75, 0.66)` - correct. So the fault is between the sink and
-the draw: the stride or the offset used when the sinks' output is copied into the frame's
-buffer does not match the layout's pitch (28), and the next session starts by asserting that
-one vertex's bytes are identical at the three points they exist - the arena, the batch, and
-the packed buffer.
+182 particles harvested into two layers, byte-identical from the capture's batch into the
+frame's packed buffer, and a 165x190 px box near the centre of 1708x960 with positions three
+blocks in front of the camera - which is where the diagnostic spawns them.
+
+*Three wrong turns to get that, all in the diagnostics rather than the renderer, and all worth
+naming because each looked like a rendering bug:*
+
+- The burst was spawned at the player's feet and measured two seconds later, ten blocks off to
+  the side: `viewport box [-530, 918, -114, 1343]`. "Drawn" and "on screen" are separate
+  claims, and the spawn point was the thing that separated them.
+- `box()` and the position dump read a batch's place in the packed buffer by multiplying a
+  **vertex count** by the pitch. The batches in one frame do not share a pitch (an entity is
+  36 bytes, a particle 28), so the reader landed inside the wrong vertex - in UVs, then in
+  denormals and NaN - for a batch whose bytes were provably identical at every step. The
+  packed record now carries the byte offset alongside the vertex offset, and that is the only
+  thing that made the numbers sane.
+- The first version of the fix "corrected" the multiplier in the wrong direction, which made a
+  good batch read as `(NaN, 0.6875, 0.40625)` - a UV where a position belongs - and produced a
+  confident paragraph in this document claiming the capture was broken. The byte-level check
+  that disproved it took one run.
 
 ## Things we got wrong
 

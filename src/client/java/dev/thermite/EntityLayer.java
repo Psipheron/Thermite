@@ -308,7 +308,7 @@ final class EntityLayer implements AutoCloseable {
                             // vertex, two per line.
                             ? batch.vertexCount()
                             : (batch.vertexCount() / 4) * 6;
-            packed.add(new Packed(batch, vertices, indexCount, count));
+            packed.add(new Packed(batch, vertices, vertexBytes, indexCount, count));
             vertexBytes += batch.vertices().length;
             indexCount += count;
             vertices += batch.vertexCount();
@@ -324,6 +324,16 @@ final class EntityLayer implements AutoCloseable {
         for (Packed entry : packed) {
             EntityCapture.Batch batch = entry.batch();
             System.arraycopy(batch.vertices(), 0, vertexData, vertexOffset, batch.vertices().length);
+            if (batch.kind() == EntityCapture.Kind.PARTICLE
+                    && PACKED_LOGGED.add("packed " + batch.renderType())) {
+                // The three places one vertex exists: the batch the capture built, the packed
+                // frame buffer after the copy, and (logged separately) the baked output. If
+                // they disagree, the copy is what moved it, and the bytes say by how much.
+                log.info("Thermite: particle packing check — batch {}, packed {}, pitch {}",
+                        hex(batch.vertices(), 0, Math.min(32, batch.vertices().length)),
+                        hex(vertexData, vertexOffset, Math.min(32, batch.vertices().length)),
+                        batch.layout().pitch());
+            }
             // A batch that carries its own matrix is baked with it; a particle layer carries
             // none, because its vertices are camera-relative and the transform that takes
             // them into view space is the frame's own view matrix - the same one the terrain
@@ -422,7 +432,31 @@ final class EntityLayer implements AutoCloseable {
         }
     }
 
-    private record Packed(EntityCapture.Batch batch, int vertexBase, int firstIndex, int count) {}
+    /**
+     * One batch's place in the frame's buffers.
+     *
+     * <p>{@code vertexBase} counts vertices and {@code byteBase} counts bytes: the batches in
+     * one frame do not share a pitch (an entity is 36 bytes, a particle 28), so a byte offset
+     * cannot be recovered by multiplying a vertex count - which is what the box diagnostic
+     * did, and why it reported NaN for a batch whose bytes were provably identical at every
+     * step.
+     */
+    private record Packed(EntityCapture.Batch batch, int vertexBase, int byteBase, int firstIndex,
+                          int count) {}
+
+    private static final java.util.Set<String> PACKED_LOGGED = new java.util.HashSet<>();
+
+    /** The first {@code length} bytes of {@code data} as hex, so a shift is visible. */
+    private static String hex(byte[] data, int offset, int length) {
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < length; i++) {
+            text.append(String.format("%02x", data[offset + i] & 0xFF));
+            if (i % 4 == 3) {
+                text.append(' ');
+            }
+        }
+        return text.toString();
+    }
 
     /** The frame's world viewport, in pixels: x, y, width, height. */
     private static int[] viewport(FrameState.Frame frame) {
@@ -440,11 +474,18 @@ final class EntityLayer implements AutoCloseable {
         for (Packed entry : packed) {
             EntityCapture.Batch batch = entry.batch();
             String key = batch.renderType() + " " + batch.texture();
-            if (reportedBoxes.size() < 64 && reportedBoxes.add(key)) {
-                log.info("Thermite: entity {} — {}, viewport box {} {}", batch.renderType(),
+            boolean particle = batch.kind() == EntityCapture.Kind.PARTICLE;
+            // Every particle batch, not one per name: the two layers share a name and a
+            // texture, and logging only the first hid the fact that one of them was the
+            // four-vertex layer whose box was degenerate.
+            boolean first = particle
+                    ? PACKED_LOGGED.add("box " + entry.byteBase() + " " + batch.vertexCount())
+                    : reportedBoxes.add(key);
+            if (first && reportedBoxes.size() < 64) {
+                log.info("Thermite: entity {} — {}, viewport box {} {} {}{}", batch.renderType(),
                         batch.texture(), box(vertexData, entry, frame),
-                        batch.kind() == EntityCapture.Kind.PARTICLE
-                                ? "positions " + positions(vertexData, entry) : "");
+                        "vertices " + batch.vertexCount(), "bytes " + entry.byteBase(),
+                        particle ? "positions " + positions(vertexData, entry) : "");
             }
         }
     }
@@ -454,8 +495,9 @@ final class EntityLayer implements AutoCloseable {
         int pitch = entry.batch().layout().pitch();
         StringBuilder text = new StringBuilder();
         for (int v = 0; v < Math.min(4, entry.batch().vertexCount()); v++) {
-            java.nio.FloatBuffer floats = ByteBuffer.wrap(vertexData, entry.vertexBase() + v * pitch,
-                    12).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+            java.nio.FloatBuffer floats = ByteBuffer.wrap(
+                    vertexData, entry.byteBase() + v * pitch, 12)
+                    .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
             text.append('(').append(floats.get(0)).append(", ").append(floats.get(1))
                     .append(", ").append(floats.get(2)).append(") ");
         }
@@ -473,10 +515,11 @@ final class EntityLayer implements AutoCloseable {
         float maxY = -Float.MAX_VALUE;
         boolean any = false;
         for (int v = 0; v < entry.batch().vertexCount(); v++) {
-            // vertexBase is already a byte offset into the packed buffer; multiplying it by
-            // the pitch read past the end for every batch that was not first, which is why
-            // a batch's box could come back as [0, 0, 0, 0] while its vertices were fine.
-            int at = entry.vertexBase() + v * pitch;
+            // vertexBase counts vertices, not bytes: Packed is built with the running vertex
+            // total and the bytes are copied at a separately tracked offset. Reading it as a
+            // byte offset - which an earlier "fix" here did - lands inside the wrong vertex
+            // and makes a perfectly good batch look like NaN.
+            int at = entry.byteBase() + v * pitch;
             java.nio.FloatBuffer floats = ByteBuffer.wrap(vertexData, at, 12)
                     .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
             float x = floats.get(0);
