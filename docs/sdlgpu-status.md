@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including thirty-seven conclusions that were wrong and are
+than re-deriving it — including thirty-eight conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1556,6 +1556,41 @@ server does not know about — `addFreshEntity` on `ClientLevel` does nothing us
 diagnostic spawns one and no pearl batch appears. The format that broke thrown items is what
 was fixed and measured; the pearl is the same format, but "same format, therefore fixed" is
 an inference, and the way to close it is a `/summon` on the disposable save's server.
+
+**35. Particles are captured from the path they actually take.**
+
+Particles never reach `RenderType.draw`, so the entity funnel's accept-rules could not help:
+`ParticleEngine.extract` fills a `QuadParticleRenderState` with a `float[]` and an `int[]` per
+particle, and `ParticleFeatureRenderer` writes those into a ring buffer and draws them through
+a `RenderPass`. The capture now runs there instead, and it does not reimplement the quad
+maths: the state's own `renderRotatedQuad(VertexConsumer, 12 floats, light, colour)` is called
+with a consumer that writes the particle layout (`Position, UV0, Color, UV2`, pitch 28). The
+twelve floats are position, the rotation quaternion and the four corner radii — the game's
+particle parameters, not vertices — which is why calling its builder is the only way to get
+the quads right.
+
+```
+particle program core/particle ready — blocks vertex=[DynamicTransforms, Projection] fragment=[Fog, DynamicTransforms]
+particle harvest — 2 layer(s), counts 163 19
+particle layer particle textures/atlas/particles.png — 4 vertices, first at (-9.032337, -7.7278643, -1.7168858), uv (0.7519531, 0.66015625)
+entities 5/5 batches (3120 vertices last), 0 without a texture
+```
+
+182 particles harvested into two layers (the atlas is one texture; the layers differ in
+blending), sane camera-relative positions and atlas UVs, and both drawn by the entity layer
+with `core/particle` and the particle atlas as its texture.
+
+*What is not verified: where they land.* The batch's screen box prints `[0, 0, 0, 0]` with
+those vertices going in, and it prints the same with the harvested model-view and with
+identity, which points at the box diagnostic rather than at the transform — but "the
+vertices are right" and "the vertices are on screen" are different claims, and this is the
+second of them.
+
+Two mixin lessons paid for here. A mixin class is not a type another mixin can cast to
+("unable to find corresponding type"), so the harvest is reached through an interface the
+mixin implements; and everything in `dev.thermite.mixin` is owned by the mixin config, so
+such interfaces cannot live there either ("is in a defined mixin package") — both were
+startup crashes, not wrong pixels.
 
 ## Things we got wrong
 

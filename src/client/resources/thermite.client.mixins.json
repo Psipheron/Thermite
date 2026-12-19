@@ -9,6 +9,8 @@
     "GuiRendererMixin",
     "LevelRendererMixin",
     "ParticleFeatureRendererMixin",
+    "QuadParticleRenderStateMixin",
+    "QuadParticleStorageMixin",
     "LightTextureMixin",
     "ReloadableTextureMixin",
     "RenderSectionMixin",

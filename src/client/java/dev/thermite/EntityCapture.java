@@ -9,6 +9,7 @@ import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.resources.Identifier;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -227,6 +228,49 @@ public final class EntityCapture {
         } catch (Throwable ignored) {
             // The capture must never break the frame it is observing.
         }
+    }
+
+    /**
+     * Queues one layer of particles, already in vertex form.
+     *
+     * <p>Particles do not come through {@code RenderType.draw} at all, so their capture runs
+     * on the state that owns the quads ({@link ParticleCapture}) and hands the result here:
+     * from this point they are a batch like any other, drawn by the entity layer's
+     * {@code core/particle} program with the particle atlas as its texture.
+     */
+    private static final java.util.Set<String> PARTICLE_FAILURES =
+            Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    /** A particle layer that could not be captured, named once so it is a log line. */
+    public static void particleFailed(String reason) {
+        if (PARTICLE_FAILURES.add(reason)) {
+            LOG.warn("Thermite: particle capture failed — {}", reason);
+        }
+    }
+
+    private static final java.util.Set<String> PARTICLE_LOGGED =
+            Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    public static void acceptParticles(byte[] vertices, int vertexCount, Identifier atlas,
+                                       String name) {
+        if (PARTICLE_LOGGED.add(name)) {
+            java.nio.FloatBuffer f = ByteBuffer.wrap(vertices, 0, Math.min(28, vertices.length))
+                    .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+            LOG.info("Thermite: particle layer {} — {} vertices, first at ({}, {}, {}), uv ({}, "
+                    + "{})", name, vertexCount, f.get(0), f.get(1), f.get(2), f.get(3), f.get(4));
+        }
+        if (PENDING.size() >= MAX_PENDING) {
+            PENDING.clear();
+        }
+        PENDING.add(new Batch(vertices, vertexCount, null, false, vertexCount / 4 * 6,
+                // Identity, not the matrix current at the harvest: particle vertices are
+                // already built relative to the camera (ParticleEngine.extract subtracts
+                // it), and the game's particle pass draws them with no further transform.
+                // Baking the entity-style matrix here put every quad off screen - the box
+                // came back [0, 0, 0, 0] with sane vertices going in, which is what a
+                // double transform looks like.
+                WholeViewScene.IDENTITY, name, atlas, ParticleCapture.LAYOUT, Kind.PARTICLE,
+                System.nanoTime()));
     }
 
     /**
