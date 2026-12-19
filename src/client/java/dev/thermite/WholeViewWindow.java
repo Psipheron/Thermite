@@ -768,7 +768,7 @@ final class WholeViewWindow {
                         + "visible, {} drawn ({}; {} near plane, {} with no mesh), {} vertices, "
                         + "{} stored meshes ({} KiB), weather {} frames ({} vertices last), "
                         + "entities {}/{} batches ({} vertices last), {} without a texture, "
-                        + "{} stale, lightmap {}, pushes {}, "
+                        + "{} stale, lightmap {}, fog {}, pushes {}, "
                         + "swapchain {}x{}, {} fps, {} ms per frame",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
@@ -776,9 +776,28 @@ final class WholeViewWindow {
                 SectionMeshCapture.heldBytes() / 1024, weather.drawnFrames(),
                 weather.lastVertices(), entities.lastBatches(), entities.lastCaptured(),
                 entities.lastVertices(), entities.lastSkippedTexture(), EntityCapture.stale(),
-                lightmapLayer.describe(), WholeViewScene.pushCounts(), swapchain.width(),
-                swapchain.height(),
+                lightmapLayer.describe(), fogDescription(frame), WholeViewScene.pushCounts(),
+                swapchain.width(), swapchain.height(),
                 Math.round(fps), Math.round(1000.0 / Math.max(1.0, fps)));
+    }
+
+    /**
+     * The captured fog, plus whether its colour is the same one this frame was
+     * rendered with. The two are written by the same {@code FogRenderer.setupFog}
+     * call, so a difference means the two captures came from different frames and
+     * the frame is being lit and fogged with values that do not belong together.
+     */
+    private static String fogDescription(FrameState.Frame frame) {
+        float[] fog = FogCapture.latest();
+        float[] sky = frame == null ? null : frame.skyColour();
+        if (fog == null || sky == null) {
+            return FogCapture.describe() + (sky == null ? " (frame has no fog colour)" : "");
+        }
+        boolean same = Math.abs(fog[0] - sky[0]) < 1e-3f
+                && Math.abs(fog[1] - sky[1]) < 1e-3f
+                && Math.abs(fog[2] - sky[2]) < 1e-3f;
+        return FogCapture.describe() + (same ? " (colour = the frame's fog colour)"
+                : " (colour DIFFERS from the frame's fog colour)");
     }
 
     private void release() {

@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including ten conclusions that were wrong and are
+than re-deriving it — including twenty-seven conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1004,20 +1004,78 @@ Sky light 0 is 25/255 and sky light 15 is 251/255: the day and the night both li
 in that axis, and a torch lives in the other one. **And the frame's brightness now
 matches the game's own**: median luminance over the same world region of both frames
 from the same tick is 71.8 against 78.2 — a ratio of **0.92**, where the
-`ColorModulator` stand-in measured 1.55. The residual 8% is most likely the fog:
-`WholeViewScene` still builds the `Fog` block from the render distance rather than
-from the game's own fog settings, which is the next lighting-shaped thing to fix.
+`ColorModulator` stand-in measured 1.55. That entry guessed the residual 8% was the
+fog; claim 24 replaced the fog and the ratio moved to 1.03, but it also found that
+two runs do not show the same scene, so the guess is neither confirmed nor refuted.
 
 What is still approximate:
 
-- **The fog**, as above: colour and distances are the frame's sky colour and a
-  function of render distance, not the game's fog.
+- **The fog**, which claim 24 replaces: the block is now the game's own, but nothing
+  consumes `FogSkyEnd` or `FogCloudsEnd` yet — they belong to the sky pass and the
+  clouds, and this renderer draws the sky as one flat colour.
 - **The lightmap's mip level.** Vanilla's light texture is 16×16 with no mips, and so
   is this one, so this is the one place where "no mips" is exactly vanilla's choice.
 - **Rain and night are untested against the game's frame.** The mechanism is
   vanilla's shader fed vanilla's factors, and the factors are logged every report
   (`sky=1.00` at noon); a rain or night run would show them move, and the frame
   comparison is the check to repeat.
+
+**24. The fog is the game's own block, not a guess from the render distance.** Up to
+here every pass filled `Fog` from the render distance — environmental start at 35% of
+it, end at 95%, render-distance start at 75%, sky and clouds at the far plane. That
+is a plausible haze and not what Minecraft draws: in 1.21.11 the fog comes from five
+environment attributes (`FOG_COLOR`, `FOG_START_DISTANCE`, `FOG_END_DISTANCE`,
+`SKY_FOG_END_DISTANCE`, `CLOUD_FOG_END_DISTANCE`) through `FogRenderer`, which picks
+one of six sources by fog type — lava, water, powder snow, atmospheric — and writes
+the result into a 64-byte block. Re-deriving it means re-deriving the attribute
+probe, all four overrides, blindness and darkness on top. So it is read instead:
+`FogRenderer.updateBuffer` takes the block's seven values as parameters and does
+nothing but write them, so `FogCapture` copies them at that method's head, and
+`WholeViewScene` fills `FogColor`, the four distances and the two ends from it. The
+offscreen renderers, which have no game frame behind them, keep the old stand-in.
+
+The numbers are checkable against `FogRenderer`'s own arithmetic, which is why the
+report prints all seven and every report from this run shows the same block:
+
+```
+fog colour=(0.75,0.84,1.00,1.00) env=0.00..1024.00 distance=403.20..448.00
+sky=448.00 clouds=1024.00 (colour = the frame's fog colour)
+```
+
+28 chunks of render distance is 448 blocks, and `403.20 = 448 − clamp(448 / 10, 4,
+64)`: that is `FogRenderer.setupFog`'s own expression for where the render-distance
+fade starts, computed from the render distance the fog was set up with, not from any
+number this renderer chose. `sky=448.00` is `min(renderDistance, SKY_FOG_END_DISTANCE)`
+and `clouds=1024.00` is the cloud attribute unchanged. A transposed block, the wrong
+fog source or a distance in the wrong slot would not reproduce those three
+relationships at once. The colour is cross-checked against the frame the report is
+about: `renderLevel` is handed the same `Vector4f` that `setupFog` just wrote, so the
+report says `(colour = the frame's fog colour)` and would say
+`(colour DIFFERS ...)` if the two captures came from different frames.
+
+**What it changed.** At 400 blocks vanilla is 39% fogged and only reaches the fog
+colour at the render distance edge; the stand-in was 90% fogged at 400 and fully
+fogged at 425.6. The two frames taken at the same tick now agree pixel by pixel over
+the world region `(200, 200)–(1500, 700)`, split into three horizontal bands:
+
+```
+band        ours   game   median|Δ|   mean|Δ|
+far         74.2   72.7        5.6       8.2
+middle      70.8   69.0        6.0       9.2
+near        78.1   75.4        6.3      11.0
+```
+
+so the difference is a few levels out of 255 rather than a different picture, and the
+whole-region median luminance is 74.4 against 72.2 — ratio 1.03.
+
+**What this run cannot say.** The lightmap entry's 0.92 came from a run whose game
+frame measured 78.2; this run's game frame measures 72.2, and the `SDL window view`
+passes that frame through untouched. The two runs do not show the same scene — the
+camera is placed wherever the disposable save left the player, above the surface at
+that `x, z` — so "0.92 → 1.03" is a comparison of two scenes, not of two fogs. It is
+consistent with removing a haze that was too strong, and it is not a measurement that
+could have failed for the reason under test. The controlled evidence is the block's
+contents above; a controlled tone measurement needs both fogs in one run.
 
 ## Things we got wrong
 
@@ -1450,6 +1508,18 @@ unchanged paints the table mirrored, so a daylight vertex (sky 15) sampled the d
 end. Flipping y in the vertex stage is the whole fix, and the flipped ramp
 `[25 35 … 251]` is the check.
 
+**"The residual 8% is most likely the fog" was a guess wearing an explanation's
+clothes.** The lightmap entry ended by naming the placeholder fog as the cause of the
+remaining tone gap, and the next increment did replace the fog — but the comparison
+it produced cannot support the attribution: the earlier run's game frame measured
+78.2 and this one 72.2, because the camera sits wherever the disposable save last
+left the player, so the two ratios describe two different views. A tone ratio is only
+evidence *within* one run, where both frames are the same tick of the same scene;
+across runs it is a scene comparison with the fog change along for the ride. The
+honest form of this increment is the block's contents, checked against
+`FogRenderer`'s own arithmetic, and the per-pixel agreement in the same run — with
+the tone attribution left open until both fogs can be rendered in one run.
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
@@ -1493,7 +1563,7 @@ realistic shapes, and where each stands now:
 
 ## What is next
 
-Claims 19 to 23 put the world, the sky, fog, the weather, the entities and the
+Claims 19 to 24 put the world, the sky, fog, the weather, the entities and the
 light they are lit by on screen, and the census said what the rest of the frame
 costs. The order below comes from that measurement, not from the order things are
 noticed, and each step has a check that can fail for the reason it is testing.
@@ -1514,6 +1584,10 @@ noticed, and each step has a check that can fail for the reason it is testing.
    re-derived. The frame is now within 8% of the game's own brightness (0.92 against
    1.55 before), and the table's two axes are logged: sky 0→15 is 25→251, block 0→15
    is 25→252, so day, night and a torch all come from the same table.
+   **The fog — done (claim 24).** The `Fog` block is the game's own, read at
+   `FogRenderer.updateBuffer`, and checked against `setupFog`'s arithmetic
+   (`403.20 = 448 − clamp(448 / 10, 4, 64)` at 28 chunks). Both frames in the same run
+   now agree to a median of 6 levels out of 255 over the world region.
 4. **GUI and 2D.** The census says the HUD and text do not go through
    `RenderType.draw` at all, so the first job is to find their real funnel
    (`GuiRenderer`) and count it the same way, rather than assuming the terrain

@@ -211,6 +211,26 @@ final class WholeViewScene {
         }
     }
 
+    /**
+     * A {@code Fog} block for a run with no game frame behind it: the frame's sky
+     * colour and distances derived from the render distance.
+     *
+     * <p>This is what every run used before {@link FogCapture}, and the game's own
+     * block showed how far off it was: the atmospheric fog ramps from 0 to 1024
+     * blocks and the render-distance fade covers only the last tenth of the view
+     * (403.2 to 448 at 28 chunks), where these fractions reach the fog colour at 95%
+     * of the render distance and are four times as far along at 400 blocks. The
+     * offscreen renderers only check geometry, so they keep the stand-in; the window
+     * renderer reads the game's own block.
+     */
+    private static float[] placeholderFog(FrameState.Frame frame) {
+        float[] sky = frame.skyColour();
+        float far = Math.max(64f, frame.windowWidth() > 0 ? renderDistanceBlocks(frame) : 128f);
+        return new float[] {sky == null ? 0.6f : sky[0], sky == null ? 0.7f : sky[1],
+                sky == null ? 0.9f : sky[2], 1f,
+                far * 0.35f, far * 0.95f, far * 0.75f, far, far, far};
+    }
+
     /** Squared distance from the frame's camera to a section's origin, in blocks. */
     private static double distanceSquared(FrameState.Origin origin, FrameState.Frame frame) {
         double dx = origin.x() - frame.cameraX();
@@ -424,25 +444,18 @@ final class WholeViewScene {
             }
             case "Fog" -> {
                 // vanilla's Fog block is 64 bytes: FogColor, four fog distances,
-                // FogSkyEnd, FogCloudsEnd. The alpha of FogColor scales the fog, so
-                // the earlier version's zero alpha disabled it; the distances are
-                // filled from the render distance the frame was drawn at.
+                // FogSkyEnd, FogCloudsEnd. The game's own values are used when it has
+                // written a block (FogCapture); a run with no game frame to read — the
+                // offscreen renderers — falls back to a function of the render
+                // distance, which is what this block used to be for every run.
                 MemorySegment data = arena.allocate(64);
-                float[] sky = frame.skyColour();
-                float red = sky == null ? 0.6f : sky[0];
-                float green = sky == null ? 0.7f : sky[1];
-                float blue = sky == null ? 0.9f : sky[2];
-                float far = Math.max(64f, frame.windowWidth() > 0 ? renderDistanceBlocks(frame) : 128f);
-                data.set(ValueLayout.JAVA_FLOAT, 0, red);
-                data.set(ValueLayout.JAVA_FLOAT, 4, green);
-                data.set(ValueLayout.JAVA_FLOAT, 8, blue);
-                data.set(ValueLayout.JAVA_FLOAT, 12, 1f);            // FogColor alpha
-                data.set(ValueLayout.JAVA_FLOAT, 16, far * 0.35f);   // FogEnvironmentalStart
-                data.set(ValueLayout.JAVA_FLOAT, 20, far * 0.95f);   // FogEnvironmentalEnd
-                data.set(ValueLayout.JAVA_FLOAT, 24, far * 0.75f);   // FogRenderDistanceStart
-                data.set(ValueLayout.JAVA_FLOAT, 28, far);           // FogRenderDistanceEnd
-                data.set(ValueLayout.JAVA_FLOAT, 32, far);           // FogSkyEnd
-                data.set(ValueLayout.JAVA_FLOAT, 36, far);           // FogCloudsEnd
+                float[] fog = FogCapture.latest();
+                if (fog == null) {
+                    fog = placeholderFog(frame);
+                }
+                for (int i = 0; i < fog.length; i++) {
+                    data.set(ValueLayout.JAVA_FLOAT, i * 4L, fog[i]);
+                }
                 return data;
             }
             case "Lighting" -> {
