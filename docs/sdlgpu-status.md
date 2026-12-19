@@ -1344,6 +1344,60 @@ rebuild became 98 KiB), and the staging copy is a `memcpy` instead of 300 millio
 the *peak* is unchanged at 2048, because a reused 300 MiB array is live memory rather
 than garbage. Reuse traded garbage for retention, and the ceiling did not care.
 
+**29. A screen draws: `core/gui`'s panel, measured against the game's own frame with the screen open.**
+
+The one batch a screen draws that the HUD never does had no program. It has one now —
+`core/gui`, `Position, Color` at 16 bytes, no textures — and with the inventory open the
+funnel reports `13/15 meshes`, `0 without a program`:
+
+```
+GUI program core/gui ready — blocks vertex=[DynamicTransforms, Projection] fragment=[DynamicTransforms], samplers vertex=[] fragment=[]
+```
+
+Its shaders declare the same two blocks as the HUD's, so it costs no new uniform data —
+and the push de-duplication now keys on the *layout* rather than on the program, because
+every GUI program's blocks are filled from the same projection and the same translate.
+Keying on the program name made each one push again: a screen's pushes fall from
+`vertex=[10, 10, 1]` to `vertex=[8, 8, 1]`, against `[4, 4, 1]` for the HUD alone.
+
+*The measurement.* With `-PthermiteOpenInventory` the screen now opens at frame 60 — before
+the reference frame at 150 rather than after it — so the frame compared against the game's
+own is a frame with a screen open, and the inventory's own panel (`176x166` GUI units at
+the centre) is a region:
+
+```
+hotbar [490, 872, 728, 88] (GUI scale 4): 23.8% with the GUI, 5.1% without it
+crosshair [822, 448, 64, 64]: 65.0% with, 5.2% without
+screen panel [502, 148, 704, 664]: 89.9% with, 3.8% without
+whole frame [0, 0, 1708, 960]: 34.1% with, 2.4% without
+```
+
+89.9% against 3.8% over the panel is the claim: the screen's own quad draws, and it draws
+where vanilla puts it. The metric can fail for the reason under test — a wrong ortho, a
+wrong blend or a missing program would land near the "without" number, as the panel did
+before `core/gui` existed.
+
+Three numbers in that list are not what they look like, and each is explained by the
+screen being open rather than by a regression:
+
+- The **hotbar** reads 23.8% here against 97.5% in claim 27, because with a screen open
+  vanilla covers the whole frame with the screen's background before the HUD; the same
+  run's HUD-only frames still report the earlier figure. The `crosshair`, likewise, is
+  behind the panel.
+- The **whole frame** at 34.1% is the part that is still missing: a screen also draws the
+  *blurred world* behind the panel, which is a post-processed framebuffer the mesh funnel
+  never sees. `core/gui` is the dimming quad on top of it.
+- The **speckle** band lands inside the panel in this run (5.3% against 5.5%), which is
+  why the mip claim is measured in a run without a screen.
+
+*The flash.* Every GUI texture was read from inside the frame: `TextureUtil.writeAsPNG`
+is a GL operation on Minecraft's own context that binds and unbinds textures and
+framebuffers, and it ran after the game had drawn and before it presented — so the game's
+window showed whatever the dump left bound, once per GUI content change. The reads now
+happen on the client tick, between frames, and a frame that needs a fresh copy draws the
+copy it already has. This is recorded as fixed by construction, not by eye: the run that
+would have watched the game's window for a flash did not get far enough to be watched.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
@@ -1932,9 +1986,10 @@ noticed, and each step has a check that can fail for the reason it is testing.
    textures a frame, and they are drawn: 96.9% of the hotbar's pixels within 24 levels
    of the game's own frame, against 7.0% for the same frame without the GUI. Three
    vertex formats, five blend equations, text lit by the lightmap, the fog off. What is
-   *not* drawn is a screen's `core/gui` background (`Position, Color`, 16 bytes, no
-   textures) and the `mojang_logo`: both appear only on a screen, so both need a screen
-   open to be exercised at all. With one open (`-PthermiteOpenInventory`) the funnel
+   *not* drawn is a screen's blurred world (a post-processed framebuffer the mesh funnel
+   never sees) and the `mojang_logo`. `core/gui`, the dimming quad over it, is drawn and
+   measured (claim 29): 89.9% of the panel's pixels within 24 levels of the game's own
+   frame against 3.8% without it. With one open (`-PthermiteOpenInventory`) the funnel
    reports `GUI 19/20 meshes, 636 vertices, 19 draws, 6 textures, 1 without a program` —
    the one without a program is the background — and `pushes vertex=[10, 10, 1]`, which
    is past the four-per-slot ceiling claim 18 measured, while the window keeps presenting

@@ -85,6 +85,13 @@ final class GuiLayer implements AutoCloseable {
     /** The two shader pairs the HUD uses, by the name the game's pipeline reports. */
     private static final String POSITION_TEX_COLOR = "core/position_tex_color";
     private static final String TEXT = "core/rendertype_text";
+    /**
+     * The screen background: {@code Position, Color} at 16 bytes, no textures, and the
+     * only one of the GUI's programs that a screen needs and the HUD never uses. Its
+     * shaders declare the same two uniform blocks as the HUD's, which is why it can share
+     * their pushes instead of adding its own.
+     */
+    private static final String GUI = "core/gui";
 
     /** Vanilla draws the HUD's quads through 16-bit indices; larger meshes are not GUI. */
     private static final int MAX_VERTICES = 65536;
@@ -184,6 +191,11 @@ final class GuiLayer implements AutoCloseable {
     private final Map<GpuTexture, Uploaded> textures = new HashMap<>();
     private final Map<GpuTexture, Pending> candidates = new HashMap<>();
     private final Map<GpuTexture, Path> pendingDumps = new HashMap<>();
+    /**
+     * Textures whose content changed, waiting for the tick to read them again, with the
+     * mesh hash they are being read for.
+     */
+    private final Map<GpuTexture, Long> requested = new java.util.IdentityHashMap<>();
     private final java.util.Set<String> skippedDraws = new java.util.HashSet<>();
     private final java.util.Set<GpuTexture> failedTextures =
             java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
@@ -234,6 +246,7 @@ final class GuiLayer implements AutoCloseable {
             layer.programs.put(POSITION_TEX_COLOR,
                     compile(layer, device, compiler, corpus, POSITION_TEX_COLOR));
             layer.programs.put(TEXT, compile(layer, device, compiler, corpus, TEXT));
+            layer.programs.put(GUI, compile(layer, device, compiler, corpus, GUI));
         } catch (Throwable t) {
             layer.close();
             throw t;
@@ -595,7 +608,12 @@ final class GuiLayer implements AutoCloseable {
      */
     private void pushUniforms(SdlGpuCommandBuffer cmdbuf, Program program, Matrix4f projection)
             throws Throwable {
-        StringBuilder signature = new StringBuilder(program.name).append(':');
+        // The layout, not the program: every GUI program's blocks are filled from the same
+        // numbers (one projection, one translate), so a second program that declares the
+        // same blocks in the same slots needs no push at all. Keying on the program name
+        // made each one push again, which is how a screen with three programs reached ten
+        // pushes into one slot on the way to the ceiling.
+        StringBuilder signature = new StringBuilder();
         for (int stage = 0; stage < 2; stage++) {
             signature.append(stage == 0 ? 'v' : 'f');
             signature.append(program.compiled[stage].uniformBlocks());
@@ -732,42 +750,66 @@ final class GuiLayer implements AutoCloseable {
             // still yet. The copy already bound is what the frame draws with.
             return uploaded.texture();
         }
-        Path dir = pendingDumps.get(source);
-        if (dir == null) {
+        // Ask for a fresh copy. The work itself happens on the tick, between frames: the
+        // dump is a GL operation on Minecraft's own context, and running it from inside a
+        // frame is what made the game's window flash every time a screen's text changed.
+        requested.put(source, meshHash);
+        return uploaded == null ? null : uploaded.texture();
+    }
+
+    /**
+     * Reads the game's GUI textures whose content changed, between frames.
+     *
+     * <p>Called from the client tick, never from the frame. {@code TextureUtil.writeAsPNG}
+     * runs on Minecraft's own GL context — it binds and unbinds textures and framebuffers
+     * — so calling it from this renderer's frame, after the game has drawn and before it
+     * presents, was leaving the game's window showing whatever the dump had left bound.
+     * That is the flash that came with every GUI update: it is not a bug in the SDL
+     * drawing, it is a GL call made at a point where nothing owned the GL state.
+     */
+    void serviceTextures() {
+        if (requested.isEmpty()) {
+            return;
+        }
+        for (Map.Entry<GpuTexture, Long> entry : List.copyOf(requested.entrySet())) {
+            GpuTexture source = entry.getKey();
             try {
-                Path created = Files.createTempDirectory("thermite-gui-texture");
-                TextureUtil.writeAsPNG(created, name(source), source, 0,
-                        IntUnaryOperator.identity());
-                pendingDumps.put(source, created);
+                Path dir = pendingDumps.get(source);
+                if (dir == null) {
+                    Path created = Files.createTempDirectory("thermite-gui-texture");
+                    TextureUtil.writeAsPNG(created, name(source), source, 0,
+                            IntUnaryOperator.identity());
+                    pendingDumps.put(source, created);
+                    continue;   // the PNG is written on a completion callback
+                }
+                Optional<Path> png = firstPng(dir);
+                if (png.isEmpty()) {
+                    continue;   // still in flight; the copy in use stays bound
+                }
+                try (NativeImage image = NativeImage.read(Files.newInputStream(png.get()))) {
+                    SdlGpuTexture fresh = upload(image, name(source));
+                    pendingDumps.remove(source);
+                    requested.remove(source);
+                    Uploaded uploaded = textures.put(source,
+                            new Uploaded(fresh, System.nanoTime(), entry.getValue()));
+                    if (uploaded != null) {
+                        // Releasing a texture an in-flight command buffer reads is what
+                        // SDL_GPU defers until that submission completes; the entity layer
+                        // relies on the same deferral for its buffers.
+                        uploaded.texture().close();
+                    }
+                    log.info("Thermite: GUI texture {} {} at {}x{}", name(source),
+                            uploaded == null ? "uploaded" : "refreshed", image.getWidth(),
+                            image.getHeight());
+                }
             } catch (Throwable t) {
-                // One unreadable texture must not take the frame with it: the meshes that
+                // One unreadable texture must not take the tick with it: the meshes that
                 // need it are skipped and counted, and the reason is in the log.
                 failedTextures.add(source);
+                requested.remove(source);
                 warnOnce(System.identityHashCode(source),
                         "texture " + name(source) + " cannot be copied out: " + t);
             }
-            return uploaded == null ? null : uploaded.texture();
-        }
-        Optional<Path> png = firstPng(dir);
-        if (png.isEmpty()) {
-            // The dump is still in flight: the previous copy, if there is one, is what the
-            // frame draws with rather than a hole where the HUD is.
-            return uploaded == null ? null : uploaded.texture();
-        }
-        try (NativeImage image = NativeImage.read(Files.newInputStream(png.get()))) {
-            SdlGpuTexture fresh = upload(image, name(source));
-            pendingDumps.remove(source);
-            textures.put(source, new Uploaded(fresh, now, meshHash));
-            if (uploaded != null) {
-                // Releasing a texture an in-flight command buffer reads is what SDL_GPU
-                // defers until that submission completes; the entity layer relies on the
-                // same deferral for its buffers.
-                uploaded.texture().close();
-            }
-            log.info("Thermite: GUI texture {} {} at {}x{}", name(source),
-                    uploaded == null ? "uploaded" : "refreshed", image.getWidth(),
-                    image.getHeight());
-            return fresh;
         }
     }
 

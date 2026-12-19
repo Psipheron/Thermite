@@ -122,6 +122,9 @@ final class WholeViewWindow {
     /** Frames between progress lines. */
     private static final int REPORT_FRAMES = 120;
 
+    /** When the diagnostic opens a screen, chosen to be before the reference frame. */
+    private static final int SCREEN_FRAME = 60;
+
     /**
      * Least time between geometry rebuilds, in milliseconds.
      *
@@ -280,6 +283,11 @@ final class WholeViewWindow {
             return;
         }
         Minecraft minecraft = Minecraft.getInstance();
+        if (gui != null) {
+            // Between frames, on the same thread: the only place the game's own GL
+            // textures may be read without leaving the game's frame half-bound.
+            gui.serviceTextures();
+        }
         if (!worldChecked) {
             String folder = SectionDrawTest.saveFolder(minecraft);
             if (folder.equals("<no world>")) {
@@ -325,7 +333,11 @@ final class WholeViewWindow {
         compareWithGameFrame();
         // Opt-in: open the inventory a few seconds in, so a screen's pipelines — which the
         // HUD never uses — are exercised without a human at the keyboard.
-        if (OPEN_INVENTORY && !screenOpened && frames > 400 && minecraft.player != null) {
+        // With the diagnostic on, the screen is opened *before* the reference frame: the
+        // frame that gets compared against the game's own is then a frame with a screen
+        // open, which is the only way "the inventory draws" becomes a number. Opening it
+        // later measured the HUD and said nothing about a screen.
+        if (OPEN_INVENTORY && !screenOpened && frames > SCREEN_FRAME && minecraft.player != null) {
             screenOpened = true;
             log.info("Thermite: SDL window view — opening the inventory to exercise a screen's "
                     + "GUI pipelines");
@@ -963,6 +975,11 @@ final class WholeViewWindow {
                             182 * scale, 22 * scale),
                     new Region("crosshair", width / 2 - 8 * scale, height / 2 - 8 * scale,
                             16 * scale, 16 * scale),
+                    // The inventory's own panel: vanilla's 176x166 GUI units, centred. With a
+                    // screen open this region is the one that can fail for the reason under
+                    // test — the panel is drawn by core/gui, which no HUD frame exercises.
+                    new Region("screen panel", width / 2 - 88 * scale, height / 2 - 83 * scale,
+                            176 * scale, 166 * scale),
                     new Region("whole frame", 0, 0, width, height)};
             for (Region region : regions) {
                 String with = agreement(referenceWithGui, width, height, game, region);
