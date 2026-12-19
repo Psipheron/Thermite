@@ -158,6 +158,7 @@ final class WholeViewWindow {
     private int swapFormat;
     private TerrainPipelines pipelines;
     private WeatherLayer weather;
+    private EntityLayer entities;
     private SolidFill sky;
     private SdlGpuSampler sampler;
     private SdlGpuTexture atlasTexture;
@@ -181,8 +182,8 @@ final class WholeViewWindow {
 
     static WholeViewWindow arm(Logger log) {
         log.info("Thermite: SDL window view armed — {}x{} points SDL-owned window, {} px magenta "
-                + "marker in the corner, reference frame at {}", WIDTH, HEIGHT, MARKER,
-                REFERENCE_FRAME);
+                + "marker in the corner, reference frame at {} (or later, while a "
+                + "texture is still loading)", WIDTH, HEIGHT, MARKER, REFERENCE_FRAME);
         return new WholeViewWindow(log);
     }
 
@@ -213,7 +214,13 @@ final class WholeViewWindow {
                 presented++;
             }
             frames++;
-            if (!referenceChecked && frames == REFERENCE_FRAME) {
+            // The reference frame is what the check measures, so it waits until every
+            // batch this frame wanted to draw had a texture: the item atlas is dumped
+            // through the game's own texture atlas and lands a few frames in, and a
+            // frame that skipped it would be measured as if items were not being drawn.
+            if (!referenceChecked && frames >= REFERENCE_FRAME
+                    && (entities.lastSkippedTexture() == 0
+                            || frames > REFERENCE_FRAME + 600)) {
                 referenceChecked = true;
                 analyseReference(frame);
                 // The game's own window, for comparison: the same moment, the same
@@ -394,6 +401,8 @@ final class WholeViewWindow {
         // After the lightmap exists: the particle vertex shader samples it.
         weather = WeatherLayer.create(log, device, compiler, swapFormat,
                 device.preferredDepthStencilFormat(), lightmap);
+        entities = EntityLayer.create(log, device, compiler, swapFormat,
+                device.preferredDepthStencilFormat(), lightmap, atlasTexture);
 
         swapchain = new SdlGpuSwapchain(device, window);
         started = true;
@@ -498,6 +507,10 @@ final class WholeViewWindow {
     }
 
     private void draw(SdlGpuSwapchain.Frame present, FrameState.Frame frame) throws Throwable {
+        // The push counter covers this pass: what one frame's worth of passes costs
+        // in uniform pushes, against the four per slot that take effect.
+        WholeViewScene.resetPushes();
+        entities.beginFrame();
         SdlGpuRenderPass pass = present.beginRenderPass(CLEAR.r(), CLEAR.g(), CLEAR.b(),
                 CLEAR.a());
         boolean ended = false;
@@ -519,6 +532,7 @@ final class WholeViewWindow {
                 scene.record(pass, buffers, layer);
             }
             weather.draw(pass, frame, atlas);
+            entities.draw(pass, frame, atlas);
 
             int[] marker = marker(present.width(), present.height());
             pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
@@ -634,6 +648,7 @@ final class WholeViewWindow {
                                 scene.record(pass, buffers, layer);
                             }
                             weather.draw(pass, frame, atlas);
+                            entities.draw(pass, frame, atlas);
 
                             int[] marker = marker(target.width(), target.height());
                             pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
@@ -742,12 +757,16 @@ final class WholeViewWindow {
         log.info("Thermite: SDL window view — {} frames ({} presented, {} skipped), {} sections "
                         + "visible, {} drawn ({}; {} near plane, {} with no mesh), {} vertices, "
                         + "{} stored meshes ({} KiB), weather {} frames ({} vertices last), "
+                        + "entities {}/{} batches ({} vertices last), {} without a texture, "
+                        + "{} stale, pushes {}, "
                         + "swapchain {}x{}, {} fps, {} ms per frame",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
                         - scene.nearPlane()), scene.vertexCount(), SectionMeshCapture.held(),
                 SectionMeshCapture.heldBytes() / 1024, weather.drawnFrames(),
-                weather.lastVertices(), swapchain.width(), swapchain.height(),
+                weather.lastVertices(), entities.lastBatches(), entities.lastCaptured(),
+                entities.lastVertices(), entities.lastSkippedTexture(), EntityCapture.stale(),
+                WholeViewScene.pushCounts(), swapchain.width(), swapchain.height(),
                 Math.round(fps), Math.round(1000.0 / Math.max(1.0, fps)));
     }
 
@@ -757,6 +776,7 @@ final class WholeViewWindow {
         scene = null;
         closeQuietly(swapchain);
         closeQuietly(weather);
+        closeQuietly(entities);
         closeQuietly(pipelines);
         closeQuietly(sky);
         closeQuietly(vs);

@@ -1,0 +1,242 @@
+package dev.thermite;
+
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.vertex.MeshData;
+
+import dev.thermite.sdl.SdlGpuVertexFormat;
+
+import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.resources.Identifier;
+
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Keeps the entity batches the game submitted this frame, so the SDL_GPU window
+ * can draw them itself.
+ *
+ * <p>Entities reach the GPU through the same funnel as weather —
+ * {@code RenderType.draw(MeshData)} — but unlike weather there is one batch per
+ * entity texture, each with its own model-view matrix: vanilla translates and
+ * rotates the pose stack per entity and lets {@code ModelViewMat} place the
+ * vertices. SDL_GPU cannot push a uniform per draw (see {@link WholeViewWindow} and
+ * the status doc: only four pushes per slot take effect in a command buffer), so
+ * the matrix has to arrive some other way. It arrives as the vertices: this class
+ * copies the batch and the matrix, and {@link EntityLayer} bakes the matrix into
+ * the positions before the frame is drawn, exactly as the terrain pass bakes each
+ * section's origin.
+ *
+ * <p>The texture is part of the render type, not of the mesh. The render setup's
+ * {@code toString} names every texture it binds, so the identifier is read out of
+ * that — the same string the census and the weather capture already read, and the
+ * one string in this API that is the game's own words rather than a guess at how
+ * its internals are shaped.
+ */
+public final class EntityCapture {
+
+    /** Same switch as the renderer this feeds. */
+    static final String ENABLE_PROPERTY = WholeViewWindow.ENABLE_PROPERTY;
+
+    /** One batch is a few thousand vertices; anything larger is not an entity. */
+    private static final int MAX_BYTES = 4 * 1024 * 1024;
+
+    /** Older than this and the game is no longer drawing entities at all. */
+    private static final long STALE_NANOS = 1_500_000_000L;
+
+    /** Every {@code minecraft:textures/….png} a render setup names. */
+    private static final Pattern TEXTURE =
+            Pattern.compile("(minecraft:textures/[A-Za-z0-9_./-]+\\.png)");
+
+    /**
+     * One entity batch.
+     *
+     * @param vertices    packed vertices in the entity format (pitch 36)
+     * @param vertexCount vertices in the batch
+     * @param indices     the batch's own indices, or {@code null} when it has none
+     * @param indices32   whether {@code indices} are 32-bit
+     * @param indexCount  indices in the batch, whether given or generated later
+     * @param modelView   {@code ModelViewMat} at the draw, column-major
+     * @param renderType  the render type's short name, for the log
+     * @param texture     the texture the render type binds as {@code Sampler0}
+     * @param nanos       when it was captured, so a stale batch can be dropped
+     */
+    public record Batch(byte[] vertices, int vertexCount, byte[] indices, boolean indices32,
+                        int indexCount, float[] modelView, String renderType,
+                        Identifier texture, SdlGpuVertexFormat.Layout layout, Kind kind,
+                        long nanos) {}
+
+    /**
+     * Which program draws the batch. Both are {@code core/}-level Minecraft shaders
+     * with the same six attributes and the same uniforms; only the fragment work
+     * differs — {@code core/entity} samples an overlay and a lightmap in the vertex
+     * stage, {@code core/rendertype_item_entity_translucent_cull} samples only the
+     * lightmap and blends.
+     */
+    public enum Kind {
+        /** {@code core/entity}: mobs, the hand, block entities. */
+        ENTITY,
+        /** {@code core/rendertype_item_entity_translucent_cull}: items on the ground. */
+        ITEM,
+    }
+
+    private static final List<Batch> PENDING =
+            Collections.synchronizedList(new ArrayList<>());
+
+    /** Render types already reported, so the log names each one once. */
+    private static final java.util.Set<String> REPORTED =
+            Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    private static final org.slf4j.Logger LOG =
+            org.slf4j.LoggerFactory.getLogger("thermite");
+
+    /** How many batches were dropped because no texture could be resolved. */
+    private static volatile int droppedForTexture;
+
+    /** How many batches the last {@link #take()} threw away as stale. */
+    private static volatile int stale;
+
+    private EntityCapture() {}
+
+    static boolean enabled() {
+        return Boolean.parseBoolean(System.getProperty(ENABLE_PROPERTY, "false"));
+    }
+
+    /** Called from the {@code RenderType.draw} mixin for every batch. */
+    public static void observe(RenderType type, MeshData mesh) {
+        if (!enabled() || type == null || mesh == null) {
+            return;
+        }
+        try {
+            Kind kind = kind(type);
+            if (kind == null) {
+                var pipeline = type.pipeline();
+                String name = shortName(String.valueOf(type));
+                if (REPORTED.add(name)) {
+                    // What is being drawn that is not an entity: the item on the ground,
+                    // the text, the lines. One line each, so a missing thing is a name in
+                    // the log rather than a shape that never appears.
+                    LOG.info("Thermite: not an entity render type — {} ({})", name,
+                            pipeline == null ? "no pipeline"
+                                    : String.valueOf(pipeline.getVertexShader()));
+                }
+                return;
+            }
+            ByteBuffer buffer = mesh.vertexBuffer();
+            if (buffer == null) {
+                return;
+            }
+            int length = buffer.remaining();
+            if (length <= 0 || length > MAX_BYTES) {
+                return;
+            }
+            byte[] vertices = new byte[length];
+            buffer.duplicate().get(vertices);
+
+            ByteBuffer indexBuffer = mesh.indexBuffer();
+            byte[] indices = null;
+            boolean indices32 = false;
+            if (indexBuffer != null && indexBuffer.remaining() > 0) {
+                indices = new byte[indexBuffer.remaining()];
+                indexBuffer.duplicate().get(indices);
+                indices32 = String.valueOf(mesh.drawState().indexType()).contains("INT");
+            }
+
+            float[] modelView = new float[16];
+            RenderSystem.getModelViewMatrix().get(modelView);
+
+            String text = String.valueOf(type);
+            Identifier texture = textureOf(text);
+            if (texture == null) {
+                droppedForTexture++;
+                return;
+            }
+            String name = shortName(text);
+            if (REPORTED.add(name + " " + texture)) {
+                // What was captured, in the game's own words: a texture that does not
+                // load is then a name in the log rather than an empty frame.
+                LOG.info("Thermite: entity batch {} — texture {}, {} vertices, {} indices, "
+                                + "vertexFormat {}", name, texture,
+                        mesh.drawState().vertexCount(), mesh.drawState().indexCount(),
+                        mesh.drawState().format());
+            }
+            PENDING.add(new Batch(vertices, mesh.drawState().vertexCount(), indices, indices32,
+                    mesh.drawState().indexCount(), modelView, name, texture,
+                    MinecraftVertexFormats.layout(mesh.drawState().format()), kind,
+                    System.nanoTime()));
+        } catch (Throwable ignored) {
+            // The capture must never break the frame it is observing.
+        }
+    }
+
+    /**
+     * Takes this frame's batches and clears the queue. Batches the game has stopped
+     * submitting — a paused game, a level unload — are dropped rather than drawn.
+     */
+    static List<Batch> take() {
+        List<Batch> batches;
+        synchronized (PENDING) {
+            batches = List.copyOf(PENDING);
+            PENDING.clear();
+        }
+        long now = System.nanoTime();
+        List<Batch> fresh = new ArrayList<>(batches.size());
+        int dropped = 0;
+        for (Batch batch : batches) {
+            if (now - batch.nanos() <= STALE_NANOS) {
+                fresh.add(batch);
+            } else {
+                dropped++;
+            }
+        }
+        stale = dropped;
+        return fresh;
+    }
+
+    static int droppedForTexture() {
+        return droppedForTexture;
+    }
+
+    /** Batches the last take dropped for being older than the freshness window. */
+    static int stale() {
+        return stale;
+    }
+
+    /** The program a render type needs, or null if this capture does not draw it. */
+    private static Kind kind(RenderType type) {
+        var pipeline = type.pipeline();
+        if (pipeline == null) {
+            return null;
+        }
+        String shader = String.valueOf(pipeline.getVertexShader());
+        if (shader.endsWith("core/entity")) {
+            return Kind.ENTITY;
+        }
+        if (shader.endsWith("core/rendertype_item_entity_translucent_cull")) {
+            return Kind.ITEM;
+        }
+        return null;
+    }
+
+    /** The first texture the render setup names, or null if it names none. */
+    private static Identifier textureOf(String renderTypeText) {
+        Matcher matcher = TEXTURE.matcher(renderTypeText);
+        if (!matcher.find()) {
+            return null;
+        }
+        return Identifier.parse(matcher.group(1));
+    }
+
+    /** The render type's name without the whole render setup behind it. */
+    private static String shortName(String renderTypeText) {
+        String text = renderTypeText;
+        int cut = text.indexOf(":RenderSetup");
+        if (cut > 0) {
+            text = text.substring(0, cut);
+        }
+        return text.replace("RenderType[", "");
+    }
+}

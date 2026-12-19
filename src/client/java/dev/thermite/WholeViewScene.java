@@ -310,6 +310,9 @@ final class WholeViewScene {
                     } else {
                         cmdbuf.pushFragmentUniformData(slot, data, (int) data.byteSize());
                     }
+                    if (slot < PUSHES[stage].length) {
+                        PUSHES[stage][slot]++;
+                    }
                 }
             }
         }
@@ -346,6 +349,37 @@ final class WholeViewScene {
             vertexBuffer.close();
             indexBuffer.close();
         }
+    }
+
+    /**
+     * Uniform pushes made this frame, by stage and slot. Only four take effect per
+     * slot in one command buffer ({@code runMultiDraw}), so a renderer that keeps
+     * adding passes to a frame needs to see the number rather than discover it as a
+     * draw that quietly used the previous pass's data. Reported in the progress
+     * line; {@link #resetPushes()} starts a frame.
+     */
+    private static final int[][] PUSHES = new int[2][8];
+
+    /** Zeroes the push counters; called once per frame before anything is drawn. */
+    static void resetPushes() {
+        PUSHES[0] = new int[PUSHES[0].length];
+        PUSHES[1] = new int[PUSHES[1].length];
+    }
+
+    /** Pushes per stage and slot this frame, as {@code vertex=[..] fragment=[..]}. */
+    static String pushCounts() {
+        return "vertex=" + java.util.Arrays.toString(trim(PUSHES[0]))
+                + " fragment=" + java.util.Arrays.toString(trim(PUSHES[1]));
+    }
+
+    private static int[] trim(int[] counts) {
+        int last = -1;
+        for (int i = 0; i < counts.length; i++) {
+            if (counts[i] != 0) {
+                last = i;
+            }
+        }
+        return java.util.Arrays.copyOf(counts, last + 1);
     }
 
     /** What {@code Globals} and the rest need: camera at the origin, offset baked in. */
@@ -411,6 +445,19 @@ final class WholeViewScene {
                 data.set(ValueLayout.JAVA_FLOAT, 36, far);           // FogCloudsEnd
                 return data;
             }
+            case "Lighting" -> {
+                MemorySegment data = arena.allocate(32);
+                float[][] lights = lights();
+                float[] light0 = lights[0];
+                float[] light1 = lights[1];
+                data.set(ValueLayout.JAVA_FLOAT, 0, light0[0]);
+                data.set(ValueLayout.JAVA_FLOAT, 4, light0[1]);
+                data.set(ValueLayout.JAVA_FLOAT, 8, light0[2]);
+                data.set(ValueLayout.JAVA_FLOAT, 16, light1[0]);
+                data.set(ValueLayout.JAVA_FLOAT, 20, light1[1]);
+                data.set(ValueLayout.JAVA_FLOAT, 24, light1[2]);
+                return data;
+            }
             case "DynamicTransforms" -> {
                 MemorySegment data = arena.allocate(160);
                 writeMatrix(data, 0, modelView);
@@ -432,7 +479,11 @@ final class WholeViewScene {
         }
     }
 
-    private static final float[] IDENTITY = {1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f,
+    /**
+     * The identity matrix, for a pass whose geometry already carries the transform
+     * (entities: the draw's model-view is baked into the positions).
+     */
+    static final float[] IDENTITY = {1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f,
             0f, 0f, 0f, 1f};
 
     /**
@@ -452,6 +503,42 @@ final class WholeViewScene {
         } catch (Throwable t) {
             return 1f;
         }
+    }
+
+    /**
+     * Vanilla's two diffuse lights, straight out of
+     * {@code com.mojang.blaze3d.platform.Lighting}'s static initialiser:
+     * {@code normalize(0.2, 1.0, -0.7)} and {@code normalize(-0.2, 1.0, 0.7)}, with
+     * the mirrored pair for dimensions whose cardinal light type is the nether.
+     * They are constants in the game, not values computed per frame, so this is a
+     * copy of vanilla rather than a guess at it.
+     *
+     * @return {@code {light0, light1}}, each normalised
+     */
+    static float[][] lights() {
+        float[] light0 = normalize(0.2f, 1f, -0.7f);
+        float[] light1 = nether() ? normalize(-0.2f, -1f, 0.7f) : normalize(-0.2f, 1f, 0.7f);
+        return new float[][] {light0, light1};
+    }
+
+    /** Whether the level's dimension uses the nether's cardinal light directions. */
+    private static boolean nether() {
+        try {
+            net.minecraft.client.multiplayer.ClientLevel level =
+                    net.minecraft.client.Minecraft.getInstance().level;
+            if (level == null) {
+                return false;
+            }
+            return level.dimensionType().cardinalLightType()
+                    == net.minecraft.world.level.dimension.DimensionType.CardinalLightType.NETHER;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static float[] normalize(float x, float y, float z) {
+        float length = (float) Math.sqrt(x * x + y * y + z * z);
+        return new float[] {x / length, y / length, z / length};
     }
 
     private static void writeMatrix(MemorySegment dst, long offset, float[] m) {

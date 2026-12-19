@@ -1,0 +1,698 @@
+package dev.thermite;
+
+import com.mojang.blaze3d.platform.NativeImage;
+
+import dev.thermite.glsl.GlslPrep;
+import dev.thermite.glsl.MinecraftShaderCorpus;
+import dev.thermite.sdl.SdlGpuBuffer;
+import dev.thermite.sdl.SdlGpuDevice;
+import dev.thermite.sdl.SdlGpuGraphicsPipeline;
+import dev.thermite.sdl.SdlGpuRenderPass;
+import dev.thermite.sdl.SdlGpuSampler;
+import dev.thermite.sdl.SdlGpuShader;
+import dev.thermite.sdl.SdlGpuShaderCompiler;
+import dev.thermite.sdl.SdlGpuTexture;
+import dev.thermite.sdl.SdlGpuUpload;
+import dev.thermite.sdl.SdlGpuVertexFormat;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.minecraft.resources.Identifier;
+
+import org.slf4j.Logger;
+
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Stream;
+
+import static dev.thermite.sdl.SdlNative.*;
+
+/**
+ * Draws the entities the game submitted this frame: dropped items, mobs, the hand,
+ * and anything else that goes through one of the two entity-level programs.
+ *
+ * <p>The batch comes from {@link EntityCapture}, which copies the vertices, the
+ * indices and the {@code ModelViewMat} that was current at the draw. That matrix is
+ * the whole problem: vanilla sets it per entity (the pose stack is translated and
+ * rotated per entity), and this backend cannot push a uniform per draw — four
+ * pushes per slot take effect in a command buffer, measured in
+ * {@code runMultiDraw}. So the matrix is applied on the CPU while the frame's
+ * vertex buffer is packed, and the shader is given an identity
+ * {@code ModelViewMat}. That is the same shape as the terrain pass, which bakes
+ * each section's origin into its vertices for the same reason; the difference is
+ * that entities need a full matrix, not an offset.
+ *
+ * <p><b>Two programs, one pass.</b> {@code core/entity} draws mobs, the hand and
+ * block entities; {@code core/rendertype_item_entity_translucent_cull} draws the
+ * items lying on the ground, which are a separate program in vanilla and were the
+ * one visible thing missing from the first version of this pass. Both take the same
+ * six attributes and the same four blocks, so they differ here only in pipeline
+ * state, sampler set and vertex layout — the item program's {@code UV1} is a
+ * {@code vec2}, the entity program's is the overlay's {@code ivec2}.
+ *
+ * <p><b>Why the lighting is baked.</b> SDL_GPU has no three-component byte vertex
+ * format, so Minecraft's 3-byte normal cannot be bound — and the only thing these
+ * shaders do with it is one dot product against vanilla's two fixed light
+ * directions. So both programs are compiled with {@code NO_CARDINAL_LIGHTING},
+ * which makes {@code vertexColor = Color}, and the shading is computed on the CPU
+ * while the vertices are copied. Unused, the normal drops out of the reflection and
+ * is never bound, which is also why the terrain program can declare it and not bind
+ * it.
+ */
+final class EntityLayer implements AutoCloseable {
+
+    /** 16-bit indices cap a frame at 65536 vertices; entity batches are far smaller. */
+    private static final int MAX_VERTICES = 65536;
+
+    /** The block atlas is already uploaded; this is its identifier. */
+    private static final Identifier BLOCK_ATLAS =
+            Identifier.withDefaultNamespace("textures/atlas/blocks.png");
+
+    /** One program's shaders, reflection, and the pipeline built for a layout. */
+    private static final class Program {
+        final EntityCapture.Kind kind;
+        final String name;
+        final SdlGpuShader vs;
+        final SdlGpuShader fs;
+        final SdlGpuShaderCompiler.Compiled[] compiled;
+        SdlGpuGraphicsPipeline pipeline;
+        String pipelineLayout;
+
+        Program(EntityCapture.Kind kind, String name, SdlGpuShader vs, SdlGpuShader fs,
+                SdlGpuShaderCompiler.Compiled[] compiled) {
+            this.kind = kind;
+            this.name = name;
+            this.vs = vs;
+            this.fs = fs;
+            this.compiled = compiled;
+        }
+
+        void close() {
+            if (pipeline != null) {
+                pipeline.close();
+            }
+            vs.close();
+            fs.close();
+        }
+    }
+
+    private final Logger log;
+    private final SdlGpuDevice device;
+    private final Map<EntityCapture.Kind, Program> programs = new HashMap<>();
+    private final SdlGpuTexture lightmap;
+    private final SdlGpuTexture blockAtlas;
+    private SdlGpuTexture overlay;
+    private SdlGpuSampler sampler;
+    private final int colourFormat;
+    private final int depthFormat;
+    private final Minecraft client;
+
+    /** Uploaded textures by identifier. */
+    private final Map<Identifier, SdlGpuTexture> textures = new HashMap<>();
+    private final Map<Identifier, Path> pendingAtlasDumps = new HashMap<>();
+    private final Map<Identifier, Long> warnedAbout = new HashMap<>();
+    private final Set<String> reportedBoxes = new HashSet<>();
+
+    /** This frame's batches, taken once so both of a frame's passes see them. */
+    private List<EntityCapture.Batch> frameBatches = List.of();
+
+    private boolean closed;
+    private int drawnFrames;
+    private int lastBatches;
+    private int lastCaptured;
+    private int lastSkippedTexture;
+    private int lastVertices;
+    private int skipped;
+
+    private EntityLayer(Logger log, SdlGpuDevice device, int colourFormat, int depthFormat,
+                        SdlGpuTexture lightmap, SdlGpuTexture blockAtlas) {
+        this.log = log;
+        this.device = device;
+        this.colourFormat = colourFormat;
+        this.depthFormat = depthFormat;
+        this.lightmap = lightmap;
+        this.blockAtlas = blockAtlas;
+        this.client = Minecraft.getInstance();
+    }
+
+    /**
+     * Compiles both entity programs and uploads the overlay. Pipelines wait until the
+     * first batch, because the vertex layout comes from the batch's own format.
+     *
+     * @param lightmap   the frame's lightmap, sampled from the vertex stage
+     * @param blockAtlas the game's block atlas, uploaded once for the terrain and
+     *                   reused here — the hand samples it
+     */
+    static EntityLayer create(Logger log, SdlGpuDevice device, SdlGpuShaderCompiler compiler,
+                              int colourFormat, int depthFormat, SdlGpuTexture lightmap,
+                              SdlGpuTexture blockAtlas) throws Throwable {
+        MinecraftShaderCorpus.Corpus corpus = MinecraftShaderCorpus.read(
+                MinecraftShaderCorpus.locate());
+        EntityLayer layer = new EntityLayer(log, device, colourFormat, depthFormat, lightmap,
+                blockAtlas);
+        try {
+            layer.sampler = device.createSampler(SDL_GPU_FILTER_NEAREST, SDL_GPU_FILTER_NEAREST,
+                    SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
+                    SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                    SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                    SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, false, false);
+            layer.overlay = white(device, 16);
+            layer.programs.put(EntityCapture.Kind.ENTITY, compile(log, device, compiler, corpus,
+                    EntityCapture.Kind.ENTITY, "core/entity"));
+            layer.programs.put(EntityCapture.Kind.ITEM, compile(log, device, compiler, corpus,
+                    EntityCapture.Kind.ITEM, "core/rendertype_item_entity_translucent_cull"));
+        } catch (Throwable t) {
+            layer.close();
+            throw t;
+        }
+        return layer;
+    }
+
+    private static Program compile(Logger log, SdlGpuDevice device,
+                                   SdlGpuShaderCompiler compiler,
+                                   MinecraftShaderCorpus.Corpus corpus,
+                                   EntityCapture.Kind kind, String pair) throws Throwable {
+        MinecraftShaderCorpus.Pair shaders = corpus.pairs().get(pair);
+        if (shaders == null) {
+            throw new IllegalStateException("no shader pair " + pair + " in the client jar");
+        }
+        GlslPrep.Prepared prepared = GlslPrep.prepare(shaders.vertex(), shaders.fragment(),
+                corpus.includes());
+        // NO_CARDINAL_LIGHTING makes `vertexColor = Color` and drops the normal from the
+        // shader's inputs; the lighting is baked into the colours on the CPU instead.
+        Map<String, String> defines = Map.of("NO_CARDINAL_LIGHTING", "1");
+        SdlGpuShaderCompiler.Compiled vsCompiled = compiler.compileGlsl(pair + ".vsh",
+                prepared.vertex(), SdlGpuShaderCompiler.STAGE_VERTEX, "main", defines);
+        SdlGpuShaderCompiler.Compiled fsCompiled = compiler.compileGlsl(pair + ".fsh",
+                prepared.fragment(), SdlGpuShaderCompiler.STAGE_FRAGMENT, "main", defines);
+        SdlGpuShader vs = compiler.createShader(device, vsCompiled,
+                vsCompiled.uniformBlocks().size());
+        SdlGpuShader fs = null;
+        try {
+            fs = compiler.createShader(device, fsCompiled, fsCompiled.uniformBlocks().size());
+        } catch (Throwable t) {
+            vs.close();
+            throw t;
+        }
+        log.info("Thermite: entity program {} ready — blocks vertex={} fragment={}, samplers "
+                        + "vertex={} fragment={}", pair, vsCompiled.uniformBlocks(),
+                fsCompiled.uniformBlocks(), vsCompiled.samplers(), fsCompiled.samplers());
+        return new Program(kind, pair, vs, fs,
+                new SdlGpuShaderCompiler.Compiled[] {vsCompiled, fsCompiled});
+    }
+
+    /**
+     * Builds a program's pipeline for the vertex layout its batches actually use. The
+     * layout is Minecraft's own format description, so the pipeline matches the bytes
+     * rather than a guessed pitch.
+     */
+    private Program pipeline(EntityCapture.Kind kind, SdlGpuVertexFormat.Layout layout)
+            throws Throwable {
+        Program program = programs.get(kind);
+        if (program == null) {
+            return null;
+        }
+        String description = layout.describe();
+        if (program.pipeline != null && description.equals(program.pipelineLayout)) {
+            return program;
+        }
+        if (program.pipeline != null) {
+            program.pipeline.close();
+        }
+        // The entity program is a cutout: opaque for the depth buffer, no blending. The
+        // item program is translucent in vanilla and its shader already discards alpha
+        // below 0.1.
+        boolean translucent = kind == EntityCapture.Kind.ITEM;
+        program.pipeline = device.createGraphicsPipeline(SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+                colourFormat, depthFormat,
+                layout.toVertexInput(program.compiled[0].reflection().inputs()),
+                program.vs, program.fs, SDL_GPU_CULLMODE_NONE,
+                /* blend= */ translucent, /* depthWrite= */ !translucent, /* depthTest= */ true);
+        program.pipelineLayout = description;
+        return program;
+    }
+
+    /**
+     * Takes this frame's batches. Called once per frame, before either of the frame's
+     * passes, so the swapchain pass and the reference pass draw the same entities —
+     * the reference frame is what the check measures.
+     */
+    void beginFrame() {
+        frameBatches = EntityCapture.take();
+        lastCaptured = frameBatches.size();
+    }
+
+    /**
+     * Draws this frame's entity batches. Called inside the frame's render pass, after
+     * the terrain layers: entities are part of the world and are depth tested against
+     * it, unlike the marker and the sky.
+     */
+    void draw(SdlGpuRenderPass pass, FrameState.Frame frame, BlockAtlas.Snapshot atlas)
+            throws Throwable {
+        List<EntityCapture.Batch> batches = frameBatches;
+        if (batches.isEmpty()) {
+            return;
+        }
+        List<Packed> packed = new ArrayList<>(batches.size());
+        int vertexBytes = 0;
+        int indexCount = 0;
+        int vertices = 0;
+        for (EntityCapture.Batch batch : batches) {
+            if (batch.vertexCount() <= 0 || vertices + batch.vertexCount() > MAX_VERTICES) {
+                skipped++;
+                continue;
+            }
+            int count = batch.indexCount() > 0 ? batch.indexCount() : (batch.vertexCount() / 4) * 6;
+            packed.add(new Packed(batch, vertices, indexCount, count));
+            vertexBytes += batch.vertices().length;
+            indexCount += count;
+            vertices += batch.vertexCount();
+        }
+        if (packed.isEmpty()) {
+            return;
+        }
+
+        byte[] vertexData = new byte[vertexBytes];
+        short[] indexData = new short[indexCount];
+        int vertexOffset = 0;
+        int indexOffset = 0;
+        for (Packed entry : packed) {
+            EntityCapture.Batch batch = entry.batch();
+            System.arraycopy(batch.vertices(), 0, vertexData, vertexOffset, batch.vertices().length);
+            bake(vertexData, vertexOffset, batch.vertexCount(), batch.modelView(), batch.layout());
+            int base = entry.vertexBase();
+            if (batch.indices() != null) {
+                if (batch.indices32()) {
+                    java.nio.IntBuffer source = ByteBuffer.wrap(batch.indices())
+                            .order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
+                    for (int i = 0; i < entry.count(); i++) {
+                        indexData[indexOffset + i] = (short) (source.get(i) + base);
+                    }
+                } else {
+                    java.nio.ShortBuffer source = ByteBuffer.wrap(batch.indices())
+                            .order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+                    for (int i = 0; i < entry.count(); i++) {
+                        indexData[indexOffset + i] = (short) ((source.get(i) & 0xFFFF) + base);
+                    }
+                }
+            } else {
+                // Vanilla leaves the index buffer null for quad batches and lets the
+                // uploader generate them: (0,1,2, 2,3,0) per quad.
+                for (int quad = 0; quad < entry.count() / 6; quad++) {
+                    int v = base + quad * 4;
+                    int target = indexOffset + quad * 6;
+                    indexData[target] = (short) v;
+                    indexData[target + 1] = (short) (v + 1);
+                    indexData[target + 2] = (short) (v + 2);
+                    indexData[target + 3] = (short) (v + 2);
+                    indexData[target + 4] = (short) (v + 3);
+                    indexData[target + 5] = (short) v;
+                }
+            }
+            vertexOffset += batch.vertices().length;
+            indexOffset += entry.count();
+        }
+
+        SdlGpuBuffer vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertexBytes);
+        SdlGpuBuffer indexBuffer = null;
+        try {
+            SdlGpuUpload.bytes(device, vertexBuffer, vertexData, "entity vertices");
+            indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX,
+                    indexData.length * Short.BYTES);
+            SdlGpuUpload.shorts(device, indexBuffer, indexData, "entity indices");
+
+            reportBoxes(frame, vertexData, packed);
+            pass.bindVertexBuffers(0, vertexBuffer);
+            pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+
+            int drawn = 0;
+            int noTexture = 0;
+            Program bound = null;
+            for (Packed entry : packed) {
+                SdlGpuTexture texture = texture(entry.batch().texture());
+                if (texture == null) {
+                    noTexture++;
+                    continue;
+                }
+                Program program = pipeline(entry.batch().kind(), entry.batch().layout());
+                if (program == null) {
+                    continue;
+                }
+                if (program != bound) {
+                    // A push is state for the draws after it, so a program change needs
+                    // its own blocks pushed again.
+                    WholeViewScene.pushUniforms(pass.commandBuffer(), program.compiled, atlas,
+                            frame, WholeViewScene.IDENTITY);
+                    pass.bindGraphicsPipeline(program.pipeline.handle());
+                    bindVertexSamplers(pass, program);
+                    bound = program;
+                }
+                pass.bindFragmentSamplers(0, texture, sampler);
+                pass.drawIndexedPrimitives(entry.count(), 1, entry.firstIndex(), 0, 0);
+                drawn++;
+            }
+            lastBatches = drawn;
+            lastSkippedTexture = noTexture;
+            lastVertices = vertices;
+            if (drawn > 0) {
+                drawnFrames++;
+            }
+        } finally {
+            vertexBuffer.close();
+            if (indexBuffer != null) {
+                indexBuffer.close();
+            }
+        }
+    }
+
+    private record Packed(EntityCapture.Batch batch, int vertexBase, int firstIndex, int count) {}
+
+    /** The frame's world viewport, in pixels: x, y, width, height. */
+    private static int[] viewport(FrameState.Frame frame) {
+        return new int[] {0, 0, frame.windowWidth(), frame.windowHeight()};
+    }
+
+    /**
+     * Logs, once per render type and texture, where that batch lands on screen — the
+     * bounding box of its baked vertices projected through the frame's own matrix and
+     * viewport. "An entity is drawn" and "the entity is where vanilla put it" are
+     * different claims, and a box tells them apart without looking at two pictures and
+     * guessing.
+     */
+    private void reportBoxes(FrameState.Frame frame, byte[] vertexData, List<Packed> packed) {
+        for (Packed entry : packed) {
+            EntityCapture.Batch batch = entry.batch();
+            String key = batch.renderType() + " " + batch.texture();
+            if (reportedBoxes.size() < 64 && reportedBoxes.add(key)) {
+                log.info("Thermite: entity {} — {}, viewport box {}", batch.renderType(),
+                        batch.texture(), box(vertexData, entry, frame));
+            }
+        }
+    }
+
+    /** Screen bounding box of one batch through the frame's projection and viewport. */
+    private static String box(byte[] vertexData, Packed entry, FrameState.Frame frame) {
+        float[] p = frame.projection();
+        int[] viewport = viewport(frame);
+        int pitch = entry.batch().layout().pitch();
+        float minX = Float.MAX_VALUE;
+        float minY = Float.MAX_VALUE;
+        float maxX = -Float.MAX_VALUE;
+        float maxY = -Float.MAX_VALUE;
+        boolean any = false;
+        for (int v = 0; v < entry.batch().vertexCount(); v++) {
+            int at = entry.vertexBase() * pitch + v * pitch;
+            java.nio.FloatBuffer floats = ByteBuffer.wrap(vertexData, at, 12)
+                    .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+            float x = floats.get(0);
+            float y = floats.get(1);
+            float z = floats.get(2);
+            float clipX = p[0] * x + p[4] * y + p[8] * z + p[12];
+            float clipY = p[1] * x + p[5] * y + p[9] * z + p[13];
+            float clipW = p[3] * x + p[7] * y + p[11] * z + p[15];
+            if (clipW <= 0f) {
+                continue;
+            }
+            float screenX = viewport[0] + (clipX / clipW * 0.5f + 0.5f) * viewport[2];
+            float screenY = viewport[1] + (1f - (clipY / clipW * 0.5f + 0.5f)) * viewport[3];
+            minX = Math.min(minX, screenX);
+            minY = Math.min(minY, screenY);
+            maxX = Math.max(maxX, screenX);
+            maxY = Math.max(maxY, screenY);
+            any = true;
+        }
+        if (!any) {
+            return "behind the camera";
+        }
+        return String.format("[%d, %d, %d, %d]", Math.round(minX), Math.round(minY),
+                Math.round(maxX), Math.round(maxY));
+    }
+
+    /** Binds the vertex-stage samplers in the order the compiled shader declares them. */
+    private void bindVertexSamplers(SdlGpuRenderPass pass, Program program) throws Throwable {
+        List<String> names = program.compiled[0].samplers();
+        if (names.isEmpty()) {
+            return;
+        }
+        SdlGpuRenderPass.TextureSamplerBinding[] bindings =
+                new SdlGpuRenderPass.TextureSamplerBinding[names.size()];
+        for (int slot = 0; slot < names.size(); slot++) {
+            String name = names.get(slot);
+            // Sampler1 is the entity overlay, Sampler2 the lightmap. The item program
+            // has only the lightmap.
+            bindings[slot] = new SdlGpuRenderPass.TextureSamplerBinding(
+                    name.equals("Sampler2") ? lightmap : overlay, sampler);
+        }
+        pass.bindVertexSamplers(0, bindings);
+    }
+
+    /**
+     * Applies the draw's model-view matrix to every position, and vanilla's two-light
+     * shading to every colour, in place, using the batch's own layout.
+     *
+     * <p>{@code minecraft_mix_light} from {@code light.glsl}:
+     * {@code min(1, (max(0, dot(light0, n)) + max(0, dot(light1, n))) * 0.6 + 0.4)}.
+     * The normals are the batch's own, already in view space because the game
+     * transforms them with the pose stack — which is also why the light directions are
+     * constants rather than something that rotates with the camera.
+     */
+    private static void bake(byte[] vertices, int offset, int count, float[] m,
+                             SdlGpuVertexFormat.Layout layout) {
+        int pitch = layout.pitch();
+        java.nio.FloatBuffer floats = ByteBuffer.wrap(vertices, offset, count * pitch)
+                .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+        int stride = pitch / Float.BYTES;
+        int colourAt = element(layout, "Color");
+        int normalAt = element(layout, "Normal");
+        float[][] lights = WholeViewScene.lights();
+        for (int v = 0; v < count; v++) {
+            int base = v * stride;
+            float x = floats.get(base);
+            float y = floats.get(base + 1);
+            float z = floats.get(base + 2);
+            floats.put(base, m[0] * x + m[4] * y + m[8] * z + m[12]);
+            floats.put(base + 1, m[1] * x + m[5] * y + m[9] * z + m[13]);
+            floats.put(base + 2, m[2] * x + m[6] * y + m[10] * z + m[14]);
+
+            int vertexAt = offset + v * pitch;
+            float shade = 1f;
+            if (normalAt >= 0) {
+                float nx = vertices[vertexAt + normalAt] / 127f;
+                float ny = vertices[vertexAt + normalAt + 1] / 127f;
+                float nz = vertices[vertexAt + normalAt + 2] / 127f;
+                float diffuse = Math.max(0f, lights[0][0] * nx + lights[0][1] * ny
+                        + lights[0][2] * nz)
+                        + Math.max(0f, lights[1][0] * nx + lights[1][1] * ny
+                        + lights[1][2] * nz);
+                shade = Math.min(1f, diffuse * 0.6f + 0.4f);
+            }
+            if (colourAt >= 0) {
+                for (int c = 0; c < 3; c++) {
+                    int value = Math.round((vertices[vertexAt + colourAt + c] & 0xFF) * shade);
+                    vertices[vertexAt + colourAt + c] = (byte) Math.min(255, value);
+                }
+            }
+        }
+    }
+
+    /** Byte offset of an attribute in the layout, or -1 when the format lacks it. */
+    private static int element(SdlGpuVertexFormat.Layout layout, String attribute) {
+        for (int i = 0; i < layout.elements().size(); i++) {
+            if (layout.elements().get(i).attribute().equals(attribute)) {
+                return layout.offsets().get(i);
+            }
+        }
+        return -1;
+    }
+
+    /** Batches and vertices in the last frame. */
+    int lastBatches() {
+        return lastBatches;
+    }
+
+    int lastVertices() {
+        return lastVertices;
+    }
+
+    /** Batches captured this frame, and drawn. */
+    int lastCaptured() {
+        return lastCaptured;
+    }
+
+    /** Batches that had no drawable texture yet (an atlas dump still in flight). */
+    int lastSkippedTexture() {
+        return lastSkippedTexture;
+    }
+
+    int drawnFrames() {
+        return drawnFrames;
+    }
+
+    int skipped() {
+        return skipped;
+    }
+
+    /**
+     * The GPU texture for an identifier, uploading it the first time it is asked for.
+     * Atlases are generated at runtime and have no file to read, so they are dumped
+     * through the game's own {@code TextureAtlas.dumpContents} — the same route the
+     * block atlas takes — and are {@code null} until the dump lands.
+     */
+    private SdlGpuTexture texture(Identifier id) {
+        if (id.equals(BLOCK_ATLAS)) {
+            return blockAtlas;
+        }
+        if (textures.containsKey(id)) {
+            return textures.get(id);
+        }
+        try {
+            if (id.getPath().startsWith("textures/atlas/")) {
+                return atlasTexture(id);
+            }
+            Optional<net.minecraft.server.packs.resources.Resource> resource =
+                    client.getResourceManager().getResource(id);
+            if (resource.isEmpty()) {
+                warn(id, "no resource");
+                return null;
+            }
+            try (InputStream in = resource.get().open(); NativeImage image = NativeImage.read(in)) {
+                SdlGpuTexture texture = upload(image, id.toString());
+                textures.put(id, texture);
+                return texture;
+            }
+        } catch (Throwable t) {
+            warn(id, String.valueOf(t));
+            return null;
+        }
+    }
+
+    /** Dumps a runtime-stitched atlas once and uploads it when the PNG appears. */
+    private SdlGpuTexture atlasTexture(Identifier id) throws Throwable {
+        Path dir = pendingAtlasDumps.get(id);
+        if (dir == null) {
+            var texture = client.getTextureManager().getTexture(id);
+            if (!(texture instanceof TextureAtlas)) {
+                warn(id, "not a stitched atlas: " + (texture == null ? "absent"
+                        : texture.getClass().getName()));
+                return null;
+            }
+            Path created = Files.createTempDirectory("thermite-entity-atlas");
+            ((TextureAtlas) texture).dumpContents(id, created);
+            pendingAtlasDumps.put(id, created);
+            return null;
+        }
+        Optional<Path> png = firstPng(dir);
+        if (png.isEmpty()) {
+            return null;
+        }
+        try (NativeImage image = NativeImage.read(Files.newInputStream(png.get()))) {
+            SdlGpuTexture texture = upload(image, id.toString());
+            textures.put(id, texture);
+            pendingAtlasDumps.remove(id);
+            log.info("Thermite: entity atlas {} uploaded at {}x{}", id,
+                    image.getWidth(), image.getHeight());
+            return texture;
+        }
+    }
+
+    private SdlGpuTexture upload(NativeImage image, String name) throws Throwable {
+        int width = image.getWidth();
+        int height = image.getHeight();
+        byte[] rgba = new byte[width * height * 4];
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int packed = image.getPixel(x, y);
+                int i = (y * width + x) * 4;
+                rgba[i] = (byte) ((packed >> 16) & 0xFF);
+                rgba[i + 1] = (byte) ((packed >> 8) & 0xFF);
+                rgba[i + 2] = (byte) (packed & 0xFF);
+                rgba[i + 3] = (byte) ((packed >> 24) & 0xFF);
+            }
+        }
+        SdlGpuTexture texture = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
+                SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                width, height, 1, 1, SDL_GPU_SAMPLECOUNT_1);
+        try {
+            SdlGpuUpload.rgba8Texture(device, texture, rgba, width, height, name);
+        } catch (Throwable t) {
+            texture.close();
+            throw t;
+        }
+        return texture;
+    }
+
+    /** One line per identifier: a missing texture would otherwise log every frame. */
+    private void warn(Identifier id, String why) {
+        long now = System.nanoTime();
+        Long last = warnedAbout.get(id);
+        if (last != null && now - last < 10_000_000_000L) {
+            return;
+        }
+        warnedAbout.put(id, now);
+        log.warn("Thermite: entity texture {} not drawable — {}", id, why);
+    }
+
+    private static Optional<Path> firstPng(Path dir) throws Throwable {
+        try (Stream<Path> files = Files.list(dir)) {
+            return files
+                    .filter(path -> path.getFileName().toString().endsWith(".png"))
+                    .filter(path -> {
+                        try {
+                            return Files.size(path) > 0;
+                        } catch (java.io.IOException e) {
+                            return false;
+                        }
+                    })
+                    .min(Comparator.comparing(Path::toString));
+        }
+    }
+
+    /** A {@code size}×{@code size} white texture, for the entity overlay. */
+    private static SdlGpuTexture white(SdlGpuDevice device, int size) throws Throwable {
+        byte[] rgba = new byte[size * size * 4];
+        java.util.Arrays.fill(rgba, (byte) 255);
+        SdlGpuTexture texture = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
+                SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                size, size, 1, 1, SDL_GPU_SAMPLECOUNT_1);
+        try {
+            SdlGpuUpload.rgba8Texture(device, texture, rgba, size, size, "entity overlay");
+        } catch (Throwable t) {
+            texture.close();
+            throw t;
+        }
+        return texture;
+    }
+
+    @Override
+    public void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        for (Program program : programs.values()) {
+            program.close();
+        }
+        programs.clear();
+        if (sampler != null) {
+            sampler.close();
+        }
+        if (overlay != null) {
+            overlay.close();
+        }
+        for (SdlGpuTexture texture : textures.values()) {
+            texture.close();
+        }
+        textures.clear();
+    }
+}

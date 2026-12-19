@@ -1,33 +1,41 @@
 package dev.thermite;
 
+import dev.thermite.sdl.SdlGpuBuffer;
 import dev.thermite.sdl.SdlGpuDevice;
 import dev.thermite.sdl.SdlGpuGraphicsPipeline;
 import dev.thermite.sdl.SdlGpuRenderPass;
 import dev.thermite.sdl.SdlGpuShader;
 import dev.thermite.sdl.SdlGpuShaderCompiler;
+import dev.thermite.sdl.SdlGpuUpload;
+import dev.thermite.sdl.SdlGpuVertexFormat;
 
-import java.lang.foreign.Arena;
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.ValueLayout;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
+import static dev.thermite.sdl.SdlNative.SDL_GPU_BUFFERUSAGE_VERTEX;
 import static dev.thermite.sdl.SdlNative.SDL_GPU_CULLMODE_NONE;
 import static dev.thermite.sdl.SdlNative.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
 
 /**
- * Fills the current viewport with one colour, as the sky behind the world.
- *
- * <p>The block lives in descriptor set 1, not set 0: {@code SpirvBindings} treats
- * sets 1 and 3 as uniform buffers and sets 0 and 2 as samplers, following
- * Minecraft's own shaders, and a block in the wrong set is not counted — which is
- * how the first version failed, with the MSL using {@code buffer(0)} while
- * SDL_GPU was told to bind no buffers at all.
+ * Fills the current viewport with one colour, as the sky behind the world and as
+ * the frame's marker.
  *
  * <p>Vanilla draws the sky with its own shader and geometry. This draws one
  * triangle that covers the viewport — the vertex shader synthesises its corners
- * from {@code gl_VertexIndex}, so there is no vertex buffer — and colours it with
- * a 16-byte uniform pushed per draw. The colour is the frame's own fog colour
- * ({@link FrameState.Frame#skyColour()}), which in the overworld is the sky
- * colour the frame was rendered under, so the sky and the fog agree.
+ * from {@code gl_VertexIndex}, so the only vertex data is three copies of the
+ * colour — and the colour is the frame's own fog colour
+ * ({@link FrameState.Frame#skyColour()}), which in the overworld is the sky colour
+ * the frame was rendered under, so the sky and the fog agree.
+ *
+ * <p><b>Why the colour is a vertex attribute and not a uniform.</b> It was a
+ * {@code vec4} pushed per draw, which is the obvious way. But only four uniform
+ * pushes per slot take effect in one command buffer (measured in
+ * {@code runMultiDraw}), and the fragment stage's slot 0 is where the terrain,
+ * weather and entity passes each push their own {@code Fog} block. The sky and the
+ * marker spent two of those four on one colour each, which left no room for
+ * entities — with five pushes the marker would silently have been drawn in the
+ * sky's colour, and the marker's magenta check is exactly what catches that. Three
+ * vertices of {@code vec4} cost 48 bytes and no push at all.
  *
  * <p>It writes no depth and does not test it. Drawn first it is the sky, which
  * nothing can be behind; drawn last with a small viewport it is the magenta marker
@@ -46,29 +54,37 @@ final class SolidFill implements AutoCloseable {
 
     private static final String VERTEX_GLSL = """
             #version 450 core
+            layout(location = 0) in vec4 Colour;
+            layout(location = 0) out vec4 fillColour;
             void main() {
                 vec2 corner = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
                 gl_Position = vec4(corner * 2.0 - 1.0, 1.0, 1.0);
+                fillColour = Colour;
             }
             """;
 
     private static final String FRAGMENT_GLSL = """
             #version 450 core
-            layout(set = 1, binding = 0) uniform Fill {
-                vec4 colour;
-            };
+            layout(location = 0) in vec4 fillColour;
             layout(location = 0) out vec4 fragColor;
             void main() {
-                fragColor = colour;
+                fragColor = fillColour;
             }
             """;
 
+    /** One {@code vec4} per vertex, three vertices per fill. */
+    private static final SdlGpuVertexFormat.Layout LAYOUT = SdlGpuVertexFormat.Layout.of(
+            new SdlGpuVertexFormat.Element("Colour", SdlGpuVertexFormat.BufferType.FLOAT, 4));
+
+    private final SdlGpuDevice device;
     private final SdlGpuShader vs;
     private final SdlGpuShader fs;
     private final SdlGpuGraphicsPipeline pipeline;
     private boolean closed;
 
-    private SolidFill(SdlGpuShader vs, SdlGpuShader fs, SdlGpuGraphicsPipeline pipeline) {
+    private SolidFill(SdlGpuDevice device, SdlGpuShader vs, SdlGpuShader fs,
+                      SdlGpuGraphicsPipeline pipeline) {
+        this.device = device;
         this.vs = vs;
         this.fs = fs;
         this.pipeline = pipeline;
@@ -100,14 +116,14 @@ final class SolidFill implements AutoCloseable {
             // whatever the world drew), and neither wants to touch the depth buffer.
             pipeline = device.createGraphicsPipeline(SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
                     colourFormat, depthFormat,
-                    SdlGpuGraphicsPipeline.VertexInputDescription.empty(), vs, fs,
+                    LAYOUT.toVertexInput(vsCompiled.reflection().inputs()), vs, fs,
                     SDL_GPU_CULLMODE_NONE, /* blend= */ false, /* depthWrite= */ false,
                     /* depthTest= */ false);
         } catch (Throwable t) {
             vs.close();
             throw t;
         }
-        return new SolidFill(vs, fs, pipeline);
+        return new SolidFill(device, vs, fs, pipeline);
     }
 
     /**
@@ -118,16 +134,33 @@ final class SolidFill implements AutoCloseable {
         if (closed) {
             throw new IllegalStateException("solid fill is closed");
         }
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment data = arena.allocate(16);
-            data.set(ValueLayout.JAVA_FLOAT, 0, r);
-            data.set(ValueLayout.JAVA_FLOAT, 4, g);
-            data.set(ValueLayout.JAVA_FLOAT, 8, b);
-            data.set(ValueLayout.JAVA_FLOAT, 12, a);
-            pass.commandBuffer().pushFragmentUniformData(0, data, 16);
+        // The colour is a vertex attribute, not a pushed uniform: the frame's
+        // fragment uniform slots are the scarce resource (only four pushes per slot
+        // take effect in one command buffer), and the sky and the marker would spend
+        // two of them on one colour each.
+        SdlGpuBuffer vertices = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, 3 * LAYOUT.pitch());
+        try {
+            SdlGpuUpload.bytes(device, vertices, fill(r, g, b, a), "fill colour");
+            pass.bindGraphicsPipeline(pipeline.handle());
+            pass.bindVertexBuffers(0, vertices);
+            pass.drawPrimitives(3, 1, 0, 0);
+        } finally {
+            // SDL_GPU frees the buffer once the command buffer using it has finished.
+            vertices.close();
         }
-        pass.bindGraphicsPipeline(pipeline.handle());
-        pass.drawPrimitives(3, 1, 0, 0);
+    }
+
+    /** Three identical vertices: one colour for the whole triangle. */
+    private static byte[] fill(float r, float g, float b, float a) {
+        ByteBuffer vertices = ByteBuffer.allocate(3 * LAYOUT.pitch()).order(ByteOrder.LITTLE_ENDIAN);
+        for (int vertex = 0; vertex < 3; vertex++) {
+            int base = vertex * LAYOUT.pitch();
+            vertices.putFloat(base, r);
+            vertices.putFloat(base + 4, g);
+            vertices.putFloat(base + 8, b);
+            vertices.putFloat(base + 12, a);
+        }
+        return vertices.array();
     }
 
     @Override

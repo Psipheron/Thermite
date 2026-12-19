@@ -875,6 +875,91 @@ What that decides:
   `GuiRenderer`, and the census has to be extended to whatever that is instead of
   assuming the same funnel.
 
+**22. Entities: the mobs, the hand and the items on the ground.** Claim 20 said
+entities come next and are blocked on per-draw uniforms; the previous round showed
+there are no uniform buffers to bind and that per-draw pushes stop taking effect
+after four per command buffer. So the per-entity matrix arrives as the vertices:
+`EntityCapture` copies each batch and the `ModelViewMat` that was current at the
+draw, and `EntityLayer` applies that matrix to every position while it packs the
+frame's buffer, then draws with an identity `ModelViewMat`. The same trick the
+terrain pass uses for section origins, with a full matrix instead of an offset.
+
+What is in the pass:
+
+- **Two programs.** `core/entity` draws mobs, the hand and block entities;
+  `core/rendertype_item_entity_translucent_cull` draws the items lying on the
+  ground, which vanilla gives its own program and which were the one visible thing
+  missing from the first version. Both take the same six attributes and the same
+  four blocks, so they differ here only in pipeline state (cutout vs blended), in
+  their samplers (the entity program also samples the 16×16 overlay) and in their
+  vertex layout — the item program's `UV1` is a `vec2`, the entity program's is the
+  overlay's `ivec2`, and the pipeline is built from the batch's own format
+  description rather than a guessed pitch.
+- **Three textures.** The render type's own texture as `Sampler0` in the fragment
+  stage, and the overlay and the lightmap as vertex-stage samplers — the lightmap
+  is bound from the vertex stage exactly as in the weather pass. Textures are
+  uploaded by identifier and cached: entity textures come out of the resource pack,
+  the block atlas is the one the terrain already uploaded, and any other atlas is
+  dumped through the game's own `TextureAtlas.dumpContents` and uploaded when the
+  PNG appears.
+- **Lighting on the CPU.** Both programs are compiled with
+  `NO_CARDINAL_LIGHTING`, so `vertexColor = Color`, and
+  `minecraft_mix_light`'s result is baked into the colour instead: the batch's own
+  normals against vanilla's two fixed directions
+  (`normalize(0.2, 1.0, -0.7)` and `normalize(-0.2, 1.0, 0.7)`, straight out of
+  `Lighting`'s static initialiser). That is not a shortcut for speed — SDL_GPU has
+  no three-component byte vertex format, so Minecraft's 3-byte normal cannot be
+  bound at all.
+
+Evidence, in the disposable save, from one run:
+
+```
+SDL window view — 7800 frames (7800 presented, 0 skipped), 2054 sections visible,
+4333 drawn (1762 SOLID, 1773 CUTOUT, 798 TRANSLUCENT; ...), 8732468 vertices,
+4333 stored meshes (272889 KiB), weather 0 frames (0 vertices last),
+entities 8/8 batches (3288 vertices last), 0 without a texture, 0 stale,
+pushes vertex=[2, 2, 1] fragment=[2, 2, 1], swapchain 1708x960, 32 fps, 31 ms per frame
+```
+
+`8/8` is "every batch captured this frame was drawn", and the push count is the
+frame's whole uniform budget by stage and slot — three pushes at most, against the
+four that take effect.
+
+Positions are checked rather than eyeballed: the first time a render type is drawn
+its baked vertices are projected through the frame's own matrix and viewport and
+the box is logged, so "drawn" and "drawn where vanilla put it" are different
+claims:
+
+```
+entity entity_cutout_no_cull — minecraft:textures/entity/cow/temperate_cow.png,
+    viewport box [926, 290, 933, 301]
+entity entity_cutout_no_cull — minecraft:textures/entity/pig/temperate_pig.png,
+    viewport box [157, 214, 919, 591]
+entity entity_cutout — minecraft:textures/atlas/blocks.png,
+    viewport box [81, 673, 1627, 1474]
+```
+
+The cow's box is 7×11 px, which is the distant cow in the game's own frame at the
+same spot; the pig's covers the pigs; the block-atlas box runs off the bottom of
+the frame because it is the held item, a block's width from the camera. The same
+frame's reference check still passes (`sampled 182400 px: 441 magenta`).
+
+What this does not do yet:
+
+- **The entity tone.** Entities use the white lightmap and the frame's
+  `ColorModulator`, so they are lit at full brightness — the same 1.55×-too-bright
+  gap as the terrain in claim 21. The lightmap is the fix for both.
+- **Translucent entity variants** (`entity_translucent`, which the hand uses) are
+  drawn with the cutout pipeline: opaque, no blending. The hand's skin is drawn, it
+  just cannot be translucent.
+- **The damage overlay** is a white 16×16 texture, so a hurt mob does not flash.
+  Vanilla's overlay texture is generated at runtime; the same `dumpContents` route
+  would get it.
+- **Item entities can lag a frame**: their texture is the item atlas, which has no
+  file and has to be dumped through the game, so the first frames that draw an item
+  skip it (`0 without a texture` is the count that says it has caught up). The
+  reference frame waits for that count to reach zero.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
@@ -1235,6 +1320,42 @@ streak *is* the geometry. The layout was right and the suspicion was wrong;
 without a second source of truth for the same instant there would have been nothing
 to check the guess against.
 
+**A 3-byte normal is a vertex format SDL_GPU does not have.** The first entity
+pass drew seven batches and then failed on the eighth:
+
+```
+Thermite: SDL window view failed (java.lang.IllegalArgumentException:
+BYTE has no 3-component SDL format (only 2 or 4) — Minecraft's 3-byte NORMAL
+cannot be bound as-is)
+```
+
+The terrain program declares the same `vec3 Normal` in the same 32-byte format and
+has been drawing for days, which is why this looked like it should work: terrain's
+shader never *reads* the normal, so it is not in the compiled reflection and is
+never bound, and the layout's element is harmless. The entity shader does read it,
+for one dot product, so the missing format became a pipeline failure. The fix says
+what the constraint is: the entity programs are compiled with
+`NO_CARDINAL_LIGHTING` (which is vanilla's own switch for "lighting is already in
+the colour") and the shading is computed on the CPU. Unused, the normal drops out
+of the reflection exactly as it does for terrain.
+
+**A source edit that did not land looks exactly like a bug in the feature.** One
+round of entity work was compiled and run, the log printed the *previous*
+round's startup line, and the numbers were identical to the run before. Nothing was
+wrong with the entity code: the file had not been written, so the compiled class was
+the old one, and a log line that does not mention what the new code says is the only
+reason it was noticed. Since then the rule is to grep the new message out of the log
+before believing a run: `entity program … ready` per program, and
+`entities 8/8 batches … 0 without a texture` per report.
+
+**The reference frame can be earlier than the thing being tested.** The magenta
+check runs at a fixed frame, and the item atlas has no file to read — it is dumped
+through the game and lands a few frames later — so the frame that gets measured
+skipped the items while the frame on screen had them. The check now waits until a
+frame reports zero batches without a texture (with a cap, so a failure to load
+cannot hang the run). A measured frame is a frame with everything in it, or the
+measurement is of something else.
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
@@ -1278,8 +1399,8 @@ realistic shapes, and where each stands now:
 
 ## What is next
 
-Claims 19, 20 and 21 put the world, the sky, fog and the weather on screen, and
-the census said what the rest of the frame costs. The order below comes from that
+Claims 19 to 22 put the world, the sky, fog, the weather and the entities on
+screen, and the census said what the rest of the frame costs. The order below comes from that
 measurement, not from the order things are noticed, and each step has a check that
 can fail for the reason it is testing.
 
@@ -1291,13 +1412,10 @@ can fail for the reason it is testing.
    cannot be pushed. What works, and is what the terrain pass already does, is to
    bake the per-draw matrix into the vertices while copying the batch and push
    once. Entities are the first consumer.
-2. **Entities.** `core/entity`, `Position, Color, UV0, UV1, UV2, Normal` (36-byte
-   pitch — the terrain layout plus the overlay `UV1`), plus the two samplers the
-   shader asks for (`Sampler1` overlay, `Sampler2` lightmap) and the `Lighting`
-   block. 26k vertices/s in the rain, so baking per-entity `ModelViewMat` into the
-   vertex positions costs nothing measurable. The check is that the dropped items
-   and mobs in the game's own frame appear in the same places in ours.
-3. **The real lightmap.** Today a white 16×16 texture, so the world is lit at full
+2. **Entities — done (claim 22).** Both entity-level programs, per-entity matrices
+   baked into the vertices, CPU lighting, and screen-space boxes logged so "drawn"
+   and "drawn where vanilla put it" stay separate claims.
+3. **The real lightmap, next.** Today a white 16×16 texture, so the world is lit at full
    brightness and `ColorModulator` carries a single number for the day; measured
    at 1.55× too bright in a rain frame (claim 21). 1.21.11 no longer builds the
    lightmap on the CPU: it renders `core/lightmap` into a 16×16 target from a

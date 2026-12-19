@@ -381,11 +381,34 @@ public final class SdlGpuRenderPass {
      */
     public void bindVertexSamplers(int firstSlot, SdlGpuTexture texture, SdlGpuSampler sampler)
             throws Throwable {
+        bindVertexSamplers(firstSlot, new TextureSamplerBinding(texture, sampler));
+    }
+
+    /**
+     * Binds a run of texture+sampler pairs to the vertex stage, in slot order —
+     * the shape a program with two vertex samplers needs (vanilla's
+     * {@code core/entity} samples the overlay and the lightmap from the vertex
+     * stage, in that order).
+     *
+     * @param firstSlot vertex sampler slot of the first binding (typically {@code 0})
+     * @param bindings  the pairs, each one slot, starting at {@code firstSlot}
+     * @throws IllegalStateException if this pass has already been ended
+     * @throws IllegalArgumentException if {@code bindings} is empty
+     */
+    public void bindVertexSamplers(int firstSlot, TextureSamplerBinding... bindings)
+            throws Throwable {
         checkLive();
+        if (bindings.length == 0) {
+            throw new IllegalArgumentException(
+                    "bindVertexSamplers requires at least one binding");
+        }
         try (Arena tmp = Arena.ofConfined()) {
-            MemorySegment array = tmp.allocate(SdlNative.SIZEOF_GPU_TEXTURE_SAMPLER_BINDING);
-            writeTextureSamplerBinding(array, 0, new TextureSamplerBinding(texture, sampler));
-            SDL_BindGPUVertexSamplers.invokeExact(handle, firstSlot, array, 1);
+            MemorySegment array = tmp.allocate(
+                    SdlNative.SIZEOF_GPU_TEXTURE_SAMPLER_BINDING * bindings.length);
+            for (int i = 0; i < bindings.length; i++) {
+                writeTextureSamplerBinding(array, i, bindings[i]);
+            }
+            SDL_BindGPUVertexSamplers.invokeExact(handle, firstSlot, array, bindings.length);
         }
     }
 

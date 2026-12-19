@@ -2,6 +2,7 @@ package dev.thermite.mixin;
 
 import com.mojang.blaze3d.vertex.MeshData;
 
+import dev.thermite.EntityCapture;
 import dev.thermite.RenderTypeCensus;
 import dev.thermite.WeatherCapture;
 
@@ -27,8 +28,9 @@ abstract class RenderTypeMixin {
     private void thermite$census(MeshData mesh, CallbackInfo ci) {
         RenderType type = (RenderType) (Object) this;
         RenderTypeCensus.record(type, mesh);
-        // Weather is not chunk geometry, so this is the only place its batch and
-        // the matrix it was drawn with are both in scope.
+        // Weather and entities are not chunk geometry, so this is the only place
+        // their batches and the matrix they were drawn with are in scope.
         WeatherCapture.observe(type, mesh);
+        EntityCapture.observe(type, mesh);
     }
 }
