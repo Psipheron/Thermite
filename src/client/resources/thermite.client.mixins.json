@@ -9,6 +9,7 @@
     "GuiRendererMixin",
     "LevelRendererMixin",
     "LightTextureMixin",
+    "ReloadableTextureMixin",
     "RenderSectionMixin",
     "RenderTypeMixin",
     "Std140BuilderMixin"

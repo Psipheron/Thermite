@@ -250,6 +250,35 @@ public final class SdlGpuRenderPass {
     }
 
     /**
+     * Binds one vertex buffer at a byte offset: every vertex of the draw that follows
+     * starts {@code offsetBytes} into it.
+     *
+     * <p>Offset bindings are what let a frame pack several meshes of the same vertex
+     * format into one buffer — the GUI's five meshes into one upload — instead of one
+     * buffer and one transfer per mesh. The pitch still comes from the pipeline.
+     *
+     * @param firstSlot   index of the vertex buffer slot (typically {@code 0})
+     * @param buffer      the buffer to bind
+     * @param offsetBytes byte offset of the first vertex this slot reads
+     * @throws IllegalStateException if this pass has already been ended
+     */
+    public void bindVertexBuffers(int firstSlot, SdlGpuBuffer buffer, int offsetBytes)
+            throws Throwable {
+        checkLive();
+        if (buffer == null) {
+            throw new NullPointerException("buffer");
+        }
+        if (offsetBytes < 0) {
+            throw new IllegalArgumentException("negative vertex buffer offset " + offsetBytes);
+        }
+        try (Arena tmp = Arena.ofConfined()) {
+            MemorySegment array = tmp.allocate(SdlNative.SIZEOF_GPU_BUFFER_BINDING);
+            writeBinding(array, 0, buffer, offsetBytes);
+            SDL_BindGPUVertexBuffers.invokeExact(handle, firstSlot, array, 1);
+        }
+    }
+
+    /**
      * Binds an index buffer to this render pass. The index buffer is a
      * regular {@link SdlGpuBuffer} created with
      * {@link SdlNative#SDL_GPU_BUFFERUSAGE_INDEX}; its contents are

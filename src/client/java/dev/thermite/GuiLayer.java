@@ -1,0 +1,733 @@
+package dev.thermite;
+
+import com.mojang.blaze3d.platform.TextureUtil;
+import com.mojang.blaze3d.platform.NativeImage;
+import com.mojang.blaze3d.pipeline.BlendFunction;
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.blaze3d.platform.DestFactor;
+import com.mojang.blaze3d.platform.SourceFactor;
+import com.mojang.blaze3d.textures.GpuTexture;
+
+import dev.thermite.glsl.GlslPrep;
+import dev.thermite.glsl.MinecraftShaderCorpus;
+import dev.thermite.sdl.SdlGpuBuffer;
+import dev.thermite.sdl.SdlGpuCommandBuffer;
+import dev.thermite.sdl.SdlGpuDevice;
+import dev.thermite.sdl.SdlGpuGraphicsPipeline;
+import dev.thermite.sdl.SdlGpuRenderPass;
+import dev.thermite.sdl.SdlGpuSampler;
+import dev.thermite.sdl.SdlGpuShader;
+import dev.thermite.sdl.SdlGpuShaderCompiler;
+import dev.thermite.sdl.SdlGpuTexture;
+import dev.thermite.sdl.SdlGpuUpload;
+import dev.thermite.sdl.SdlGpuVertexFormat;
+
+import net.minecraft.client.Minecraft;
+
+import org.joml.Matrix4f;
+import org.slf4j.Logger;
+
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.IntUnaryOperator;
+import java.util.stream.Stream;
+
+import static dev.thermite.sdl.SdlNative.*;
+
+/**
+ * Draws the GUI the game recorded this frame: the hotbar, its item icons, the text,
+ * the crosshair and the vignette.
+ *
+ * <p>The batches come from {@link GuiCapture}, which copies each mesh's vertices and
+ * indices while the game still holds them on the CPU, together with the pipeline the
+ * game would have drawn it with. The pipeline is the load-bearing part: it names the
+ * shader pair, the vertex format and the blend equation, so nothing here has to guess
+ * which of the HUD's five pipelines is which.
+ *
+ * <p><b>One program per shader pair, one pipeline per blend equation.</b> The census
+ * (claim 25) found three of the five HUD pipelines share
+ * {@code core/position_tex_color} and the same 24-byte format and differ only in
+ * blend — premultiplied alpha for item icons, plain alpha for blits, a darkening
+ * multiply for the vignette, an inversion for the crosshair — while text is
+ * {@code core/rendertype_text} in a 28-byte format. So the shader pairs are compiled
+ * once and the pipelines are built per (colour format, shader pair, blend equation).
+ * The blend equation is read from the game's own {@code BlendFunction} rather than
+ * assumed, because a boolean cannot express two of them.
+ *
+ * <p><b>The GUI's own matrices.</b> GUI vertices are in screen pixels, and vanilla
+ * places them with an orthographic projection over {@code [0, width/guiScale]} and a
+ * model-view that translates z by -11000 (`CachedOrthoProjectionMatrixBuffer` with
+ * zNear 1000, zFar 11000, y inverted, and {@code GuiRenderer}'s own translate). Both
+ * are reproduced here with those exact numbers rather than invented, and the GUI draws
+ * with the fog block disabled — {@code FogMode.NONE}, whose block is
+ * {@code FogColor(0,0,0,0)} with every distance at {@code 3.4e38} — because
+ * {@code apply_fog} would otherwise fade the HUD towards the sky by its distance from
+ * the screen origin.
+ *
+ * <p><b>Text is lit by the world's lightmap.</b> {@code core/rendertype_text} fetches
+ * {@code texelFetch(Sampler2, UV2 / 16, 0)} in the vertex stage, so the same 16×16
+ * table claim 23 renders is bound as a vertex sampler for it; no new light is invented.
+ */
+final class GuiLayer implements AutoCloseable {
+
+    /** The two shader pairs the HUD uses, by the name the game's pipeline reports. */
+    private static final String POSITION_TEX_COLOR = "core/position_tex_color";
+    private static final String TEXT = "core/rendertype_text";
+
+    /** Vanilla draws the HUD's quads through 16-bit indices; larger meshes are not GUI. */
+    private static final int MAX_VERTICES = 65536;
+
+    /** The GUI projection's depth range, from {@code CachedOrthoProjectionMatrixBuffer}. */
+    private static final float GUI_Z_NEAR = 1000f;
+    private static final float GUI_Z_FAR = 11000f;
+
+    /** The z translation {@code GuiRenderer} puts in {@code ModelViewMat}. */
+    private static final float GUI_Z = -11000f;
+
+    /** One program's shaders, reflection and the pipelines built for it. */
+    private static final class Program {
+        final String name;
+        final SdlGpuShader vs;
+        final SdlGpuShader fs;
+        final SdlGpuShaderCompiler.Compiled[] compiled;
+
+        Program(String name, SdlGpuShader vs, SdlGpuShader fs,
+                SdlGpuShaderCompiler.Compiled[] compiled) {
+            this.name = name;
+            this.vs = vs;
+            this.fs = fs;
+            this.compiled = compiled;
+        }
+
+        void close() {
+            vs.close();
+            fs.close();
+        }
+    }
+
+    /** A pipeline is specific to one program, one format and one blend equation. */
+    private record PipelineKey(int colourFormat, String program,
+                               SdlGpuGraphicsPipeline.BlendState blend, String layout) {}
+
+    private final Logger log;
+    private final SdlGpuDevice device;
+    private final SdlGpuTexture lightmap;
+    private final SdlGpuSampler sampler;
+    private final int depthFormat;
+    private final Map<String, Program> programs = new LinkedHashMap<>();
+    private final Map<PipelineKey, SdlGpuGraphicsPipeline> pipelines = new HashMap<>();
+    private final Map<GpuTexture, SdlGpuTexture> textures = new HashMap<>();
+    private final Map<GpuTexture, Path> pendingDumps = new HashMap<>();
+    private final java.util.Set<GpuTexture> failedTextures =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private final Map<Integer, Long> warnedAbout = new HashMap<>();
+
+    /** This frame's meshes, taken once so both of a frame's passes see them. */
+    private List<GuiCapture.Batch> frameBatches = List.of();
+
+    /** Signature of the uniforms pushed in this frame, so a matching program skips its push. */
+    private String pushedLayout;
+    private int pushes;
+    private int skippedPushes;
+
+    /** Whether the draw order has been logged: it decides which pipeline re-pushes a slot. */
+    private boolean reportedOrder;
+
+    private int lastCaptured;
+    private int lastDrawn;
+    private int lastVertices;
+    private int lastIndices;
+    private int lastSkippedProgram;
+    private int lastSkippedPipeline;
+    private int lastSkippedTexture;
+    private int drawnFrames;
+    private boolean closed;
+
+    private GuiLayer(Logger log, SdlGpuDevice device, SdlGpuSampler sampler, SdlGpuTexture lightmap,
+                     int depthFormat) {
+        this.log = log;
+        this.device = device;
+        this.sampler = sampler;
+        this.lightmap = lightmap;
+        this.depthFormat = depthFormat;
+    }
+
+    /**
+     * Compiles the HUD's two shader pairs.
+     *
+     * @param lightmap the frame's lightmap, sampled by the text program's vertex stage
+     */
+    static GuiLayer create(Logger log, SdlGpuDevice device, SdlGpuShaderCompiler compiler,
+                           SdlGpuSampler sampler, SdlGpuTexture lightmap, int depthFormat)
+            throws Throwable {
+        MinecraftShaderCorpus.Corpus corpus = MinecraftShaderCorpus.read(
+                MinecraftShaderCorpus.locate());
+        GuiLayer layer = new GuiLayer(log, device, sampler, lightmap, depthFormat);
+        try {
+            layer.programs.put(POSITION_TEX_COLOR,
+                    compile(layer, device, compiler, corpus, POSITION_TEX_COLOR));
+            layer.programs.put(TEXT, compile(layer, device, compiler, corpus, TEXT));
+        } catch (Throwable t) {
+            layer.close();
+            throw t;
+        }
+        return layer;
+    }
+
+    private static Program compile(GuiLayer layer, SdlGpuDevice device,
+                                   SdlGpuShaderCompiler compiler,
+                                   MinecraftShaderCorpus.Corpus corpus, String pair)
+            throws Throwable {
+        MinecraftShaderCorpus.Pair shaders = corpus.pairs().get(pair);
+        if (shaders == null) {
+            throw new IllegalStateException("no shader pair " + pair + " in the client jar");
+        }
+        GlslPrep.Prepared prepared = GlslPrep.prepare(shaders.vertex(), shaders.fragment(),
+                corpus.includes());
+        SdlGpuShaderCompiler.Compiled vsCompiled = compiler.compileGlsl(pair + ".vsh",
+                prepared.vertex(), SdlGpuShaderCompiler.STAGE_VERTEX, "main", Map.of());
+        SdlGpuShaderCompiler.Compiled fsCompiled;
+        try {
+            fsCompiled = compiler.compileGlsl(pair + ".fsh", prepared.fragment(),
+                    SdlGpuShaderCompiler.STAGE_FRAGMENT, "main", Map.of());
+        } catch (Throwable t) {
+            layer.log.warn("Thermite: GUI program {} fragment stage failed — {}", pair, t);
+            throw t;
+        }
+        SdlGpuShader vs = compiler.createShader(device, vsCompiled,
+                vsCompiled.uniformBlocks().size());
+        SdlGpuShader fs = null;
+        try {
+            fs = compiler.createShader(device, fsCompiled, fsCompiled.uniformBlocks().size());
+        } catch (Throwable t) {
+            vs.close();
+            throw t;
+        }
+        layer.log.info("Thermite: GUI program {} ready — blocks vertex={} fragment={}, "
+                        + "samplers vertex={} fragment={}", pair, vsCompiled.uniformBlocks(),
+                fsCompiled.uniformBlocks(), vsCompiled.samplers(), fsCompiled.samplers());
+        return new Program(pair, vs, fs,
+                new SdlGpuShaderCompiler.Compiled[] {vsCompiled, fsCompiled});
+    }
+
+    /** Takes this frame's GUI meshes. Called once per frame, before either pass. */
+    void beginFrame() {
+        frameBatches = GuiCapture.take();
+        lastCaptured = frameBatches.size();
+        pushes = 0;
+        skippedPushes = 0;
+    }
+
+    /**
+     * Draws this frame's GUI meshes on top of everything already in the pass.
+     *
+     * <p>Called last, with the full swapchain as the viewport: the GUI is screen-space,
+     * so it belongs over the whole frame rather than inside the world's viewport. The
+     * pipelines carry a depth state with the test and the write disabled, which is what
+     * vanilla's "no depth test" pipelines mean and what a pass with a depth attachment
+     * requires.
+     */
+    void draw(SdlGpuRenderPass pass, FrameState.Frame frame, int colourFormat,
+              int width, int height) throws Throwable {
+        List<GuiCapture.Batch> batches = frameBatches;
+        if (batches.isEmpty()) {
+            return;
+        }
+        if (!reportedOrder) {
+            reportedOrder = true;
+            StringBuilder order = new StringBuilder();
+            for (GuiCapture.Batch batch : batches) {
+                if (order.length() > 0) {
+                    order.append(", ");
+                }
+                order.append(batch.pipeline().getLocation().getPath());
+            }
+            // The order is the game's recording order, and it is what decides which
+            // program's uniforms have to be pushed again before which draw.
+            log.info("Thermite: GUI draw order — [{}]", order);
+        }
+        pass.setViewport(0, 0, width, height, 0f, 1f);
+        // A push is state in *this* command buffer, so the dedupe starts empty for every
+        // pass — the presented frame and the reference frame are different command
+        // buffers and each needs its own copy of the data.
+        pushedLayout = null;
+        Matrix4f projection = guiProjection();
+        List<Packed> packed = new ArrayList<>(batches.size());
+        int vertexBytes = 0;
+        int indexCount = 0;
+        int vertices = 0;
+        lastSkippedProgram = 0;
+        lastSkippedTexture = 0;
+        lastSkippedPipeline = 0;
+        for (GuiCapture.Batch batch : batches) {
+            Program program = programs.get(programName(batch.pipeline()));
+            if (program == null) {
+                lastSkippedProgram++;
+                continue;
+            }
+            int count = batch.indexCount();
+            if (batch.vertexCount() <= 0 || count <= 0 || vertices + batch.vertexCount() > MAX_VERTICES) {
+                lastSkippedPipeline++;
+                continue;
+            }
+            SdlGpuTexture texture = texture(batch.texture());
+            if (texture == null) {
+                lastSkippedTexture++;
+                continue;
+            }
+            SdlGpuGraphicsPipeline pipeline = pipeline(program, colourFormat, batch);
+            if (pipeline == null) {
+                lastSkippedPipeline++;
+                continue;
+            }
+            // Vertex buffers must hold 4-byte words between meshes; both GUI formats are
+            // multiples of four, but the alignment is applied rather than assumed.
+            vertexBytes = (vertexBytes + 3) & ~3;
+            packed.add(new Packed(batch, program, pipeline, texture, vertexBytes, indexCount, count));
+            vertexBytes += batch.vertices().length;
+            indexCount += count;
+            vertices += batch.vertexCount();
+        }
+        if (packed.isEmpty()) {
+            return;
+        }
+
+        byte[] vertexData = new byte[vertexBytes];
+        short[] indexData = new short[indexCount];
+        for (Packed entry : packed) {
+            System.arraycopy(entry.batch().vertices(), 0, vertexData, entry.vertexBase(),
+                    entry.batch().vertices().length);
+            short[] indices = indices(entry);
+            System.arraycopy(indices, 0, indexData, entry.firstIndex(), indices.length);
+        }
+
+        SdlGpuBuffer vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertexData.length);
+        SdlGpuBuffer indexBuffer = null;
+        try {
+            SdlGpuUpload.bytes(device, vertexBuffer, vertexData, "GUI vertices");
+            indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX,
+                    indexData.length * Short.BYTES);
+            SdlGpuUpload.shorts(device, indexBuffer, indexData, "GUI indices");
+            pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+
+            int drawn = 0;
+            for (Packed entry : packed) {
+                pushUniforms(pass.commandBuffer(), entry.program(), projection);
+                pass.bindGraphicsPipeline(entry.pipeline().handle());
+                pass.bindVertexBuffers(0, vertexBuffer, entry.vertexBase());
+                pass.bindFragmentSamplers(0, entry.texture(), sampler);
+                bindVertexSamplers(pass, entry.program());
+                pass.drawIndexedPrimitives(entry.count(), 1, entry.firstIndex(), 0, 0);
+                drawn++;
+            }
+            lastDrawn = drawn;
+            lastVertices = vertices;
+            lastIndices = indexCount;
+            if (drawn > 0) {
+                drawnFrames++;
+            }
+        } finally {
+            vertexBuffer.close();
+            if (indexBuffer != null) {
+                indexBuffer.close();
+            }
+        }
+    }
+
+    private record Packed(GuiCapture.Batch batch, Program program, SdlGpuGraphicsPipeline pipeline,
+                          SdlGpuTexture texture, int vertexBase, int firstIndex, int count) {}
+
+    /** A batch's indices as 16-bit, whichever width the game built them in. */
+    private static short[] indices(Packed entry) {
+        GuiCapture.Batch batch = entry.batch();
+        short[] out = new short[entry.count()];
+        if (batch.indices() == null) {
+            // Vanilla generates (0,1,2, 2,3,0) per quad when a quad batch has no index
+            // buffer; a GUI mesh always has one, but the fallback keeps a mismatch from
+            // drawing garbage.
+            for (int quad = 0; quad < out.length / 6; quad++) {
+                int v = quad * 4;
+                out[quad * 6] = (short) v;
+                out[quad * 6 + 1] = (short) (v + 1);
+                out[quad * 6 + 2] = (short) (v + 2);
+                out[quad * 6 + 3] = (short) (v + 2);
+                out[quad * 6 + 4] = (short) (v + 3);
+                out[quad * 6 + 5] = (short) v;
+            }
+            return out;
+        }
+        ByteBuffer buffer = ByteBuffer.wrap(batch.indices()).order(ByteOrder.LITTLE_ENDIAN);
+        if (batch.indices32()) {
+            var source = buffer.asIntBuffer();
+            for (int i = 0; i < out.length; i++) {
+                out[i] = (short) source.get(i);
+            }
+        } else {
+            var source = buffer.asShortBuffer();
+            for (int i = 0; i < out.length; i++) {
+                out[i] = source.get(i);
+            }
+        }
+        return out;
+    }
+
+    /** {@code core/position_tex_color} or {@code core/rendertype_text}, by the pipeline's own name. */
+    private static String programName(RenderPipeline pipeline) {
+        try {
+            var shader = pipeline.getVertexShader();
+            if (shader == null) {
+                return "";
+            }
+            String path = shader.getPath();
+            int dot = path.lastIndexOf('.');
+            return dot > 0 ? path.substring(0, dot) : path;
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** The GUI's orthographic projection, from the game's window and GUI scale. */
+    private static Matrix4f guiProjection() {
+        var window = Minecraft.getInstance().getWindow();
+        float scale = Math.max(1f, window.getGuiScale());
+        float width = window.getWidth() / scale;
+        float height = window.getHeight() / scale;
+        // The game's own numbers: CachedOrthoProjectionMatrixBuffer("gui", 1000, 11000,
+        // invertY = true) over the window's pixels divided by the GUI scale.
+        return new Matrix4f().setOrtho(0f, width, height, 0f, GUI_Z_NEAR, GUI_Z_FAR);
+    }
+
+    /**
+     * Builds (or reuses) the pipeline for one batch: the program's shaders, the batch's
+     * own vertex format, and the blend equation the game's pipeline declares.
+     */
+    private SdlGpuGraphicsPipeline pipeline(Program program, int colourFormat,
+                                            GuiCapture.Batch batch) throws Throwable {
+        SdlGpuGraphicsPipeline.BlendState blend = blend(batch.pipeline());
+        PipelineKey key = new PipelineKey(colourFormat, program.name, blend,
+                batch.layout().describe());
+        SdlGpuGraphicsPipeline existing = pipelines.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        SdlGpuGraphicsPipeline created = device.createGraphicsPipeline(
+                SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, colourFormat, depthFormat,
+                batch.layout().toVertexInput(program.compiled[0].reflection().inputs()),
+                program.vs, program.fs, SDL_GPU_CULLMODE_NONE, blend,
+                /* depthWrite= */ false, /* depthTest= */ false);
+        pipelines.put(key, created);
+        return created;
+    }
+
+    /**
+     * The SDL blend equation for the game's own {@code BlendFunction}, or {@code null}
+     * when the pipeline does not blend.
+     *
+     * <p>Mapped factor by factor rather than by matching known functions: the HUD alone
+     * uses four, and the next screen will use ones this has never seen.
+     */
+    private SdlGpuGraphicsPipeline.BlendState blend(RenderPipeline pipeline) {
+        try {
+            Optional<BlendFunction> function = pipeline.getBlendFunction();
+            if (function.isEmpty()) {
+                return null;
+            }
+            BlendFunction blend = function.get();
+            return SdlGpuGraphicsPipeline.BlendState.of(factor(blend.sourceColor().name()),
+                    factor(blend.destColor().name()),
+                    factor(blend.sourceAlpha().name()),
+                    factor(blend.destAlpha().name()));
+        } catch (Throwable t) {
+            warnOnce(pipeline.hashCode(), "blend state: " + t);
+            return null;
+        }
+    }
+
+    /** {@code SourceFactor}/{@code DestFactor} to {@code SDL_GPUBlendFactor}, by name. */
+    private static int factor(String name) {
+        return switch (name) {
+            case "ZERO" -> SDL_GPU_BLENDFACTOR_ZERO;
+            case "ONE" -> SDL_GPU_BLENDFACTOR_ONE;
+            case "SRC_COLOR" -> SDL_GPU_BLENDFACTOR_SRC_COLOR;
+            case "ONE_MINUS_SRC_COLOR" -> SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR;
+            case "DST_COLOR" -> SDL_GPU_BLENDFACTOR_DST_COLOR;
+            case "ONE_MINUS_DST_COLOR" -> SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR;
+            case "SRC_ALPHA" -> SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+            case "ONE_MINUS_SRC_ALPHA" -> SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+            case "DST_ALPHA" -> SDL_GPU_BLENDFACTOR_DST_ALPHA;
+            case "ONE_MINUS_DST_ALPHA" -> SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA;
+            case "SRC_ALPHA_SATURATE" -> SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE;
+            // Constant blend colours are set per pass with SDL_SetGPUBlendConstants, which
+            // this renderer does not call; drawing with them would be a guess.
+            default -> throw new IllegalStateException("no SDL blend factor for " + name);
+        };
+    }
+
+    /**
+     * Pushes a program's uniform blocks — once per distinct block layout per frame.
+     *
+     * <p>Both of the HUD's programs declare the same two blocks in the same slots with the
+     * same values, so the second program's push would be a duplicate. Pushes are counted
+     * per (stage, slot) per command buffer and only four take effect, so the duplicate is
+     * skipped and the count is reported; a program with a different layout pushes its own.
+     */
+    private void pushUniforms(SdlGpuCommandBuffer cmdbuf, Program program, Matrix4f projection)
+            throws Throwable {
+        StringBuilder signature = new StringBuilder(program.name).append(':');
+        for (int stage = 0; stage < 2; stage++) {
+            signature.append(stage == 0 ? 'v' : 'f');
+            signature.append(program.compiled[stage].uniformBlocks());
+        }
+        String layout = signature.toString();
+        if (layout.equals(pushedLayout)) {
+            skippedPushes++;
+            return;
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            for (int stage = 0; stage < 2; stage++) {
+                List<String> blocks = program.compiled[stage].uniformBlocks();
+                for (int slot = 0; slot < blocks.size(); slot++) {
+                    MemorySegment data = blockData(arena, blocks.get(slot), projection);
+                    if (stage == 0) {
+                        cmdbuf.pushVertexUniformData(slot, data, (int) data.byteSize());
+                    } else {
+                        cmdbuf.pushFragmentUniformData(slot, data, (int) data.byteSize());
+                    }
+                    pushes++;
+                    // The frame's push budget is shared with the world pass, which runs in
+                    // the same command buffer: count into the same place it does.
+                    WholeViewScene.countPush(stage, slot);
+                }
+            }
+        }
+        pushedLayout = layout;
+    }
+
+    /**
+     * The GUI's uniform data, by block name.
+     *
+     * <p>Only the three blocks the HUD's programs declare are known; anything else is an
+     * error rather than a silently wrong matrix.
+     */
+    private static MemorySegment blockData(Arena arena, String block, Matrix4f projection) {
+        switch (block) {
+            case "Projection" -> {
+                MemorySegment data = arena.allocate(64);
+                float[] matrix = new float[16];
+                projection.get(matrix);
+                for (int i = 0; i < 16; i++) {
+                    data.set(ValueLayout.JAVA_FLOAT, i * 4L, matrix[i]);
+                }
+                return data;
+            }
+            case "DynamicTransforms" -> {
+                MemorySegment data = arena.allocate(160);
+                float[] modelView = new float[16];
+                new Matrix4f().translate(0f, 0f, GUI_Z).get(modelView);
+                writeMatrix(data, 0, modelView);
+                data.set(ValueLayout.JAVA_FLOAT, 64, 1f);    // ColorModulator
+                data.set(ValueLayout.JAVA_FLOAT, 68, 1f);
+                data.set(ValueLayout.JAVA_FLOAT, 72, 1f);
+                data.set(ValueLayout.JAVA_FLOAT, 76, 1f);
+                writeMatrix(data, 96, WholeViewScene.IDENTITY);   // TextureMat
+                return data;
+            }
+            case "Fog" -> {
+                // FogMode.NONE: the empty block. apply_fog mixes by fogValue * FogColor.a,
+                // so alpha 0 turns it off and the screen-space distances never matter.
+                MemorySegment data = arena.allocate(64);
+                for (int i = 0; i < 4; i++) {
+                    data.set(ValueLayout.JAVA_FLOAT, i * 4L, 0f);
+                }
+                for (int i = 4; i < 10; i++) {
+                    data.set(ValueLayout.JAVA_FLOAT, i * 4L, Float.MAX_VALUE);
+                }
+                return data;
+            }
+            default -> throw new IllegalStateException("no GUI uniform data for block " + block);
+        }
+    }
+
+    /**
+     * Writes a column-major matrix into a std140 block, which is the order both JOML's
+     * {@code get(float[])} and the shaders use.
+     */
+    private static void writeMatrix(MemorySegment data, long offset, float[] matrix) {
+        for (int i = 0; i < 16; i++) {
+            data.set(ValueLayout.JAVA_FLOAT, offset + i * 4L, matrix[i]);
+        }
+    }
+
+    /** Binds the vertex-stage samplers the compiled program declares, by name. */
+    private void bindVertexSamplers(SdlGpuRenderPass pass, Program program) throws Throwable {
+        List<String> names = program.compiled[0].samplers();
+        if (names.isEmpty()) {
+            return;
+        }
+        SdlGpuRenderPass.TextureSamplerBinding[] bindings =
+                new SdlGpuRenderPass.TextureSamplerBinding[names.size()];
+        for (int slot = 0; slot < names.size(); slot++) {
+            String name = names.get(slot);
+            if (!name.equals("Sampler2")) {
+                throw new IllegalStateException("GUI vertex sampler " + name
+                        + " has no texture in this renderer");
+            }
+            bindings[slot] = new SdlGpuRenderPass.TextureSamplerBinding(lightmap, sampler);
+        }
+        pass.bindVertexSamplers(0, bindings);
+    }
+
+    /**
+     * The SDL texture for a GUI texture, dumping it through the game's own
+     * {@code TextureUtil.writeAsPNG} the first time it is seen.
+     *
+     * <p>The font atlas and the item atlas only exist as GPU textures — the first is
+     * baked from glyphs, the second rendered by {@code GuiRenderer} at the current GUI
+     * scale — so there is no file to read. The dump is asynchronous (it copies on the
+     * GPU and writes from a completion callback), which is why this returns {@code null}
+     * until the PNG appears and the mesh that needed it is skipped and counted.
+     */
+    private SdlGpuTexture texture(GpuTexture source) throws Throwable {
+        if (source == null) {
+            return null;
+        }
+        SdlGpuTexture uploaded = textures.get(source);
+        if (uploaded != null) {
+            return uploaded;
+        }
+        if (failedTextures.contains(source)) {
+            return null;
+        }
+        Path dir = pendingDumps.get(source);
+        if (dir == null) {
+            try {
+                Path created = Files.createTempDirectory("thermite-gui-texture");
+                TextureUtil.writeAsPNG(created, name(source), source, 0,
+                        IntUnaryOperator.identity());
+                pendingDumps.put(source, created);
+            } catch (Throwable t) {
+                // One unreadable texture must not take the frame with it: the meshes that
+                // need it are skipped and counted, and the reason is in the log.
+                failedTextures.add(source);
+                warnOnce(System.identityHashCode(source),
+                        "texture " + name(source) + " cannot be copied out: " + t);
+            }
+            return null;
+        }
+        Optional<Path> png = firstPng(dir);
+        if (png.isEmpty()) {
+            return null;
+        }
+        try (NativeImage image = NativeImage.read(Files.newInputStream(png.get()))) {
+            SdlGpuTexture texture = upload(image, name(source));
+            textures.put(source, texture);
+            pendingDumps.remove(source);
+            log.info("Thermite: GUI texture {} uploaded at {}x{}", name(source),
+                    image.getWidth(), image.getHeight());
+            return texture;
+        }
+    }
+
+    /** A texture's label, or its size when the game did not name it. */
+    private static String name(GpuTexture texture) {
+        String label = texture.getLabel();
+        String size = texture.getWidth(0) + "x" + texture.getHeight(0);
+        if (label == null || label.isBlank()) {
+            return "gui-" + size;
+        }
+        return label.replaceAll("[^A-Za-z0-9._-]", "_") + "-" + size;
+    }
+
+    private SdlGpuTexture upload(NativeImage image, String name) throws Throwable {
+        int width = image.getWidth();
+        int height = image.getHeight();
+        byte[] rgba = new byte[width * height * 4];
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int packed = image.getPixel(x, y);
+                int i = (y * width + x) * 4;
+                rgba[i] = (byte) ((packed >> 16) & 0xFF);
+                rgba[i + 1] = (byte) ((packed >> 8) & 0xFF);
+                rgba[i + 2] = (byte) (packed & 0xFF);
+                rgba[i + 3] = (byte) ((packed >>> 24) & 0xFF);
+            }
+        }
+        SdlGpuTexture texture = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
+                SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                width, height, 1, 1, SDL_GPU_SAMPLECOUNT_1);
+        try {
+            SdlGpuUpload.rgba8Texture(device, texture, rgba, width, height, name);
+        } catch (Throwable t) {
+            texture.close();
+            throw t;
+        }
+        return texture;
+    }
+
+    private static Optional<Path> firstPng(Path dir) throws Throwable {
+        try (Stream<Path> files = Files.list(dir)) {
+            return files
+                    .filter(path -> path.getFileName().toString().endsWith(".png"))
+                    .filter(path -> {
+                        try {
+                            return Files.size(path) > 0;
+                        } catch (java.io.IOException e) {
+                            return false;
+                        }
+                    })
+                    .min(Comparator.comparing(Path::toString));
+        }
+    }
+
+    private void warnOnce(int key, String why) {
+        long now = System.nanoTime();
+        Long last = warnedAbout.get(key);
+        if (last != null && now - last < 10_000_000_000L) {
+            return;
+        }
+        warnedAbout.put(key, now);
+        log.warn("Thermite: GUI draw skipped — {}", why);
+    }
+
+    /** One line for the progress report: what the HUD cost this frame. */
+    String describe() {
+        return String.format("%d/%d meshes, %d vertices, %d draws, %d textures, %d without a "
+                        + "program, %d without a pipeline, %d without a texture, %d frames "
+                        + "drawn, %d coalesced, pushes %d (+%d matching layouts)",
+                lastDrawn, lastCaptured, lastVertices, lastDrawn, textures.size(),
+                lastSkippedProgram, lastSkippedPipeline, lastSkippedTexture, drawnFrames,
+                GuiCapture.coalesced(), pushes, skippedPushes);
+    }
+
+    @Override
+    public void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        for (SdlGpuGraphicsPipeline pipeline : pipelines.values()) {
+            pipeline.close();
+        }
+        pipelines.clear();
+        for (Program program : programs.values()) {
+            program.close();
+        }
+        programs.clear();
+        for (SdlGpuTexture texture : textures.values()) {
+            texture.close();
+        }
+        textures.clear();
+    }
+}

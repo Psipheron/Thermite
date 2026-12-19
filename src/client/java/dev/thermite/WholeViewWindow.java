@@ -160,6 +160,7 @@ final class WholeViewWindow {
     private WeatherLayer weather;
     private EntityLayer entities;
     private LightmapLayer lightmapLayer;
+    private GuiLayer gui;
     private SolidFill sky;
     private SdlGpuSampler sampler;
     private SdlGpuTexture atlasTexture;
@@ -168,6 +169,17 @@ final class WholeViewWindow {
     private WholeViewScene scene;
     private WholeViewScene.Buffers buffers;
     private long lastBuildNanos;
+
+    /**
+     * The reference frame twice — with and without the GUI — kept until the game's own
+     * frame has been written, so the two can be compared against the same picture.
+     */
+    private byte[] referenceWithGui;
+    private byte[] referenceWithoutGui;
+    private int referenceWidth;
+    private int referenceHeight;
+    private long referenceTakenMillis;
+    private boolean referenceCompared;
 
     private BlockAtlas.Snapshot atlas;
     private boolean atlasRequested;
@@ -296,6 +308,8 @@ final class WholeViewWindow {
             grabGameFrame();
             return;
         }
+        // Once the game's own frame has been written: is the HUD where vanilla puts it?
+        compareWithGameFrame();
         if (System.nanoTime() - positionedAtNanos < 3_000_000_000L) {
             return;   // the world is still streaming in around the new viewpoint
         }
@@ -410,6 +424,8 @@ final class WholeViewWindow {
                 device.preferredDepthStencilFormat(), lightmap);
         entities = EntityLayer.create(log, device, compiler, swapFormat,
                 device.preferredDepthStencilFormat(), lightmap, atlasTexture);
+        gui = GuiLayer.create(log, device, compiler, sampler, lightmap,
+                device.preferredDepthStencilFormat());
 
         swapchain = new SdlGpuSwapchain(device, window);
         started = true;
@@ -518,6 +534,7 @@ final class WholeViewWindow {
         // in uniform pushes, against the four per slot that take effect.
         WholeViewScene.resetPushes();
         entities.beginFrame();
+        gui.beginFrame();
         // This frame's lightmap first: an earlier pass in the same command buffer, so
         // the world below samples this frame's table rather than the last one's.
         lightmapLayer.render(present.commandBuffer());
@@ -543,6 +560,10 @@ final class WholeViewWindow {
             }
             weather.draw(pass, frame, atlas);
             entities.draw(pass, frame, atlas);
+            // The GUI last, over the whole frame: it is screen-space, so it goes over the
+            // world's viewport rather than inside it, and its pipelines do not test or
+            // write depth.
+            gui.draw(pass, frame, swapFormat, present.width(), present.height());
 
             int[] marker = marker(present.width(), present.height());
             pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
@@ -639,32 +660,16 @@ final class WholeViewWindow {
                     int[] viewport = viewport(target.width(), target.height(), frame);
                     try (Arena arena = Arena.ofConfined()) {
                         MemorySegment pixels = arena.allocate(target.byteSize());
-                        target.renderToRgba(CLEAR, (pass, w, h) -> {
-                            pass.setViewport(viewport[0], viewport[1], viewport[2], viewport[3],
-                                    0f, 1f);
-                            float[] skyColour = frame.skyColour();
-                            if (skyColour != null) {
-                                referenceSky.draw(pass, skyColour[0], skyColour[1], skyColour[2],
-                                        1f);
-                            }
-                            scene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame);
-                            pass.bindVertexSamplers(0, lightmap, sampler);
-                            pass.bindFragmentSamplers(0, atlasTexture, sampler);
-                            for (int layer = 0; layer < scene.layerCount(); layer++) {
-                                if (scene.layerSections(layer) == 0) {
-                                    continue;
-                                }
-                                pass.bindGraphicsPipeline(referencePipelines.handle(layer));
-                                scene.record(pass, buffers, layer);
-                            }
-                            weather.draw(pass, frame, atlas);
-                            entities.draw(pass, frame, atlas);
-
-                            int[] marker = marker(target.width(), target.height());
-                            pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
-                            referenceSky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
-                        }, pixels);
+                        renderReference(target, referenceSky, referencePipelines, viewport,
+                                frame, target.format(), true, pixels);
                         analyse(pixels, width, height, viewport, frame);
+                        // The same frame without the HUD, kept for the comparison against
+                        // the game's own frame: "the HUD is where vanilla puts it" is only
+                        // a measurement if the version without it is measured too.
+                        MemorySegment without = arena.allocate(target.byteSize());
+                        renderReference(target, referenceSky, referencePipelines, viewport,
+                                frame, target.format(), false, without);
+                        keepReference(copy(pixels), copy(without), width, height);
                     }
                 } finally {
                     if (ownPipelines) {
@@ -677,6 +682,62 @@ final class WholeViewWindow {
             log.warn("Thermite: SDL window view — reference frame failed ({})", t.toString());
             log.warn("Thermite: SDL window view — reference frame stack trace:", t);
         }
+    }
+
+    /**
+     * Renders the reference frame — the twin of what the window presented — into the
+     * offscreen target, with or without the GUI.
+     *
+     * <p>The variant without the GUI is what makes the HUD check a measurement: both
+     * images come from the same frame, the same tick and the same code path, and differ
+     * only in whether the GUI is drawn.
+     */
+    private void renderReference(SdlGpuOffscreenTarget target, SolidFill referenceSky,
+                                 TerrainPipelines referencePipelines, int[] viewport,
+                                 FrameState.Frame frame, int colourFormat, boolean withGui,
+                                 MemorySegment pixels) throws Throwable {
+        target.renderToRgba(CLEAR, (pass, w, h) -> {
+            pass.setViewport(viewport[0], viewport[1], viewport[2], viewport[3], 0f, 1f);
+            float[] skyColour = frame.skyColour();
+            if (skyColour != null) {
+                referenceSky.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f);
+            }
+            scene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame);
+            pass.bindVertexSamplers(0, lightmap, sampler);
+            pass.bindFragmentSamplers(0, atlasTexture, sampler);
+            for (int layer = 0; layer < scene.layerCount(); layer++) {
+                if (scene.layerSections(layer) == 0) {
+                    continue;
+                }
+                pass.bindGraphicsPipeline(referencePipelines.handle(layer));
+                scene.record(pass, buffers, layer);
+            }
+            weather.draw(pass, frame, atlas);
+            entities.draw(pass, frame, atlas);
+            if (withGui) {
+                gui.draw(pass, frame, colourFormat, w, h);
+            }
+
+            int[] marker = marker(w, h);
+            pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
+            referenceSky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
+        }, pixels);
+    }
+
+    /** A tight copy of an RGBA image, so it outlives the arena that held it. */
+    private static byte[] copy(MemorySegment pixels) {
+        return pixels.reinterpret(Long.MAX_VALUE).asSlice(0, pixels.byteSize()).toArray(
+                ValueLayout.JAVA_BYTE);
+    }
+
+    /** Keeps the two reference images for the comparison against the game's frame. */
+    private void keepReference(byte[] withGui, byte[] withoutGui, int width, int height) {
+        referenceWithGui = withGui;
+        referenceWithoutGui = withoutGui;
+        referenceWidth = width;
+        referenceHeight = height;
+        referenceTakenMillis = System.currentTimeMillis();
+        referenceCompared = false;
     }
 
     private void analyse(MemorySegment pixels, int width, int height, int[] viewport,
@@ -737,6 +798,91 @@ final class WholeViewWindow {
         }
     }
 
+    /**
+     * Compares the two reference frames against the game's own frame, region by region,
+     * once that frame has been written.
+     *
+     * <p>The regions are the parts of the HUD whose position is vanilla's own arithmetic:
+     * the hotbar is {@code 182x22} GUI units at the bottom centre, the crosshair is
+     * {@code 16x16} at the centre. "The HUD is drawn" and "the HUD is drawn where vanilla
+     * puts it" are different claims, so the metric is the fraction of pixels in those
+     * regions that agree with the game's frame to within 24 levels per channel — computed
+     * for the reference frame with the GUI and for the same frame without it.
+     */
+    private void compareWithGameFrame() {
+        if (referenceCompared || referenceWithGui == null) {
+            return;
+        }
+        File file = new File(Minecraft.getInstance().gameDirectory, "thermite-gl-frame.png");
+        if (!file.isFile() || file.lastModified() < referenceTakenMillis) {
+            return;   // not written yet
+        }
+        try (NativeImage image = NativeImage.read(new java.io.FileInputStream(file))) {
+            int width = Math.min(referenceWidth, image.getWidth());
+            int height = Math.min(referenceHeight, image.getHeight());
+            int[] game = new int[width * height];
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) {
+                    game[y * width + x] = image.getPixel(x, y);
+                }
+            }
+            var window = Minecraft.getInstance().getWindow();
+            int scale = Math.max(1, window.getGuiScale());
+            Region[] regions = {
+                    new Region("hotbar", (width - 182 * scale) / 2, height - 22 * scale,
+                            182 * scale, 22 * scale),
+                    new Region("crosshair", width / 2 - 8 * scale, height / 2 - 8 * scale,
+                            16 * scale, 16 * scale),
+                    new Region("whole frame", 0, 0, width, height)};
+            for (Region region : regions) {
+                String with = agreement(referenceWithGui, width, height, game, region);
+                String without = agreement(referenceWithoutGui, width, height, game, region);
+                log.info("Thermite: SDL window view — {} [{}, {}, {}, {}] (GUI scale {}): {} of "
+                                + "pixels within 24 levels of the game's own frame with the GUI, "
+                                + "{} without it", region.name(), region.x(), region.y(),
+                        region.width(), region.height(), scale, with, without);
+            }
+            referenceCompared = true;
+        } catch (Throwable t) {
+            log.warn("Thermite: SDL window view — comparing with the game's frame failed ({})",
+                    t.toString());
+        }
+    }
+
+    /** A named rectangle of the frame, in pixels. */
+    private record Region(String name, int x, int y, int width, int height) {}
+
+    /** Fraction of a region's pixels within 24 levels per channel of the game's frame. */
+    private static String agreement(byte[] pixels, int width, int height, int[] game,
+                                    Region region) {
+        if (pixels == null) {
+            return "no frame";
+        }
+        int close = 0;
+        int total = 0;
+        int y0 = region.y();
+        int x0 = region.x();
+        int regionHeight = region.height();
+        int regionWidth = region.width();
+        for (int y = Math.max(0, y0); y < Math.min(height, y0 + regionHeight); y++) {
+            for (int x = Math.max(0, x0); x < Math.min(width, x0 + regionWidth); x++) {
+                int at = (y * width + x) * 4;
+                int r = pixels[at] & 0xFF;
+                int g = pixels[at + 1] & 0xFF;
+                int b = pixels[at + 2] & 0xFF;
+                int packed = game[y * width + x];
+                int gr = (packed >> 16) & 0xFF;
+                int gg = (packed >> 8) & 0xFF;
+                int gb = packed & 0xFF;
+                total++;
+                if (Math.abs(r - gr) <= 24 && Math.abs(g - gg) <= 24 && Math.abs(b - gb) <= 24) {
+                    close++;
+                }
+            }
+        }
+        return total == 0 ? "empty" : String.format("%.1f%%", 100.0 * close / total);
+    }
+
     private static void writePng(MemorySegment pixels, int width, int height, File file) {
         NativeImage image = new NativeImage(NativeImage.Format.RGBA, width, height, false);
         try {
@@ -768,17 +914,24 @@ final class WholeViewWindow {
                         + "visible, {} drawn ({}; {} near plane, {} with no mesh), {} vertices, "
                         + "{} stored meshes ({} KiB), weather {} frames ({} vertices last), "
                         + "entities {}/{} batches ({} vertices last), {} without a texture, "
-                        + "{} stale, lightmap {}, fog {}, pushes {}, "
-                        + "swapchain {}x{}, {} fps, {} ms per frame",
+                        + "{} stale, lightmap {}, fog {}, GUI {}, pushes {}, "
+                        + "heap {} MiB, swapchain {}x{}, {} fps, {} ms per frame",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
                         - scene.nearPlane()), scene.vertexCount(), SectionMeshCapture.held(),
                 SectionMeshCapture.heldBytes() / 1024, weather.drawnFrames(),
                 weather.lastVertices(), entities.lastBatches(), entities.lastCaptured(),
                 entities.lastVertices(), entities.lastSkippedTexture(), EntityCapture.stale(),
-                lightmapLayer.describe(), fogDescription(frame), WholeViewScene.pushCounts(),
+                lightmapLayer.describe(), fogDescription(frame), gui.describe(),
+                WholeViewScene.pushCounts(), heapMiB(),
                 swapchain.width(), swapchain.height(),
                 Math.round(fps), Math.round(1000.0 / Math.max(1.0, fps)));
+    }
+
+    /** Heap in use, so a leak shows up in the progress line rather than as an OOM. */
+    private static long heapMiB() {
+        Runtime runtime = Runtime.getRuntime();
+        return (runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024);
     }
 
     /**
@@ -808,6 +961,7 @@ final class WholeViewWindow {
         closeQuietly(weather);
         closeQuietly(entities);
         closeQuietly(lightmapLayer);
+        closeQuietly(gui);
         closeQuietly(pipelines);
         closeQuietly(sky);
         closeQuietly(vs);

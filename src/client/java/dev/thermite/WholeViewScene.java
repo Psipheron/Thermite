@@ -330,9 +330,7 @@ final class WholeViewScene {
                     } else {
                         cmdbuf.pushFragmentUniformData(slot, data, (int) data.byteSize());
                     }
-                    if (slot < PUSHES[stage].length) {
-                        PUSHES[stage][slot]++;
-                    }
+                    countPush(stage, slot);
                 }
             }
         }
@@ -379,6 +377,16 @@ final class WholeViewScene {
      * line; {@link #resetPushes()} starts a frame.
      */
     private static final int[][] PUSHES = new int[2][8];
+
+    /**
+     * Counts a push into this frame's command buffer from any pass, so the reported
+     * totals are the frame's real push budget rather than one pass's share of it.
+     */
+    static void countPush(int stage, int slot) {
+        if (stage >= 0 && stage < PUSHES.length && slot < PUSHES[stage].length) {
+            PUSHES[stage][slot]++;
+        }
+    }
 
     /** Zeroes the push counters; called once per frame before anything is drawn. */
     static void resetPushes() {

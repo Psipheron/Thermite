@@ -618,6 +618,28 @@ public final class SdlGpuDevice implements AutoCloseable {
     }
 
     /**
+     * As above, with an explicit blend equation — {@code null} to blend nothing. The
+     * GUI needs four different equations from one shader pair, so the caller passes the
+     * one vanilla's pipeline declares rather than a boolean.
+     */
+    public SdlGpuGraphicsPipeline createGraphicsPipeline(int primitiveType,
+                                                         int colorFormat,
+                                                         int depthStencilFormat,
+                                                         SdlGpuGraphicsPipeline.VertexInputDescription vertexInput,
+                                                         SdlGpuShader vertexShader,
+                                                         SdlGpuShader fragmentShader,
+                                                         int cullMode,
+                                                         SdlGpuGraphicsPipeline.BlendState blend,
+                                                         boolean depthWrite,
+                                                         boolean depthTest) throws Throwable {
+        if (closed) {
+            throw new IllegalStateException("device is closed");
+        }
+        return SdlGpuGraphicsPipeline.create(this, primitiveType, colorFormat, depthStencilFormat,
+                vertexInput, vertexShader, fragmentShader, cullMode, blend, depthWrite, depthTest);
+    }
+
+    /**
      * Creates a GPU buffer of the given usage flag combination and size in
      * bytes. The usage flags are a bitmask of {@link SdlNative#SDL_GPU_BUFFERUSAGE_*}
      * values ({@code VERTEX} for vertex attribute data,

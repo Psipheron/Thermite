@@ -47,6 +47,15 @@ public final class EntityCapture {
     /** Older than this and the game is no longer drawing entities at all. */
     private static final long STALE_NANOS = 1_500_000_000L;
 
+    /**
+     * A bound on the queue for the case where nobody takes it: if the renderer that
+     * drains this has stopped — a failed pass, a closed window — the game keeps calling
+     * {@code RenderType.draw} and this list would otherwise grow until the heap is gone.
+     * That is not hypothetical: a format-string bug in the GUI pass stopped the renderer
+     * and the client ran out of memory a minute later.
+     */
+    private static final int MAX_PENDING = 512;
+
     /** Every {@code minecraft:textures/….png} a render setup names. */
     private static final Pattern TEXTURE =
             Pattern.compile("(minecraft:textures/[A-Za-z0-9_./-]+\\.png)");
@@ -162,6 +171,9 @@ public final class EntityCapture {
                                 + "vertexFormat {}", name, texture,
                         mesh.drawState().vertexCount(), mesh.drawState().indexCount(),
                         mesh.drawState().format());
+            }
+            if (PENDING.size() >= MAX_PENDING) {
+                PENDING.clear();
             }
             PENDING.add(new Batch(vertices, mesh.drawState().vertexCount(), indices, indices32,
                     mesh.drawState().indexCount(), modelView, name, texture,

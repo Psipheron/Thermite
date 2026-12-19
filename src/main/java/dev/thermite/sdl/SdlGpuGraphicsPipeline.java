@@ -247,6 +247,56 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
                                          boolean blend,
                                          boolean depthWrite,
                                          boolean depthTest) throws Throwable {
+        return create(device, primitiveType, colorFormat, depthStencilFormat, vertexInput,
+                vertexShader, fragmentShader, cullMode, blend ? BlendState.ALPHA : null,
+                depthWrite, depthTest);
+    }
+
+    /**
+     * One blend equation: separate source and destination factors for colour and for
+     * alpha, each combined with an additive op.
+     *
+     * <p>This exists because "blend" is not one state. Vanilla's render pipelines carry
+     * a {@code BlendFunction}, and the GUI alone uses four of them: premultiplied alpha
+     * for item icons ({@code ONE / ONE_MINUS_SRC_ALPHA}), plain alpha for text and
+     * blits, a darkening multiply for the vignette ({@code ZERO / ONE_MINUS_SRC_COLOR})
+     * and an inversion for the crosshair ({@code ONE_MINUS_DST_COLOR /
+     * ONE_MINUS_SRC_COLOR}). SDL_GPU names all of those factors, so each is a pipeline
+     * object rather than new code.
+     */
+    public record BlendState(int srcColorFactor, int dstColorFactor, int colorOp,
+                             int srcAlphaFactor, int dstAlphaFactor, int alphaOp) {
+
+        /** The factors vanilla's {@code TRANSLUCENT} blend function uses. */
+        public static final BlendState ALPHA = of(SdlNative.SDL_GPU_BLENDFACTOR_SRC_ALPHA,
+                SdlNative.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                SdlNative.SDL_GPU_BLENDFACTOR_ONE,
+                SdlNative.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA);
+
+        /** Colour and alpha factors with {@code ADD} for both ops. */
+        public static BlendState of(int srcColorFactor, int dstColorFactor,
+                                    int srcAlphaFactor, int dstAlphaFactor) {
+            return new BlendState(srcColorFactor, dstColorFactor, SdlNative.SDL_GPU_BLENDOP_ADD,
+                    srcAlphaFactor, dstAlphaFactor, SdlNative.SDL_GPU_BLENDOP_ADD);
+        }
+    }
+
+    /**
+     * As above, with an explicit blend equation — {@code null} to blend nothing.
+     *
+     * <p>The write mask stays {@code RGBA}; the factors are the only thing that varies.
+     */
+    static SdlGpuGraphicsPipeline create(SdlGpuDevice device,
+                                         int primitiveType,
+                                         int colorFormat,
+                                         int depthStencilFormat,
+                                         VertexInputDescription vertexInput,
+                                         SdlGpuShader vertexShader,
+                                         SdlGpuShader fragmentShader,
+                                         int cullMode,
+                                         BlendState blend,
+                                         boolean depthWrite,
+                                         boolean depthTest) throws Throwable {
         if (device == null) throw new NullPointerException("device");
         if (vertexShader == null) throw new NullPointerException("vertexShader");
         if (fragmentShader == null) throw new NullPointerException("fragmentShader");
@@ -302,16 +352,20 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
             // Blend state — overwrite (no blend). We still write a valid
             // ONE/ZERO/ADD combination so a future change flipping
             // enable_blend doesn't crash validation.
-            colorDesc.set(ValueLayout.JAVA_INT, 4, blend ? SDL_GPU_BLENDFACTOR_SRC_ALPHA
-                    : SDL_GPU_BLENDFACTOR_ONE);                                 // src_color_blendfactor
-            colorDesc.set(ValueLayout.JAVA_INT, 8, blend ? SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
-                    : SDL_GPU_BLENDFACTOR_ZERO);                                // dst_color_blendfactor
-            colorDesc.set(ValueLayout.JAVA_INT, 12, SDL_GPU_BLENDOP_ADD);       // color_blend_op
-            colorDesc.set(ValueLayout.JAVA_INT, 16, SDL_GPU_BLENDFACTOR_ONE);   // src_alpha_blendfactor
-            colorDesc.set(ValueLayout.JAVA_INT, 20, SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA);
-            colorDesc.set(ValueLayout.JAVA_INT, 24, SDL_GPU_BLENDOP_ADD);       // alpha_blend_op
+            // The equation is the caller's; with no blend requested the state is still
+            // written as a valid ONE/ZERO/ADD so a later change flipping enable_blend
+            // cannot pick up garbage.
+            BlendState state = blend == null ? BlendState.of(SDL_GPU_BLENDFACTOR_ONE,
+                    SDL_GPU_BLENDFACTOR_ZERO, SDL_GPU_BLENDFACTOR_ONE,
+                    SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA) : blend;
+            colorDesc.set(ValueLayout.JAVA_INT, 4, state.srcColorFactor());    // src_color_blendfactor
+            colorDesc.set(ValueLayout.JAVA_INT, 8, state.dstColorFactor());    // dst_color_blendfactor
+            colorDesc.set(ValueLayout.JAVA_INT, 12, state.colorOp());          // color_blend_op
+            colorDesc.set(ValueLayout.JAVA_INT, 16, state.srcAlphaFactor());   // src_alpha_blendfactor
+            colorDesc.set(ValueLayout.JAVA_INT, 20, state.dstAlphaFactor());   // dst_alpha_blendfactor
+            colorDesc.set(ValueLayout.JAVA_INT, 24, state.alphaOp());          // alpha_blend_op
             colorDesc.set(ValueLayout.JAVA_BYTE, 28, (byte) 0xF);               // color_write_mask: R|G|B|A
-            colorDesc.set(ValueLayout.JAVA_BOOLEAN, 29, blend);                 // enable_blend
+            colorDesc.set(ValueLayout.JAVA_BOOLEAN, 29, blend != null);        // enable_blend
             colorDesc.set(ValueLayout.JAVA_BOOLEAN, 30, false);                 // enable_color_write_mask
 
             // ── SDL_GPUVertexInputState at offset 16 (32 bytes) ────────

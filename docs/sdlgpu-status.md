@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including twenty-eight conclusions that were wrong and are
+than re-deriving it — including thirty conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1156,6 +1156,94 @@ no overlap. Both hooks are separate code paths into separate classes, so a `reco
 that also served non-GUI draws, or a GUI element that still went through
 `RenderType.draw`, would show up as an overlap in exactly that pair of lists.
 
+**26. The HUD draws: five pipelines, 84 vertices, the game's own textures, where vanilla
+puts them.** Claim 25 counted the GUI without drawing any of it. This draws exactly that
+count: `GuiCapture` copies each mesh the game builds and `GuiLayer` replays it in one pass
+over the whole frame.
+
+*How the geometry gets here.* `GuiRenderer.recordMesh` is the funnel; `GuiRendererMixin`
+arms `GuiCapture` at its head (pipeline, texture setup and scissor in hand) and
+`BufferBuilderMixin` copies the mesh at the return of `BufferBuilder.build()`, which
+`recordMesh` calls immediately. The vertices are copied exactly as the game packed them.
+
+*One program per shader pair, one pipeline per blend equation.* Three of the HUD's five
+pipelines share `core/position_tex_color` and the same 24-byte format and differ only in
+blend, so the shader pair is compiled once and each pipeline is built from the game's own
+`BlendFunction`, factor by factor:
+
+```
+GUI program core/position_tex_color ready — blocks vertex=[DynamicTransforms, Projection]
+    fragment=[DynamicTransforms], samplers vertex=[] fragment=[Sampler0]
+GUI program core/rendertype_text ready — blocks vertex=[DynamicTransforms, Projection]
+    fragment=[Fog, DynamicTransforms], samplers vertex=[Sampler2] fragment=[Sampler0]
+GUI draw order — [pipeline/vignette, pipeline/crosshair, pipeline/gui_textured,
+                  pipeline/gui_textured_premultiplied_alpha, pipeline/gui_text]
+```
+
+Text is lit by claim 23's lightmap, fetched by the vertex stage as `Sampler2`;
+`position_tex_color` needs no vertex sampler at all.
+
+*The GUI's own matrices, and no fog.* GUI vertices are screen pixels: vanilla projects
+them with `setOrtho(0, width/guiScale, height/guiScale, 0, 1000, 11000)` — y inverted — and
+translates z by -11000 in `ModelViewMat` (`GuiRenderer`, `CachedOrthoProjectionMatrixBuffer`).
+Both were read from the game and are reproduced with those numbers. The fog is the empty
+block (`FogColor(0,0,0,0)`, every distance `3.4e38`) because `GameRenderer` hands
+`GuiRenderer` `FogMode.NONE`; without it `apply_fog` would fade the HUD towards the sky by
+its distance from the screen origin.
+
+*Textures: the game's own pixels, and two flags it does not set.* The font atlas and the
+item atlas exist only as GPU textures, and the route from another device's texture to this
+one is the game's own dump — `TextureUtil.writeAsPNG`, the same call `TextureAtlas.dumpContents`
+uses for the block atlas (claim 15). Two of the HUD's four textures are created without
+`USAGE_COPY_SRC`, so the copy is refused:
+
+```
+java.lang.IllegalArgumentException: Texture needs USAGE_COPY_SRC to be a source for a copy
+```
+
+The item atlas is created as a colour target and a sample source only (`GuiRenderer`,
+usage `12`), and every `ReloadableTexture` (the vignette) is created with `COPY_DST |
+TEXTURE_BINDING` only. Two `@ModifyArg`s OR in the flag where those textures are created.
+All four then upload from the game's own dump:
+
+```
+GUI texture 710-256x256 uploaded at 256x256
+GUI texture 670-1024x1024 uploaded at 1024x1024
+GUI texture UI_items_atlas-512x512 uploaded at 512x512
+GUI texture 695-256x256 uploaded at 256x256
+```
+
+*The push budget.* The GUI's pushes are counted in the same per-slot counters as the world's,
+because both are in one command buffer, and the pass de-duplicates a push whose block layout
+matches the one before it:
+
+```
+GUI 5/5 meshes, 84 vertices, 5 draws, 4 textures, 0 without a program, 0 without a
+    pipeline, 0 without a texture, 3720 frames drawn, 1 coalesced, pushes 7 (+3 matching
+    layouts), pushes vertex=[4, 4, 1] fragment=[4, 3, 1]
+```
+
+Four is the ceiling claim 18 measured, and the GUI puts three slots exactly at it. The
+de-duplication is what keeps it legal: without it the four `position_tex_color` batches would
+each push `DynamicTransforms` again and the slot would see seven. A third GUI program
+(`core/gui`, for a screen's background) would push past four and needs a different route.
+
+*Where it lands.* The reference frame is rendered twice — with and without the GUI — and both
+are compared against the game's own frame, same tick, same world. The hotbar's rectangle is
+vanilla's own `182x22` GUI units at the bottom centre, the crosshair `16x16` at the centre:
+
+```
+hotbar [490, 872, 728, 88] (GUI scale 4): 96.9% of pixels within 24 levels of the game's
+    own frame with the GUI, 7.0% without it
+crosshair [822, 448, 64, 64]: 95.1% with, 88.9% without
+whole frame [0, 0, 1708, 960]: 88.4% with, 82.4% without
+```
+
+96.9% against 7.0% in the hotbar is the claim: the HUD is drawn, and it is drawn where
+vanilla puts it. The metric can fail for the reason under test — a HUD drawn at the wrong
+scale, the wrong corner or the wrong blend would drop the "with" number towards the "without"
+one — and the two images differ only in the `gui.draw` call, which is why both are measured.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
@@ -1610,6 +1698,31 @@ mesh per pipeline. The rate had been right all along and the frame rate had been
 borrowed from a different run. A quantity per second is only a quantity once the
 denominator is measured in the same run.
 
+**"One presented frame is one GUI frame" was an assumption about two clocks.** The first
+version of the GUI capture took everything recorded since the previous present, on the theory
+that a frame is a frame. The draw-order log said otherwise: one presented frame's list held
+the HUD twenty times over —
+
+```
+GUI draw order — [pipeline/vignette, pipeline/crosshair, pipeline/gui_textured,
+    pipeline/gui_textured_premultiplied_alpha, pipeline/gui_text, pipeline/vignette, ... ]
+```
+
+— because the game records GUI frames at its own rate (measured at ~590 fps in the census
+run) while this renderer presents at 14. Twenty overlapping HUDs are not one HUD: blending
+makes the text heavier and the vignette darker, and the queue is unbounded. The fix is to take
+the boundary from the game: `GuiRenderer.render` is the method a GUI frame lives in, so the
+list is closed at its return and the renderer draws the last complete frame, reporting how
+many frames it coalesced. The same run now says `5/5 meshes ... 1 coalesced`.
+
+**A renderer that has stopped is not a renderer that is not there.** A format-string bug in
+the progress line stopped the window renderer at frame 120; the run continued, and the client
+died of `OutOfMemoryError` a minute later — the entity capture queue was still being filled by
+`RenderType.draw` every frame with nothing draining it. A capture that only bounds its data by
+"the renderer will take it" bounds nothing: both queues now have a hard cap (512 entity
+batches, 256 GUI meshes), and the progress line carries the heap in MiB so the next one is
+visible before it is fatal.
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
@@ -1653,9 +1766,9 @@ realistic shapes, and where each stands now:
 
 ## What is next
 
-Claims 19 to 24 put the world, the sky, fog, the weather, the entities and the
-light they are lit by on screen, and the census said what the rest of the frame
-costs. The order below comes from that measurement, not from the order things are
+Claims 19 to 26 put the world, the sky, fog, the weather, the entities, the light
+they are lit by and the HUD on screen, and the census said what the rest of the
+frame costs. The order below comes from that measurement, not from the order things are
 noticed, and each step has a check that can fail for the reason it is testing.
 
 1. **Per-draw state, without a push per draw — measured, not built.** SDL_GPU
@@ -1678,20 +1791,25 @@ noticed, and each step has a check that can fail for the reason it is testing.
    `FogRenderer.updateBuffer`, and checked against `setupFog`'s arithmetic
    (`403.20 = 448 − clamp(448 / 10, 4, 64)` at 28 chunks). Both frames in the same run
    now agree to a median of 6 levels out of 255 over the world region.
-4. **GUI and 2D — counted (claim 25), not drawn yet.** The funnel is
-   `GuiRenderer.recordMesh`, and the HUD is 5 pipelines, 5 draws, 84 vertices and 4
-   textures a frame — three vertex formats (24, 28 and 16 bytes), five blend states,
-   text lit by the lightmap and the fog disabled with an empty `Fog` block. The
-   expectation above ("one batch, blended, no depth") held for the vertex count and
-   failed for the pipeline count: it is five pipelines, because three of them differ
-   only in blend and two of those are not alpha blending. The next increment is that
-   pipeline set plus one pass, checked against the game's own frame the way the world
-   pass is.
-5. **A buffer per section, not a buffer per frame.** The vertices are world space
-   and never change when the camera moves, so re-packing them every frame is pure
-   waste: it is what makes a 2000-section view cost 39 ms a frame at 26 fps.
-   Upload each section's mesh once into its own vertex and index buffer, keep them
-   in a cache keyed by the capture, and draw with `CameraOffset` alone.
+4. **GUI and 2D — done (claims 25 and 26).** The funnel is
+   `GuiRenderer.recordMesh`; the HUD is 5 pipelines, 5 draws, 84 vertices and 4
+   textures a frame, and they are drawn: 96.9% of the hotbar's pixels within 24 levels
+   of the game's own frame, against 7.0% for the same frame without the GUI. Three
+   vertex formats, five blend equations, text lit by the lightmap, the fog off. What is
+   *not* drawn is a screen's `core/gui` background (`Position, Color`, 16 bytes, no
+   textures) and the `mojang_logo`: both appear only on a screen, and both would push
+   past the four-push ceiling the current pass already reaches, so they need their own
+   uniform route before they can be added.
+5. **A buffer per section, not a buffer per frame — and the heap that comes with it.**
+   The vertices are world space and never change when the camera moves, so re-packing
+   them every frame is pure waste: it is what makes a 2000-section view cost 39 ms a
+   frame at 26 fps, and it is what keeps the heap near its ceiling — the frame's
+   `byte[]` is ~310 MB of the ~1.5 GiB in use, next to 303 MB of stored section meshes,
+   and a rebuild holds both the old and the new copy at once. Upload each section's mesh
+   once into its own vertex and index buffer, keep them in a cache keyed by the capture,
+   and draw with `CameraOffset` alone. The cheap half of this — dropping the CPU copy
+   after the upload instead of holding it for the frame's lifetime — is worth doing
+   first, because it is one field and a third of the live heap.
 6. **Mip the atlas.** `SDL_GenerateMipmapsForGPUTexture` plus a linear mip filter
    removes the speckle on distant leaves and grass.
 7. **Clouds, the sun and the moon.** `rendertype_clouds` needs its

@@ -999,11 +999,32 @@ public final class SdlNative {
     /** {@code SDL_GPU_BLENDFACTOR_ONE=2}. */
     public static final int SDL_GPU_BLENDFACTOR_ONE = 2;
 
+    /** {@code SDL_GPU_BLENDFACTOR_SRC_COLOR=3}. */
+    public static final int SDL_GPU_BLENDFACTOR_SRC_COLOR = 3;
+
+    /** {@code SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR=4}. */
+    public static final int SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR = 4;
+
+    /** {@code SDL_GPU_BLENDFACTOR_DST_COLOR=5}. */
+    public static final int SDL_GPU_BLENDFACTOR_DST_COLOR = 5;
+
+    /** {@code SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR=6}. */
+    public static final int SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR = 6;
+
     /** {@code SDL_GPU_BLENDFACTOR_SRC_ALPHA=7}. */
     public static final int SDL_GPU_BLENDFACTOR_SRC_ALPHA = 7;
 
     /** {@code SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA=8}. */
     public static final int SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA = 8;
+
+    /** {@code SDL_GPU_BLENDFACTOR_DST_ALPHA=9}. */
+    public static final int SDL_GPU_BLENDFACTOR_DST_ALPHA = 9;
+
+    /** {@code SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA=10}. */
+    public static final int SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA = 10;
+
+    /** {@code SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE=13}. */
+    public static final int SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE = 13;
 
     // Blend ops.
     /** {@code SDL_GPU_BLENDOP_INVALID=0}. */
