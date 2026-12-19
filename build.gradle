@@ -59,6 +59,14 @@ loom {
 				property 'thermite.wholeViewWindow', 'true'
 				property 'thermite.testWorld', 'Thermite Test'
 			}
+			// Opt-in: count every batched draw and its pipeline, for the ordering of
+			// the work that draws what the terrain pass does not.
+			//   ./gradlew runClient -PthermiteRenderTypeCensus \
+			//       --args='--quickPlaySingleplayer "Thermite Test"'
+			if (project.hasProperty('thermiteRenderTypeCensus')) {
+				property 'thermite.renderTypeCensus', 'true'
+				property 'thermite.testWorld', 'Thermite Test'
+			}
 			if (project.hasProperty('thermiteSectionDraw')) {
 				property 'thermite.sectionDraw', 'true'
 				property 'thermite.testWorld', 'Thermite Test'
@@ -91,7 +99,8 @@ tasks.register('prepareTestWorld', Copy) {
 
 tasks.matching { it.name == 'runClient' }.configureEach {
 	if (project.hasProperty('thermiteSectionDraw')
-			|| project.hasProperty('thermiteWholeViewWindow')) {
+			|| project.hasProperty('thermiteWholeViewWindow')
+			|| project.hasProperty('thermiteRenderTypeCensus')) {
 		dependsOn 'prepareTestWorld'
 	}
 }

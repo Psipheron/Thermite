@@ -833,6 +833,48 @@ What this does not do, and what each missing piece is:
   a persistent vertex and index buffer per section — the vertices are world space
   and never change — instead of one buffer rebuilt per frame.
 
+**20. What the rest of the frame draws, measured before any of it is built.**
+Claim 19 draws the world; the HUD, entities, particles, weather and text are drawn
+by other renderers with other shaders. Rather than guess at the order to implement
+them, `RenderType.draw(MeshData)` — the one call every finished batch goes through —
+is counted by `RenderTypeCensus` (`-PthermiteRenderTypeCensus`), together with each
+render type's pipeline, shader pair and vertex format. In the rain, in the
+disposable save, over five seconds:
+
+```
+render type census — 4 render types, 2717 batches/s, 1720018 vertices/s
+  958691/s vertices, 544/s batches — weather
+      [minecraft:pipeline/weather_no_depth_write; minecraft:core/particle -> minecraft:core/particle]
+      VertexFormat[Position, UV0, Color, UV2]
+  728841/s vertices, 1086/s batches — lines
+      [minecraft:pipeline/lines; minecraft:core/rendertype_lines -> minecraft:core/rendertype_lines]
+      VertexFormat[Position, Color, Normal, LineWidth]
+  26097/s vertices, 544/s batches — entity_cutout
+      [minecraft:pipeline/entity_cutout; minecraft:core/entity -> minecraft:core/entity]
+      VertexFormat[Position, Color, UV0, UV1, UV2, Normal]
+  6389/s vertices, 544/s batches — debug_point
+      [minecraft:pipeline/debug_points; minecraft:core/debug_point -> minecraft:core/position_color]
+      VertexFormat[Position, Color, LineWidth]
+```
+
+What that decides:
+
+- **Weather is the biggest single item and the easiest.** It is `core/particle`
+  with `Position, UV0, Color, UV2` — the terrain format without `Normal`, and a
+  shader already in the 34-pair corpus. Rain is one vertex-format entry away.
+- **Entities are next**: `core/entity` with `Position, Color, UV0, UV1, UV2,
+  Normal` (36-byte pitch, with the overlay `UV1` the terrain format does not have),
+  and one `DynamicTransforms` per entity — which is a uniform *per draw*, the thing
+  SDL_GPU's four-pushes-per-slot limit makes impossible. Entities are therefore
+  blocked on uniform buffers with offsets, not on shaders.
+- **`lines` is not what it looks like.** 700k vertices/s across a thousand batches
+  is not the block outline; something in this client draws a lot of lines, and it
+  would be the third-biggest item if it turns out to be visible geometry.
+- **No GUI, no text, no particles.** They are not in this list, so in this version
+  they do not go through `RenderType.draw` — the GUI has its own path through
+  `GuiRenderer`, and the census has to be extended to whatever that is instead of
+  assuming the same funnel.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not

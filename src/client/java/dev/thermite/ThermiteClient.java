@@ -112,6 +112,16 @@ public class ThermiteClient implements ClientModInitializer {
                     WholeViewRenderer.ENABLE_PROPERTY);
         }
 
+        // Opt-in, off by default: counts what every other renderer in the frame
+        // draws — entities, particles, weather, text, the GUI — and with which
+        // shaders, so the work of drawing them can be ordered by evidence.
+        if (RenderTypeCensus.enabled()) {
+            ClientTickEvents.END_CLIENT_TICK.register(client -> RenderTypeCensus.report(LOGGER));
+        } else {
+            LOGGER.debug("Thermite: render type census disabled (pass -D{}=true to run it)",
+                    RenderTypeCensus.ENABLE_PROPERTY);
+        }
+
         // Opt-in, off by default: draws the world with SDL_GPU into a window SDL
         // owns and claims, and presents it through that window's swapchain.
         // This is the first path that needs neither Minecraft's window nor its
