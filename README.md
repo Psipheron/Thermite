@@ -70,10 +70,21 @@ What works today:
   offscreen with Metal, downloads the pixels, and composites them into
   Minecraft's own GL frame as a GUI overlay, then verifies the result by
   grabbing the game's framebuffer and checking the overlay's rectangle.
+- `./gradlew runClient -PthermiteWholeViewWindow` — opt-in, needs the disposable
+  save: draws the whole world — every visible section, all three vanilla layers,
+  sky and fog — into a window SDL creates and claims, and presents it through that
+  window's swapchain. 51 fps at a still view, 20 ms per frame. Verified by
+  rendering the identical scene offscreen and measuring a magenta corner marker,
+  and by writing the game's own frame beside it.
 
-What does not work yet: **rendering the game with SDL_GPU.** The composite
-above is a diagnostic overlay, not a renderer — the game keeps drawing its own
-world with OpenGL and SDL_GPU only draws a cube over it. Vanilla's own shaders do
+The whole world now also renders into a window SDL owns and presents it there —
+claims 17 to 19 in the status doc — but the game still runs its own GL path in
+its own window, and the SDL window is a viewer: no HUD, clouds, sun, entities or
+input. Two windows, one world drawn twice.
+
+What does not work yet: **replacing the game's rendering.** The composite above
+is a diagnostic overlay, and the SDL window is a second view; the game keeps
+drawing its own world with OpenGL, HUD and all, in its own window. Vanilla's own shaders do
 now compile through the pipeline (`runVanillaShaderCensus`), three of them draw
 standalone (`runVanillaProgram`, `runVanillaTexturedProgram`,
 `runVanillaBlockMesh`), and in-game a real chunk-section mesh is drawn with
@@ -205,6 +216,10 @@ tools/build-shadercross.sh               # build SDL_shadercross (once, vendored
 ./gradlew runClient -PthermiteDemoWindow # opt-in: SDL-owned window + pixel readback
 ./gradlew runClient -PthermiteComposite  # opt-in: composite Metal output into the
                                          # game's GL frame (load a world)
+./gradlew runClient -PthermiteWholeViewWindow \
+    --args='--quickPlaySingleplayer "Thermite Test"'
+                                         # opt-in: the world in a window SDL owns
+/usr/bin/python3 tools/window-list.py    # what the window server has on screen
 tools/check-ffi.sh                       # verify struct layouts vs SDL3 headers
 ```
 

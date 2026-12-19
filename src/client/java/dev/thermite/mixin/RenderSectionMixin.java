@@ -33,9 +33,12 @@ abstract class RenderSectionMixin {
                                         CallbackInfoReturnable<CompletableFuture<Void>> cir) {
         SectionRenderDispatcher.RenderSection section =
                 (SectionRenderDispatcher.RenderSection) (Object) this;
-        MeshData solid = meshes.get(ChunkSectionLayer.SOLID);
-        if (solid != null) {
-            SectionMeshCapture.inspect(section.getRenderOrigin(), "SOLID", solid);
+        // Every layer, not just SOLID: the CUTOUT layer is the plants and leaves a
+        // world is mostly seen through, and the first version of the window renderer
+        // read only SOLID and drew a world with no grass in it.
+        for (Map.Entry<ChunkSectionLayer, MeshData> entry : meshes.entrySet()) {
+            SectionMeshCapture.inspect(section.getRenderOrigin(), entry.getKey().name(),
+                    entry.getValue());
         }
     }
 }

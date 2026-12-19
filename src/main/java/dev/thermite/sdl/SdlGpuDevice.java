@@ -579,6 +579,45 @@ public final class SdlGpuDevice implements AutoCloseable {
     }
 
     /**
+     * As above, with blending and depth writes chosen by the caller. The
+     * {@code TRANSLUCENT} terrain layer needs both: alpha blending to show water
+     * behind water, and no depth writes so the water in front does not reject it.
+     */
+    public SdlGpuGraphicsPipeline createGraphicsPipeline(int primitiveType,
+                                                         int colorFormat,
+                                                         int depthStencilFormat,
+                                                         SdlGpuGraphicsPipeline.VertexInputDescription vertexInput,
+                                                         SdlGpuShader vertexShader,
+                                                         SdlGpuShader fragmentShader,
+                                                         int cullMode,
+                                                         boolean blend,
+                                                         boolean depthWrite) throws Throwable {
+        if (closed) {
+            throw new IllegalStateException("device is closed");
+        }
+        return SdlGpuGraphicsPipeline.create(this, primitiveType, colorFormat, depthStencilFormat,
+                vertexInput, vertexShader, fragmentShader, cullMode, blend, depthWrite);
+    }
+
+    /** As above, with the depth test chosen as well. */
+    public SdlGpuGraphicsPipeline createGraphicsPipeline(int primitiveType,
+                                                         int colorFormat,
+                                                         int depthStencilFormat,
+                                                         SdlGpuGraphicsPipeline.VertexInputDescription vertexInput,
+                                                         SdlGpuShader vertexShader,
+                                                         SdlGpuShader fragmentShader,
+                                                         int cullMode,
+                                                         boolean blend,
+                                                         boolean depthWrite,
+                                                         boolean depthTest) throws Throwable {
+        if (closed) {
+            throw new IllegalStateException("device is closed");
+        }
+        return SdlGpuGraphicsPipeline.create(this, primitiveType, colorFormat, depthStencilFormat,
+                vertexInput, vertexShader, fragmentShader, cullMode, blend, depthWrite, depthTest);
+    }
+
+    /**
      * Creates a GPU buffer of the given usage flag combination and size in
      * bytes. The usage flags are a bitmask of {@link SdlNative#SDL_GPU_BUFFERUSAGE_*}
      * values ({@code VERTEX} for vertex attribute data,

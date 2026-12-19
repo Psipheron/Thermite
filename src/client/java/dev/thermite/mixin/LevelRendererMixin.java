@@ -64,7 +64,11 @@ abstract class LevelRendererMixin {
                                        Vector4f fogColour, boolean shouldRenderSky,
                                        CallbackInfo ci) {
         var minecraft = net.minecraft.client.Minecraft.getInstance();
+        // The fog colour is the frame's own: FogRenderer derives it from the sky
+        // colour, and the renderer that has no sky pass of its own clears to it.
+        float[] sky = fogColour == null ? null
+                : new float[] {fogColour.x, fogColour.y, fogColour.z, fogColour.w};
         FrameState.capture(camera, first, second, third,
-                minecraft.getWindow().getWidth(), minecraft.getWindow().getHeight());
+                minecraft.getWindow().getWidth(), minecraft.getWindow().getHeight(), sky);
     }
 }

@@ -4,20 +4,15 @@ import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.platform.Window;
 
-import dev.thermite.sdl.SdlGpuBuffer;
-import dev.thermite.sdl.SdlGpuCommandBuffer;
 import dev.thermite.sdl.SdlGpuDevice;
 import dev.thermite.sdl.SdlGpuGraphicsPipeline;
 import dev.thermite.sdl.SdlGpuOffscreenTarget;
-import dev.thermite.sdl.SdlGpuPixels;
-import dev.thermite.sdl.SdlGpuQuadIndex;
 import dev.thermite.sdl.SdlGpuRenderPass;
 import dev.thermite.sdl.SdlGpuSampler;
 import dev.thermite.sdl.SdlGpuShader;
 import dev.thermite.sdl.SdlGpuShaderCompiler;
 import dev.thermite.sdl.SdlGpuTexture;
 import dev.thermite.sdl.SdlGpuUpload;
-import dev.thermite.sdl.SdlGpuVertexFormat;
 import dev.thermite.sdl.SdlNative;
 import dev.thermite.glsl.GlslPrep;
 import dev.thermite.glsl.MinecraftShaderCorpus;
@@ -35,10 +30,6 @@ import java.io.File;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.util.ArrayList;
-import java.util.List;
 
 import static dev.thermite.sdl.SdlNative.*;
 
@@ -95,15 +86,6 @@ final class WholeViewRenderer {
 
     private static final int MARKER_RGB = 0xFF00FF;
 
-    /** Minecraft's {@code BLOCK} format, the one section meshes are compiled in. */
-    private static final SdlGpuVertexFormat.Layout LAYOUT = SdlGpuVertexFormat.Layout.of(
-            new SdlGpuVertexFormat.Element("Position", SdlGpuVertexFormat.BufferType.FLOAT, 3),
-            new SdlGpuVertexFormat.Element("Color", SdlGpuVertexFormat.BufferType.UBYTE, 4),
-            new SdlGpuVertexFormat.Element("UV0", SdlGpuVertexFormat.BufferType.FLOAT, 2),
-            new SdlGpuVertexFormat.Element("UV2", SdlGpuVertexFormat.BufferType.SHORT, 2),
-            new SdlGpuVertexFormat.Element("Normal", SdlGpuVertexFormat.BufferType.BYTE, 3))
-            .withPadding(1);
-
     private static final Identifier TEXTURE_ID =
             Identifier.fromNamespaceAndPath(ThermiteClient.MOD_ID, "sdl_world");
 
@@ -122,7 +104,8 @@ final class WholeViewRenderer {
     private SdlGpuOffscreenTarget target;
     private SdlGpuShader vs;
     private SdlGpuShader fs;
-    private SdlGpuGraphicsPipeline pipeline;
+    private SdlGpuShader fsCutout;
+    private TerrainPipelines pipelines;
     private SdlGpuShaderCompiler.Compiled[] compiled;
     private SdlGpuTexture atlasTexture;
     private SdlGpuTexture lightmap;
@@ -130,7 +113,6 @@ final class WholeViewRenderer {
     private DynamicTexture texture;
     private MemorySegment imagePixels;
     private int frameByteSize;
-    private SdlGpuVertexFormat.Layout layout;
 
     private boolean capturePending;
     private int[] captureCounts;
@@ -260,11 +242,17 @@ final class WholeViewRenderer {
         compiled = new SdlGpuShaderCompiler.Compiled[] {vsCompiled, fsCompiled};
         vs = compiler.createShader(device, vsCompiled, vsCompiled.uniformBlocks().size());
         fs = compiler.createShader(device, fsCompiled, fsCompiled.uniformBlocks().size());
-        pipeline = device.createGraphicsPipeline(SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-                target.format(), device.preferredDepthStencilFormat(),
-                LAYOUT.toVertexInput(vsCompiled.reflection().inputs()), vs, fs,
-                SDL_GPU_CULLMODE_NONE);
-        layout = LAYOUT;
+        // The CUTOUT layer compiles the same fragment shader with vanilla's
+        // ALPHA_CUTOUT define; see WholeViewWindow.start for why.
+        SdlGpuShaderCompiler.Compiled cutoutCompiled = compiler.compileGlsl("core/terrain.fsh",
+                prepared.fragment(), SdlGpuShaderCompiler.STAGE_FRAGMENT, "main",
+                java.util.Map.of("ALPHA_CUTOUT", "0.1"));
+        fsCutout = compiler.createShader(device, cutoutCompiled,
+                cutoutCompiled.uniformBlocks().size());
+        pipelines = TerrainPipelines.create(device, target.format(),
+                device.preferredDepthStencilFormat(),
+                WholeViewScene.LAYOUT.toVertexInput(vsCompiled.reflection().inputs()), vs, fs,
+                fsCutout);
 
         atlasTexture = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
                 SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
@@ -297,107 +285,35 @@ final class WholeViewRenderer {
     /** Renders the frame and returns its RGBA pixels, or null when nothing is visible. */
     private float[] renderFrame(FrameState.Frame frame, BlockAtlas.Snapshot atlas)
             throws Throwable {
-        List<SectionMeshCapture.Captured> drawn = new ArrayList<>();
-        List<FrameState.Origin> origins = new ArrayList<>();
-        int nearPlane = 0;
-        for (FrameState.Origin origin : frame.visible()) {
-            SectionMeshCapture.Captured mesh = SectionMeshCapture.mesh(origin.x(), origin.y(),
-                    origin.z(), "SOLID");
-            if (mesh == null || mesh.vertexCount() <= 0 || !mesh.mode().equals("QUADS")) {
-                continue;
-            }
-            if (mesh.vertexCount() % 4 != 0) {
-                continue;
-            }
-            if (nearestCornerClipW(origin, frame) < 1f) {
-                nearPlane++;
-            }
-            drawn.add(mesh);
-            origins.add(origin);
-        }
-        lastSections = drawn.size();
-        lastNearPlane = nearPlane;
-        if (drawn.isEmpty()) {
+        WholeViewScene scene = WholeViewScene.build(frame);
+        if (scene == null) {
+            lastSections = 0;
+            lastNearPlane = 0;
             return null;
         }
+        lastSections = scene.sections();
+        lastNearPlane = scene.nearPlane();
 
-        int vertexBytes = 0;
-        int indexCount = 0;
-        for (SectionMeshCapture.Captured mesh : drawn) {
-            vertexBytes += mesh.vertices().length;
-            indexCount += mesh.vertexCount() / 4 * 6;
-        }
-        byte[] vertices = new byte[vertexBytes];
-        short[] indices = new short[indexCount];
-        int[] vertexStart = new int[drawn.size()];
-        int[] firstIndex = new int[drawn.size()];
-        int[] indexLength = new int[drawn.size()];
-        int vertexCursor = 0;
-        int indexCursor = 0;
-        for (int i = 0; i < drawn.size(); i++) {
-            // Origin-baked vertices, so the shader needs one camera offset for the
-            // entire frame rather than a uniform per section (SDL_GPU takes four pushes
-            // per slot).
-            byte[] baked = SectionMeshCapture.baked(drawn.get(i));
-            System.arraycopy(baked, 0, vertices, vertexCursor, baked.length);
-            short[] sectionIndices = SdlGpuQuadIndex.expand(drawn.get(i).vertexCount());
-            System.arraycopy(sectionIndices, 0, indices, indexCursor, sectionIndices.length);
-            vertexStart[i] = vertexCursor / layout.pitch();
-            firstIndex[i] = indexCursor;
-            indexLength[i] = sectionIndices.length;
-            vertexCursor += baked.length;
-            indexCursor += sectionIndices.length;
-        }
-
-        SdlGpuBuffer vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX,
-                vertices.length);
-        SdlGpuBuffer indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX,
-                indices.length * Short.BYTES);
-        try {
-            SdlGpuUpload.bytes(device, vertexBuffer, vertices, "whole view vertices");
-            SdlGpuUpload.shorts(device, indexBuffer, indices, "whole view indices");
-            try (Arena arena = Arena.ofConfined()) {
-                MemorySegment pixels = arena.allocate(frameByteSize);
-                long t0 = System.nanoTime();
-                target.renderToRgba(CLEAR, (pass, width, height) -> {
-                    SdlGpuCommandBuffer cmdbuf = pass.commandBuffer();
-                    try (Arena tmp = Arena.ofConfined()) {
-                        CameraGlobals globals = new CameraGlobals(0, 0, 0,
-                                (float) -frame.cameraX(), (float) -frame.cameraY(),
-                                (float) -frame.cameraZ());
-                        for (int stage = 0; stage < compiled.length; stage++) {
-                            for (int slot = 0; slot < compiled[stage].uniformBlocks().size();
-                                    slot++) {
-                                MemorySegment data = blockData(tmp,
-                                        compiled[stage].uniformBlocks().get(slot), frame,
-                                        globals, atlas);
-                                if (stage == 0) {
-                                    cmdbuf.pushVertexUniformData(slot, data,
-                                            (int) data.byteSize());
-                                } else {
-                                    cmdbuf.pushFragmentUniformData(slot, data,
-                                            (int) data.byteSize());
-                                }
-                            }
-                        }
+        // Buffers are released once the fence has been waited on, so nothing is
+        // still in flight when the command buffer that read them is gone.
+        try (WholeViewScene.Buffers buffers = scene.upload(device);
+             Arena arena = Arena.ofConfined()) {
+            MemorySegment pixels = arena.allocate(frameByteSize);
+            long t0 = System.nanoTime();
+            target.renderToRgba(CLEAR, (pass, width, height) -> {
+                scene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame);
+                pass.bindVertexSamplers(0, lightmap, sampler);
+                pass.bindFragmentSamplers(0, atlasTexture, sampler);
+                for (int layer = 0; layer < scene.layerCount(); layer++) {
+                    if (scene.layerSections(layer) == 0) {
+                        continue;
                     }
-                    pass.bindGraphicsPipeline(pipeline.handle());
-                    pass.bindVertexBuffers(0, vertexBuffer);
-                    pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
-                    pass.bindVertexSamplers(0, lightmap, sampler);
-                    pass.bindFragmentSamplers(0, atlasTexture, sampler);
-                    for (int i = 0; i < drawn.size(); i++) {
-                        pass.drawIndexedPrimitives(indexLength[i], 1, firstIndex[i],
-                                vertexStart[i], 0);
-                    }
-                }, pixels);
-                submitNanos += System.nanoTime() - t0;
-                return toFloats(pixels);
-            }
-        } finally {
-            // renderToRgba waits on the frame's fence, so both buffers are idle here.
-            vertexBuffer.close();
-            indexBuffer.close();
+                    pass.bindGraphicsPipeline(pipelines.handle(layer));
+                    scene.record(pass, buffers, layer);
+                }
+            }, pixels);
+            submitNanos += System.nanoTime() - t0;
+            return toFloats(pixels);
         }
     }
 
@@ -553,9 +469,10 @@ final class WholeViewRenderer {
             texture = null;
             imagePixels = null;
         }
-        closeQuietly(pipeline);
+        closeQuietly(pipelines);
         closeQuietly(vs);
         closeQuietly(fs);
+        closeQuietly(fsCutout);
         closeQuietly(sampler);
         closeQuietly(atlasTexture);
         closeQuietly(lightmap);
@@ -575,76 +492,6 @@ final class WholeViewRenderer {
         }
     }
 
-    /** What {@code Globals} and the rest need: camera at the origin, offset baked in. */
-    private record CameraGlobals(int blockX, int blockY, int blockZ,
-                                 float offsetX, float offsetY, float offsetZ) {}
-
-    private static MemorySegment blockData(Arena arena, String block, FrameState.Frame frame,
-                                           CameraGlobals globals, BlockAtlas.Snapshot atlas) {
-        switch (block) {
-            case "ChunkSection" -> {
-                MemorySegment data = arena.allocate(96);
-                writeMatrix(data, 0, frame.view());
-                data.set(ValueLayout.JAVA_FLOAT, 64, 1f);           // ChunkVisibility
-                data.set(ValueLayout.JAVA_INT, 72, atlas.width());  // TextureSize
-                data.set(ValueLayout.JAVA_INT, 76, atlas.height());
-                data.set(ValueLayout.JAVA_INT, 80, 0);              // ChunkPosition
-                data.set(ValueLayout.JAVA_INT, 84, 0);
-                data.set(ValueLayout.JAVA_INT, 88, 0);
-                return data;
-            }
-            case "Globals" -> {
-                MemorySegment data = arena.allocate(64);
-                data.set(ValueLayout.JAVA_INT, 0, globals.blockX());
-                data.set(ValueLayout.JAVA_INT, 4, globals.blockY());
-                data.set(ValueLayout.JAVA_INT, 8, globals.blockZ());
-                data.set(ValueLayout.JAVA_FLOAT, 16, globals.offsetX());
-                data.set(ValueLayout.JAVA_FLOAT, 20, globals.offsetY());
-                data.set(ValueLayout.JAVA_FLOAT, 24, globals.offsetZ());
-                data.set(ValueLayout.JAVA_FLOAT, 32, frame.windowWidth());
-                data.set(ValueLayout.JAVA_FLOAT, 36, frame.windowHeight());
-                data.set(ValueLayout.JAVA_FLOAT, 40, 1f);   // GlintAlpha
-                data.set(ValueLayout.JAVA_FLOAT, 44, 0f);   // GameTime
-                data.set(ValueLayout.JAVA_INT, 48, 0);      // MenuBlurRadius
-                data.set(ValueLayout.JAVA_INT, 52, 0);      // UseRgss
-                return data;
-            }
-            case "Projection" -> {
-                MemorySegment data = arena.allocate(64);
-                writeMatrix(data, 0, frame.projection());
-                return data;
-            }
-            case "Fog" -> {
-                MemorySegment data = arena.allocate(48);
-                data.set(ValueLayout.JAVA_FLOAT, 0, 0f);    // FogColor alpha 0: no fog
-                data.set(ValueLayout.JAVA_FLOAT, 4, 0f);
-                data.set(ValueLayout.JAVA_FLOAT, 8, 0f);
-                data.set(ValueLayout.JAVA_FLOAT, 12, 0f);
-                return data;
-            }
-            case "DynamicTransforms" -> {
-                MemorySegment data = arena.allocate(160);
-                writeMatrix(data, 0, IDENTITY);
-                data.set(ValueLayout.JAVA_FLOAT, 64, 1f);
-                data.set(ValueLayout.JAVA_FLOAT, 68, 1f);
-                data.set(ValueLayout.JAVA_FLOAT, 72, 1f);
-                data.set(ValueLayout.JAVA_FLOAT, 76, 1f);
-                writeMatrix(data, 96, IDENTITY);
-                return data;
-            }
-            default -> throw new IllegalStateException("no uniform data for block " + block);
-        }
-    }
-
-    private static final float[] IDENTITY = {1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f,
-            0f, 0f, 0f, 1f};
-
-    private static void writeMatrix(MemorySegment dst, long offset, float[] m) {
-        for (int i = 0; i < 16; i++) {
-            dst.set(ValueLayout.JAVA_FLOAT, offset + (long) i * Float.BYTES, m[i]);
-        }
-    }
-
     private static float[] toFloats(MemorySegment pixels) {
         float[] out = new float[WIDTH * HEIGHT * 3];
         for (int i = 0; i < WIDTH * HEIGHT; i++) {
@@ -655,31 +502,4 @@ final class WholeViewRenderer {
         return out;
     }
 
-    private static float nearestCornerClipW(FrameState.Origin origin, FrameState.Frame frame) {
-        float[] viewProjection = multiply(frame.projection(), frame.view());
-        float min = Float.MAX_VALUE;
-        for (int corner = 0; corner < 8; corner++) {
-            float x = (float) (origin.x() + ((corner & 1) == 0 ? 0 : 16) - frame.cameraX());
-            float y = (float) (origin.y() + ((corner & 2) == 0 ? 0 : 16) - frame.cameraY());
-            float z = (float) (origin.z() + ((corner & 4) == 0 ? 0 : 16) - frame.cameraZ());
-            float clipW = viewProjection[3] * x + viewProjection[7] * y
-                    + viewProjection[11] * z + viewProjection[15];
-            min = Math.min(min, clipW);
-        }
-        return min;
-    }
-
-    private static float[] multiply(float[] a, float[] b) {
-        float[] out = new float[16];
-        for (int col = 0; col < 4; col++) {
-            for (int row = 0; row < 4; row++) {
-                float sum = 0;
-                for (int k = 0; k < 4; k++) {
-                    sum += a[k * 4 + row] * b[col * 4 + k];
-                }
-                out[col * 4 + row] = sum;
-            }
-        }
-        return out;
-    }
 }

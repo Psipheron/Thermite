@@ -45,16 +45,19 @@ public final class SectionMeshCapture {
     private static final int MAX_CAPTURED = 40;
 
     /**
-     * Keeps every section's SOLID mesh, keyed by origin and layer, so a whole-view
-     * draw can look up the geometry for each section the game culls in.
+     * Keeps every section's mesh, keyed by origin and layer, so a whole-view draw
+     * can look up the geometry for each section the game culls in.
      *
      * <p>Bounded by bytes rather than by count: a section mesh is tens of kilobytes
      * and a render distance of 8 can hold well over a thousand of them, so a count
      * cap either wastes memory on a small world or silently drops sections in a big
      * one. The oldest entries go first, and sections rebuild often enough that
-     * evicting one only costs a redraw.
+     * evicting one only costs a redraw — but a render distance of 28 chunks holds
+     * hundreds of megabytes of meshes across three layers, and at 96 MiB a moving
+     * camera pushed sections out faster than they were rebuilt, which showed up as
+     * holes in the world ("209 sections with no mesh" in a progress line).
      */
-    private static final long MESH_BUDGET_BYTES = 96L * 1024 * 1024;
+    private static final long MESH_BUDGET_BYTES = 512L * 1024 * 1024;
 
     private record Key(int x, int y, int z, String layer) {}
 
@@ -88,12 +91,10 @@ public final class SectionMeshCapture {
      * section in the view.
      */
     public static byte[] baked(Captured captured) {
-        synchronized (BAKED) {
-            byte[] cached = BAKED.get(captured);
-            if (cached != null) {
-                return cached;
-            }
-        }
+        // No cache: a baked copy is half the size of the mesh it came from, and
+        // keeping one per captured section doubled the store's memory for as long
+        // as the process lived. A renderer that rebuilds only when the view changes
+        // asks for this once per section per rebuild, so the cost is the copy.
         byte[] vertices = captured.vertices().clone();
         int positionOffset = captured.layout().offsets().get(0);
         int stride = captured.layout().pitch() / Float.BYTES;
@@ -105,15 +106,8 @@ public final class SectionMeshCapture {
             floats.put(base + 1, floats.get(base + 1) + captured.originY());
             floats.put(base + 2, floats.get(base + 2) + captured.originZ());
         }
-        synchronized (BAKED) {
-            BAKED.put(captured, vertices);
-        }
         return vertices;
     }
-
-    /** Baked copies, keyed by the capture they came from (identity, not equals). */
-    private static final java.util.Map<Captured, byte[]> BAKED =
-            java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
 
     /** How many sections' meshes are held, and how many bytes they take. */
     public static int held() {
@@ -152,12 +146,18 @@ public final class SectionMeshCapture {
      * builds sections in {@code QUADS} mode and leaves {@code MeshData.indexBuffer}
      * null for the opaque layers — indices are generated at upload time — so the
      * capture reports both cases rather than requiring one.
+     *
+     * <p>Every layer is stored, keyed by layer as well as origin: {@code SOLID} is
+     * the terrain, {@code CUTOUT} is the plants and leaves that alpha-test against
+     * the atlas, and {@code TRANSLUCENT} is water and glass. A renderer that only
+     * read {@code SOLID} drew a world with no grass in it.
      */
     public static void inspect(net.minecraft.core.BlockPos origin, String layer, MeshData mesh) {
-        if (mesh == null || origin == null || !layer.equals("SOLID")) {
+        if (mesh == null || origin == null) {
             return;
         }
-        boolean firstReport = DONE.compareAndSet(false, true);
+        boolean solid = layer.equals("SOLID");
+        boolean firstReport = solid && DONE.compareAndSet(false, true);
         try {
             VertexFormat format = mesh.drawState().format();
             SdlGpuVertexFormat.Layout layout = MinecraftVertexFormats.layout(format);
@@ -170,8 +170,10 @@ public final class SectionMeshCapture {
             store(origin.getX(), origin.getY(), origin.getZ(), layer, captured);
             // The small list is for choosing a sample; it wants distinct positions so
             // one rebuilt section cannot fill it. The store above always keeps the
-            // newest mesh for every position.
-            synchronized (CAPTURED) {
+            // newest mesh for every position. Only SOLID goes in it: the tests that
+            // pick a sample project the mesh's own vertices, and a CUTOUT mesh has
+            // no solid volume to check against.
+            if (solid) synchronized (CAPTURED) {
                 if (CAPTURED.size() < MAX_CAPTURED && !CAPTURED.contains(captured)) {
                     boolean seen = false;
                     for (Captured known : CAPTURED) {

@@ -21,11 +21,18 @@ import org.joml.Vector3f;
  */
 public final class FrameState {
 
-    /** One frame's worth of the state a section draw depends on. */
+    /**
+     * One frame's worth of the state a section draw depends on.
+     *
+     * <p>{@code skyColour} is {@code renderLevel}'s own fog colour, which for the
+     * overworld is the sky colour the frame was rendered under. A renderer with no
+     * sky pass of its own clears to this; it is also the colour the frame's fog
+     * fades geometry towards, so the two agree.
+     */
     public record Frame(float[] view, float[] projection, float[] cullingProjection,
                  double cameraX, double cameraY, double cameraZ,
                  float yaw, float pitch, int windowWidth, int windowHeight,
-                 String identified, java.util.List<Origin> visible) {}
+                 float[] skyColour, String identified, java.util.List<Origin> visible) {}
 
     /** A section's origin in world blocks, which is what {@code ChunkPosition} takes. */
     public record Origin(int x, int y, int z) {}
@@ -51,7 +58,7 @@ public final class FrameState {
      * looking like a cross-check.
      */
     public static void capture(Camera camera, Matrix4f a, Matrix4f b, Matrix4f c,
-                        int windowWidth, int windowHeight) {
+                        int windowWidth, int windowHeight, float[] skyColour) {
         Matrix4f[] args = {a, b, c};
         Matrix4f view = null;
         float[] projection = null;
@@ -101,7 +108,7 @@ public final class FrameState {
         frame = new Frame(view == null ? null : toFloats(view), projection, culling,
                 eye == null ? 0 : eye.x, eye == null ? 0 : eye.y, eye == null ? 0 : eye.z,
                 camera == null ? 0 : camera.yRot(), camera == null ? 0 : camera.xRot(),
-                windowWidth, windowHeight, notes.toString(), visible);
+                windowWidth, windowHeight, skyColour, notes.toString(), visible);
     }
 
     /**
@@ -118,7 +125,7 @@ public final class FrameState {
         frame = new Frame(current.view(), current.projection(), current.cullingProjection(),
                 current.cameraX(), current.cameraY(), current.cameraZ(), current.yaw(),
                 current.pitch(), current.windowWidth(), current.windowHeight(),
-                current.identified(), java.util.List.copyOf(origins));
+                current.skyColour(), current.identified(), java.util.List.copyOf(origins));
     }
 
     /** A rotation: last row {@code 0,0,0,1} and an orthonormal 3x3 block. */

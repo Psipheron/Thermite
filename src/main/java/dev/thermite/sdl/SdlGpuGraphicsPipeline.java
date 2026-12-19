@@ -201,6 +201,52 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
                                          SdlGpuShader vertexShader,
                                          SdlGpuShader fragmentShader,
                                          int cullMode) throws Throwable {
+        return create(device, primitiveType, colorFormat, depthStencilFormat, vertexInput,
+                vertexShader, fragmentShader, cullMode, false, true);
+    }
+
+    /**
+     * As above, with blending and depth writes chosen by the caller.
+     *
+     * <p>Alpha blending is what the {@code TRANSLUCENT} layer needs — vanilla draws
+     * water, glass and ice after the opaque layers with {@code SRC_ALPHA /
+     * ONE_MINUS_SRC_ALPHA} — and such a pass must not write depth, or the water
+     * behind a piece of water would be rejected by the water in front of it instead
+     * of being blended through.
+     *
+     * @param blend      enable {@code SRC_ALPHA, ONE_MINUS_SRC_ALPHA} colour blending
+     * @param depthWrite write depth for the fragments this pipeline draws
+     */
+    static SdlGpuGraphicsPipeline create(SdlGpuDevice device,
+                                         int primitiveType,
+                                         int colorFormat,
+                                         int depthStencilFormat,
+                                         VertexInputDescription vertexInput,
+                                         SdlGpuShader vertexShader,
+                                         SdlGpuShader fragmentShader,
+                                         int cullMode,
+                                         boolean blend,
+                                         boolean depthWrite) throws Throwable {
+        return create(device, primitiveType, colorFormat, depthStencilFormat, vertexInput,
+                vertexShader, fragmentShader, cullMode, blend, depthWrite, true);
+    }
+
+    /**
+     * As above, with the depth test chosen as well. A pass that draws something on
+     * top of the frame — a marker, an overlay — wants the test off: it is meant to
+     * be visible whatever the depth buffer already holds.
+     */
+    static SdlGpuGraphicsPipeline create(SdlGpuDevice device,
+                                         int primitiveType,
+                                         int colorFormat,
+                                         int depthStencilFormat,
+                                         VertexInputDescription vertexInput,
+                                         SdlGpuShader vertexShader,
+                                         SdlGpuShader fragmentShader,
+                                         int cullMode,
+                                         boolean blend,
+                                         boolean depthWrite,
+                                         boolean depthTest) throws Throwable {
         if (device == null) throw new NullPointerException("device");
         if (vertexShader == null) throw new NullPointerException("vertexShader");
         if (fragmentShader == null) throw new NullPointerException("fragmentShader");
@@ -256,14 +302,16 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
             // Blend state — overwrite (no blend). We still write a valid
             // ONE/ZERO/ADD combination so a future change flipping
             // enable_blend doesn't crash validation.
-            colorDesc.set(ValueLayout.JAVA_INT, 4, SDL_GPU_BLENDFACTOR_ONE);    // src_color_blendfactor
-            colorDesc.set(ValueLayout.JAVA_INT, 8, SDL_GPU_BLENDFACTOR_ZERO);   // dst_color_blendfactor
+            colorDesc.set(ValueLayout.JAVA_INT, 4, blend ? SDL_GPU_BLENDFACTOR_SRC_ALPHA
+                    : SDL_GPU_BLENDFACTOR_ONE);                                 // src_color_blendfactor
+            colorDesc.set(ValueLayout.JAVA_INT, 8, blend ? SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA
+                    : SDL_GPU_BLENDFACTOR_ZERO);                                // dst_color_blendfactor
             colorDesc.set(ValueLayout.JAVA_INT, 12, SDL_GPU_BLENDOP_ADD);       // color_blend_op
             colorDesc.set(ValueLayout.JAVA_INT, 16, SDL_GPU_BLENDFACTOR_ONE);   // src_alpha_blendfactor
-            colorDesc.set(ValueLayout.JAVA_INT, 20, SDL_GPU_BLENDFACTOR_ZERO);  // dst_alpha_blendfactor
+            colorDesc.set(ValueLayout.JAVA_INT, 20, SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA);
             colorDesc.set(ValueLayout.JAVA_INT, 24, SDL_GPU_BLENDOP_ADD);       // alpha_blend_op
             colorDesc.set(ValueLayout.JAVA_BYTE, 28, (byte) 0xF);               // color_write_mask: R|G|B|A
-            colorDesc.set(ValueLayout.JAVA_BOOLEAN, 29, false);                 // enable_blend
+            colorDesc.set(ValueLayout.JAVA_BOOLEAN, 29, blend);                 // enable_blend
             colorDesc.set(ValueLayout.JAVA_BOOLEAN, 30, false);                 // enable_color_write_mask
 
             // ── SDL_GPUVertexInputState at offset 16 (32 bytes) ────────
@@ -387,8 +435,8 @@ public final class SdlGpuGraphicsPipeline implements AutoCloseable {
             // hasDepthStencil is computed here (referenced at offsets
             // 130/131 and 152) so both call sites agree.
             boolean hasDepthStencil = depthStencilFormat != 0;
-            info.set(ValueLayout.JAVA_BOOLEAN, 130, hasDepthStencil);  // enable_depth_test
-            info.set(ValueLayout.JAVA_BOOLEAN, 131, hasDepthStencil);  // enable_depth_write
+            info.set(ValueLayout.JAVA_BOOLEAN, 130, hasDepthStencil && depthTest);  // depth_test
+            info.set(ValueLayout.JAVA_BOOLEAN, 131, hasDepthStencil && depthWrite);  // depth_write
             info.set(ValueLayout.JAVA_BOOLEAN, 132, false);            // enable_stencil_test
 
             // ── SDL_GPUGraphicsPipelineTargetInfo at offset 136 (24 bytes) ──

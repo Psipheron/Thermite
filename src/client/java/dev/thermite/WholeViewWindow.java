@@ -1,0 +1,773 @@
+package dev.thermite;
+
+import com.mojang.blaze3d.platform.NativeImage;
+
+import dev.thermite.glsl.GlslPrep;
+import dev.thermite.glsl.MinecraftShaderCorpus;
+import dev.thermite.sdl.SdlGpuDevice;
+import dev.thermite.sdl.SdlGpuGraphicsPipeline;
+import dev.thermite.sdl.SdlGpuOffscreenTarget;
+import dev.thermite.sdl.SdlGpuRenderPass;
+import dev.thermite.sdl.SdlGpuSampler;
+import dev.thermite.sdl.SdlGpuShader;
+import dev.thermite.sdl.SdlGpuShaderCompiler;
+import dev.thermite.sdl.SdlGpuSwapchain;
+import dev.thermite.sdl.SdlGpuTexture;
+import dev.thermite.sdl.SdlGpuUpload;
+import dev.thermite.sdl.SdlGpuWindow;
+import dev.thermite.sdl.SdlNative;
+
+import net.minecraft.client.Minecraft;
+
+import org.slf4j.Logger;
+
+import java.io.File;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.util.HashSet;
+import java.util.Set;
+
+import static dev.thermite.sdl.SdlNative.*;
+
+/**
+ * Draws the game's world with SDL_GPU into a window SDL itself owns, and
+ * presents it through that window's swapchain — the thing the composite
+ * renderer only imitates. Nothing here touches Minecraft's OpenGL window: the
+ * world in the SDL window comes from Metal, and the game keeps drawing its own
+ * frame beside it.
+ *
+ * <p>This is {@link SdlGpuWindowDemo}'s proven path (claim, show, sync, query
+ * the swapchain format, acquire, draw, present) with the cube replaced by
+ * {@link WholeViewScene}: the game camera, the visible sections from the frame
+ * that is about to render, and the vanilla {@code core/terrain} shaders with the
+ * block atlas.
+ *
+ * <p><b>What the checks here can and cannot show.</b> Frames presented with a
+ * swapchain image of the expected size prove the claim→acquire→present path ran.
+ * They do not prove what the window's face shows: macOS will not let a process
+ * read another window's pixels without Screen Recording permission. The frame
+ * content is instead checked by rendering the identical scene — same pipeline
+ * settings, same uniforms, same geometry, same viewport — into an offscreen
+ * target once, and measuring that: the world is framed by a magenta border the
+ * shader never draws, so the fraction of magenta is expected to be the border's
+ * share of the frame, and a flat or misplaced image fails that check. Because
+ * both paths share {@link WholeViewScene}, a frame that passes offscreen is the
+ * frame the swapchain was asked to present.
+ *
+ * <p><b>The magenta border is also the point.</b> No vanilla sky is magenta, so a
+ * window framed in magenta is unambiguously ours rather than the game's own
+ * rendering, and the world is drawn inside it at the game window's aspect ratio
+ * so the view is not stretched by the SDL window's size.
+ *
+ * <p><b>One frame per HUD frame.</b> The HUD callback runs after the world's
+ * sections for this frame are known and before the game's own HUD draws, which
+ * is where a per-frame hook exists that also has the game's frame state. The
+ * geometry is rebuilt and re-uploaded only when the visible sections or their
+ * vertex counts change, so a still view costs one uniform push set, one pass and
+ * one present per frame instead of a 6 MB upload.
+ *
+ * <p>Gated by {@code -Dthermite.wholeViewWindow=true}
+ * ({@code -PthermiteWholeViewWindow}). It reads the save's world, so it refuses
+ * to run anywhere but the disposable save named by
+ * {@code -Dthermite.testWorld}.
+ */
+final class WholeViewWindow {
+
+    static final String ENABLE_PROPERTY = "thermite.wholeViewWindow";
+
+    /**
+     * Window size in points, chosen to match the game window's 16:9 aspect so
+     * the frame's projection is not stretched. Retina doubles this to pixels;
+     * the swapchain size is whatever the window server hands back.
+     */
+    private static final int WIDTH = 854;
+    private static final int HEIGHT = 480;
+
+    /**
+     * Where the window is put, in screen points. A known position is what makes
+     * "is the window on screen?" answerable from outside the process — two
+     * windows of the same size can be told apart by where they are — and it
+     * keeps the window off the game's own frame instead of on top of it.
+     */
+    private static final int WINDOW_X = 60;
+    private static final int WINDOW_Y = 60;
+
+    /**
+     * Side of the magenta marker square in the top-left corner, in pixels of the
+     * presented frame. The marker is the frame's evidence: no vanilla sky is
+     * magenta, and its share of the frame is a number the reference check compares
+     * against. It used to be a border round the world, which also framed the image
+     * and covered the edges of the view; a corner square does not get in the way.
+     */
+    private static final int MARKER = 64;
+
+    /** Gap between the marker and the corner, in pixels. */
+    private static final int MARKER_INSET = 8;
+
+    /** Clear colour: magenta, which no vanilla sky is. */
+    private static final SdlGpuRenderPass.SdlFColor CLEAR =
+            new SdlGpuRenderPass.SdlFColor(1f, 0f, 1f, 1f);
+
+    /**
+     * Frame at which the offscreen twin of the presented frame is measured. Late
+     * enough that the viewpoint teleport has reached the client camera and the
+     * sections around it have finished compiling: at frame 60 the camera could
+     * still be standing where the player logged in, which is a valid frame but not
+     * a representative one.
+     */
+    private static final int REFERENCE_FRAME = 150;
+
+    /** Frames between progress lines. */
+    private static final int REPORT_FRAMES = 120;
+
+    /**
+     * Least time between geometry rebuilds, in milliseconds.
+     *
+     * <p>Packing a frame's meshes costs one copy of every visible vertex: at render
+     * distance 28 with all three layers that is about 2 million vertices and 60 MB,
+     * and while the view streams the set of visible sections changes every frame, so
+     * an unthrottled rebuild ran at 95 ms per frame. The geometry is world-space and
+     * does not depend on the camera, so a rebuild a few times a second is visually
+     * indistinguishable — what it misses is a section that appeared or vanished since
+     * the last one, which the next rebuild picks up.
+     */
+    private static final long REBUILD_INTERVAL_NANOS = 250_000_000L;
+
+    private final Logger log;
+    private boolean started;
+    private boolean finished;
+    private boolean worldChecked;
+    private boolean positioned;
+    private long positionedAtNanos;
+    private boolean capturePending;
+    private int frames;
+    private int presented;
+    private int skipped;
+    private boolean referenceChecked;
+    private long startNanos;
+
+    private SdlGpuDevice device;
+    private SdlGpuWindow window;
+    private SdlGpuSwapchain swapchain;
+    private SdlGpuShaderCompiler compiler;
+    private SdlGpuShaderCompiler.Compiled[] compiled;
+    private SdlGpuShader vs;
+    private SdlGpuShader fs;
+    private SdlGpuShader fsCutout;
+    private int swapFormat;
+    private TerrainPipelines pipelines;
+    private SolidFill sky;
+    private SdlGpuSampler sampler;
+    private SdlGpuTexture atlasTexture;
+    private SdlGpuTexture lightmap;
+
+    private WholeViewScene scene;
+    private WholeViewScene.Buffers buffers;
+    private long lastBuildNanos;
+
+    private BlockAtlas.Snapshot atlas;
+    private boolean atlasRequested;
+    private int atlasTicks;
+
+    private WholeViewWindow(Logger log) {
+        this.log = log;
+    }
+
+    static boolean enabled() {
+        return Boolean.parseBoolean(System.getProperty(ENABLE_PROPERTY, "false"));
+    }
+
+    static WholeViewWindow arm(Logger log) {
+        log.info("Thermite: SDL window view armed — {}x{} points SDL-owned window, {} px magenta "
+                + "marker in the corner, reference frame at {}", WIDTH, HEIGHT, MARKER,
+                REFERENCE_FRAME);
+        return new WholeViewWindow(log);
+    }
+
+    /** One HUD frame: build this frame's scene and present it in the SDL window. */
+    void renderHud() {
+        if (finished) {
+            return;
+        }
+        try {
+            FrameState.Frame frame = FrameState.latest();
+            if (frame == null || frame.visible().isEmpty() || atlas == null) {
+                return;   // not in a world yet, or the atlas has not been read
+            }
+            if (!started && !start()) {
+                return;
+            }
+            if (!ensureGeometry(frame)) {
+                return;
+            }
+            try (SdlGpuSwapchain.Frame present = swapchain.beginFrame()) {
+                if (!present.presentable()) {
+                    // The previous frames are still on screen; SDL_GPU hands out
+                    // nothing rather than making us wait.
+                    skipped++;
+                    return;
+                }
+                draw(present, frame);
+                presented++;
+            }
+            frames++;
+            if (!referenceChecked && frames == REFERENCE_FRAME) {
+                referenceChecked = true;
+                analyseReference(frame);
+                // The game's own window, for comparison: the same moment, the same
+                // world, drawn by Minecraft's GL renderer instead of this one.
+                capturePending = true;
+            }
+            if (frames % REPORT_FRAMES == 0) {
+                report();
+            }
+        } catch (Throwable t) {
+            log.warn("Thermite: SDL window view failed ({})", t.toString());
+            log.warn("Thermite: SDL window view stack trace:", t);
+            release();
+            finished = true;
+        }
+    }
+
+    /**
+     * Client tick: refuses to run outside the disposable save, and reads the
+     * block atlas (whose dump is asynchronous, so it is requested on one tick
+     * and polled on later ones).
+     */
+    void onClientTick() {
+        if (finished) {
+            return;
+        }
+        Minecraft minecraft = Minecraft.getInstance();
+        if (!worldChecked) {
+            String folder = SectionDrawTest.saveFolder(minecraft);
+            if (folder.equals("<no world>")) {
+                return;
+            }
+            worldChecked = true;
+            String expected = System.getProperty(SectionDrawTest.TEST_WORLD_PROPERTY,
+                    "Thermite Test");
+            if (!expected.equals(folder)) {
+                finished = true;
+                log.error("Thermite: SDL window view REFUSED — this client opened save \"{}\", "
+                        + "but the renderer only runs in the disposable save \"{}\". Pass "
+                        + "-D{}=<save> if you really mean it. Nothing was drawn.", folder,
+                        expected, SectionDrawTest.TEST_WORLD_PROPERTY);
+                return;
+            }
+            log.info("Thermite: SDL window view in disposable save \"{}\"", folder);
+        }
+        if (!positioned) {
+            // Where the player logs in is wherever the save left them, which for this
+            // save is a spot inside the terrain the earlier tests teleported to. A
+            // camera buried in the ground sees no sky and no grass, so the view is
+            // moved to forty blocks above the surface and the world put at noon: the
+            // point of the window is to show Minecraft, and the game's own window is
+            // showing whatever the player's position and the time of day make of it.
+            if (!SectionDrawTest.positionForView(log, minecraft)) {
+                return;
+            }
+            var server = minecraft.getSingleplayerServer();
+            if (server != null) {
+                server.overworld().setDayTime(6000L);   // noon
+            }
+            positioned = true;
+            positionedAtNanos = System.nanoTime();
+            return;   // let the sections around the new position compile
+        }
+        if (capturePending) {
+            capturePending = false;
+            grabGameFrame();
+            return;
+        }
+        if (System.nanoTime() - positionedAtNanos < 3_000_000_000L) {
+            return;   // the world is still streaming in around the new viewpoint
+        }
+        if (atlas != null) {
+            return;
+        }
+        atlasTicks++;
+        try {
+            if (!atlasRequested) {
+                if (BlockAtlas.requested()) {
+                    atlasRequested = true;
+                } else {
+                    BlockAtlas.request(minecraft);
+                    return;
+                }
+            }
+            atlas = BlockAtlas.poll(minecraft);
+        } catch (IllegalStateException early) {
+            // Ticks start before the resource reload has built the block atlas;
+            // that is a "not yet", not a failure. The timeout catches a real one.
+            if (atlasTicks > 1200) {
+                log.warn("Thermite: SDL window view — the block atlas never appeared ({})",
+                        early.toString());
+                finished = true;
+            }
+        } catch (Throwable t) {
+            log.warn("Thermite: SDL window view — atlas capture failed ({})", t.toString());
+            finished = true;
+        }
+    }
+
+    private boolean start() throws Throwable {
+        if (!(boolean) SdlNative.SDL_Init.invokeExact(SdlNative.SDL_INIT_VIDEO)) {
+            log.warn("Thermite: SDL window view aborted — SDL_Init(VIDEO) failed: {}",
+                    SdlNative.readError());
+            finished = true;
+            return false;
+        }
+        device = SdlGpuDevice.create();
+        window = device.createWindow("Thermite — Minecraft on SDL_GPU", WIDTH, HEIGHT);
+
+        if (!(boolean) SDL_SetWindowPosition.invokeExact(window.handle(), WINDOW_X, WINDOW_Y)) {
+            log.warn("Thermite: SDL window view — SDL_SetWindowPosition failed: {}",
+                    SdlNative.readError());
+        }
+        // SDL hides the windows it creates: without these two calls the swapchain
+        // works perfectly and nothing is ever composited.
+        if (!(boolean) SDL_ShowWindow.invokeExact(window.handle())) {
+            log.warn("Thermite: SDL window view — SDL_ShowWindow failed: {}",
+                    SdlNative.readError());
+        }
+        if (!(boolean) SDL_SyncWindow.invokeExact(window.handle())) {
+            log.debug("Thermite: SDL window view — SDL_SyncWindow reported false");
+        }
+        // Showing the window makes it key, which takes the keyboard, the mouse and
+        // the game's mouse capture with it: the game's own window is where GLFW
+        // handles input, so hand focus straight back. Without this the player has to
+        // click back into the game window before any key or mouse movement does
+        // anything, which looks like "the SDL window has no controls".
+        org.lwjgl.glfw.GLFW.glfwFocusWindow(Minecraft.getInstance().getWindow().handle());
+        int[] drawable = windowSizeInPixels(window);
+        // Not guaranteed to be RGBA8, and a pipeline built for the wrong format
+        // silently discards every fragment, so this is queried, not assumed.
+        swapFormat = (int) SDL_GetGPUSwapchainTextureFormat.invokeExact(device.handle(),
+                window.handle());
+
+        compiler = SdlGpuShaderCompiler.create();
+        MinecraftShaderCorpus.Corpus corpus = MinecraftShaderCorpus.read(
+                MinecraftShaderCorpus.locate());
+        GlslPrep.Prepared prepared = GlslPrep.prepare(
+                corpus.pairs().get("core/terrain").vertex(),
+                corpus.pairs().get("core/terrain").fragment(), corpus.includes());
+        SdlGpuShaderCompiler.Compiled vsCompiled = compiler.compileGlsl("core/terrain.vsh",
+                prepared.vertex(), SdlGpuShaderCompiler.STAGE_VERTEX, "main");
+        SdlGpuShaderCompiler.Compiled fsCompiled = compiler.compileGlsl("core/terrain.fsh",
+                prepared.fragment(), SdlGpuShaderCompiler.STAGE_FRAGMENT, "main");
+        compiled = new SdlGpuShaderCompiler.Compiled[] {vsCompiled, fsCompiled};
+        vs = compiler.createShader(device, vsCompiled, vsCompiled.uniformBlocks().size());
+        fs = compiler.createShader(device, fsCompiled, fsCompiled.uniformBlocks().size());
+        // Vanilla compiles the same fragment shader with ALPHA_CUTOUT defined for the
+        // CUTOUT layer; without the define the transparent parts of a leaf or a
+        // flower texture become opaque black, which is why the first version of this
+        // renderer had no grass in the world.
+        SdlGpuShaderCompiler.Compiled cutoutCompiled = compiler.compileGlsl("core/terrain.fsh",
+                prepared.fragment(), SdlGpuShaderCompiler.STAGE_FRAGMENT, "main",
+                java.util.Map.of("ALPHA_CUTOUT", "0.1"));
+        fsCutout = compiler.createShader(device, cutoutCompiled,
+                cutoutCompiled.uniformBlocks().size());
+        pipelines = TerrainPipelines.create(device, swapFormat,
+                device.preferredDepthStencilFormat(),
+                WholeViewScene.LAYOUT.toVertexInput(vsCompiled.reflection().inputs()), vs, fs,
+                fsCutout);
+        sky = SolidFill.create(device, compiler, swapFormat,
+                device.preferredDepthStencilFormat());
+
+        atlasTexture = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
+                SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                atlas.width(), atlas.height(), 1, 1, SDL_GPU_SAMPLECOUNT_1);
+        lightmap = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
+                SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                16, 16, 1, 1, SDL_GPU_SAMPLECOUNT_1);
+        sampler = device.createSampler(SDL_GPU_FILTER_NEAREST, SDL_GPU_FILTER_NEAREST,
+                SDL_GPU_SAMPLERMIPMAPMODE_NEAREST, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, false, false);
+        SdlGpuUpload.rgba8Texture(device, atlasTexture, atlas.rgba(), atlas.width(),
+                atlas.height(), "sdl window atlas");
+        byte[] white = new byte[16 * 16 * 4];
+        java.util.Arrays.fill(white, (byte) 255);
+        SdlGpuUpload.rgba8Texture(device, lightmap, white, 16, 16, "sdl window lightmap");
+
+        swapchain = new SdlGpuSwapchain(device, window);
+        started = true;
+        startNanos = System.nanoTime();
+        log.info("Thermite: SDL window view started — device={} swapchainFormat={} "
+                        + "window={}x{} points at {},{}, drawable={}x{} px, atlas={}x{}",
+                device.driver(), SdlGpuOffscreenTarget.formatName(swapFormat), WIDTH, HEIGHT,
+                windowPosition(window)[0], windowPosition(window)[1], drawable[0], drawable[1],
+                atlas.width(), atlas.height());
+        return true;
+    }
+
+    /**
+     * Grabs the game's own frame and writes it beside ours, so the two can be
+     * compared rather than described. Taken from a client tick, which is the only
+     * point where the main render target holds a complete frame — after the world
+     * and the HUD, before the next frame clears it.
+     */
+    private void grabGameFrame() {
+        try {
+            Minecraft minecraft = Minecraft.getInstance();
+            var main = minecraft.getMainRenderTarget();
+            net.minecraft.client.Screenshot.takeScreenshot(main, image -> {
+                try {
+                    File file = new File(minecraft.gameDirectory, "thermite-gl-frame.png");
+                    image.writeToFile(file);
+                    log.info("Thermite: SDL window view — the game's own frame is {}x{}, "
+                                    + "written to {}", image.getWidth(), image.getHeight(),
+                            file.getAbsolutePath());
+                } catch (Throwable t) {
+                    log.warn("Thermite: SDL window view — writing the game's frame failed ({})",
+                            t.toString());
+                } finally {
+                    image.close();
+                }
+            });
+        } catch (Throwable t) {
+            log.warn("Thermite: SDL window view — the game's frame could not be grabbed ({})",
+                    t.toString());
+        }
+    }
+
+    /** Where the window manager actually put the window, in points. */
+    private static int[] windowPosition(SdlGpuWindow window) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment x = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment y = arena.allocate(ValueLayout.JAVA_INT);
+            if ((boolean) SDL_GetWindowPosition.invokeExact(window.handle(), x, y)) {
+                return new int[] {x.get(ValueLayout.JAVA_INT, 0), y.get(ValueLayout.JAVA_INT, 0)};
+            }
+        } catch (Throwable t) {
+            log0("SDL_GetWindowPosition failed: " + t);
+        }
+        return new int[] {-1, -1};
+    }
+
+    /** The window's drawable size in pixels, or {@code {-1,-1}} if it cannot be read. */
+    private static int[] windowSizeInPixels(SdlGpuWindow window) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment w = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment h = arena.allocate(ValueLayout.JAVA_INT);
+            if ((boolean) SDL_GetWindowSizeInPixels.invokeExact(window.handle(), w, h)) {
+                return new int[] {w.get(ValueLayout.JAVA_INT, 0), h.get(ValueLayout.JAVA_INT, 0)};
+            }
+        } catch (Throwable t) {
+            log0("SDL_GetWindowSizeInPixels failed: " + t);
+        }
+        return new int[] {-1, -1};
+    }
+
+    private static void log0(String message) {
+        System.err.println("[WholeViewWindow] " + message);
+    }
+
+    /**
+     * Rebuilds and re-uploads the geometry when the visible sections or their
+     * vertex counts changed, and keeps the previous buffers otherwise. The old
+     * buffers are released through SDL_GPU, which defers the free until the
+     * command buffer that used them has finished.
+     */
+    private boolean ensureGeometry(FrameState.Frame frame) throws Throwable {
+        if (buffers != null) {
+            if (WholeViewScene.signature(frame) == scene.signature()) {
+                return true;
+            }
+            if (System.nanoTime() - lastBuildNanos < REBUILD_INTERVAL_NANOS) {
+                return true;   // keep the last frame's geometry; see REBUILD_INTERVAL_NANOS
+            }
+        }
+        WholeViewScene rebuilt = WholeViewScene.build(frame);
+        if (rebuilt == null) {
+            return false;
+        }
+        WholeViewScene.Buffers fresh = rebuilt.upload(device);
+        if (buffers != null) {
+            buffers.close();
+        }
+        buffers = fresh;
+        scene = rebuilt;
+        lastBuildNanos = System.nanoTime();
+        return true;
+    }
+
+    private void draw(SdlGpuSwapchain.Frame present, FrameState.Frame frame) throws Throwable {
+        SdlGpuRenderPass pass = present.beginRenderPass(CLEAR.r(), CLEAR.g(), CLEAR.b(),
+                CLEAR.a());
+        boolean ended = false;
+        try {
+            int[] viewport = viewport(present.width(), present.height(), frame);
+            pass.setViewport(viewport[0], viewport[1], viewport[2], viewport[3], 0f, 1f);
+            float[] skyColour = frame.skyColour();
+            if (skyColour != null) {
+                sky.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f);
+            }
+            scene.pushUniforms(present.commandBuffer(), compiled, atlas, frame);
+            pass.bindVertexSamplers(0, lightmap, sampler);
+            pass.bindFragmentSamplers(0, atlasTexture, sampler);
+            for (int layer = 0; layer < scene.layerCount(); layer++) {
+                if (scene.layerSections(layer) == 0) {
+                    continue;
+                }
+                pass.bindGraphicsPipeline(pipelines.handle(layer));
+                scene.record(pass, buffers, layer);
+            }
+            int[] marker = marker(present.width(), present.height());
+            pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
+            sky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
+            pass.end();
+            ended = true;
+        } finally {
+            if (!ended) {
+                try {
+                    pass.end();
+                } catch (Throwable endError) {
+                    // Unwinding: the original failure is the one worth reporting.
+                    log0("pass.end on the error path failed: " + endError);
+                }
+            }
+        }
+    }
+
+    /**
+     * The rectangle the world is drawn in: the swapchain image inset by
+     * {@link #BORDER}, shrunk further on one axis so the frame's own aspect
+     * ratio is kept and the view is not stretched by the SDL window's size.
+     *
+     * @return {@code {x, y, width, height}} in pixels
+     */
+    private static int[] viewport(int width, int height, FrameState.Frame frame) {
+        int innerWidth = Math.max(1, width);
+        int innerHeight = Math.max(1, height);
+        float aspect = projectionAspect(frame);
+        int w = innerWidth;
+        int h = Math.round(innerWidth / aspect);
+        if (h > innerHeight) {
+            h = innerHeight;
+            w = Math.round(innerHeight * aspect);
+        }
+        w = Math.max(1, Math.min(w, innerWidth));
+        h = Math.max(1, Math.min(h, innerHeight));
+        return new int[] {(width - w) / 2, (height - h) / 2, w, h};
+    }
+
+    /** The marker square's rectangle: {@code {x, y, width, height}} in pixels. */
+    private static int[] marker(int width, int height) {
+        return new int[] {MARKER_INSET, MARKER_INSET, Math.min(MARKER, width),
+                Math.min(MARKER, height)};
+    }
+
+    /**
+     * The aspect ratio the frame's projection was built for, taken from the
+     * matrix itself: {@code m11/m00} is the aspect for a perspective projection,
+     * because {@code m00 = f/aspect} and {@code m11 = f}.
+     *
+     * <p>The matrix is the right source rather than the window size, because the
+     * projection is what the draw actually uses: if the two disagreed, matching
+     * the window would stretch the world. The first run of this renderer did
+     * stretch it, from a bug of its own — {@code frame.windowWidth() /
+     * frame.windowHeight()} is integer division on two ints, which came out
+     * {@code 1}, and the world was drawn in a 912×912 square inside a 1708×960
+     * frame. Reading the ratio from the matrix cannot divide two ints.
+     */
+    static float projectionAspect(FrameState.Frame frame) {
+        float[] projection = frame.projection();
+        float aspect = projection[0] == 0f ? 1f : projection[5] / projection[0];
+        return Float.isFinite(aspect) && aspect > 0.05f && aspect < 20f ? aspect : 1f;
+    }
+
+    /**
+     * Renders the scene the window just presented into an offscreen target of
+     * the same size, reads it back and measures it — the only view of those
+     * pixels this process is allowed to have. The frame is also written to
+     * {@code run/thermite-sdl-window-frame.png}.
+     */
+    private void analyseReference(FrameState.Frame frame) {
+        try {
+            int width = swapchain.width() > 0 ? swapchain.width() : WIDTH;
+            int height = swapchain.height() > 0 ? swapchain.height() : HEIGHT;
+            try (SdlGpuOffscreenTarget target = SdlGpuOffscreenTarget.create(device, width,
+                    height)) {
+                // The offscreen target asks for RGBA8; the swapchain is usually
+                // BGRA8, and a pipeline's colour format must match its target — so an
+                // RGBA8 target gets its own set of pipelines. The shaders are shared.
+                boolean ownPipelines = target.format() != swapFormat;
+                TerrainPipelines referencePipelines = ownPipelines
+                        ? TerrainPipelines.create(device, target.format(),
+                                device.preferredDepthStencilFormat(),
+                                WholeViewScene.LAYOUT.toVertexInput(
+                                        compiled[0].reflection().inputs()),
+                                vs, fs, fsCutout)
+                        : pipelines;
+                SolidFill referenceSky = ownPipelines
+                        ? SolidFill.create(device, compiler, target.format(),
+                                device.preferredDepthStencilFormat())
+                        : sky;
+                try {
+                    int[] viewport = viewport(target.width(), target.height(), frame);
+                    try (Arena arena = Arena.ofConfined()) {
+                        MemorySegment pixels = arena.allocate(target.byteSize());
+                        target.renderToRgba(CLEAR, (pass, w, h) -> {
+                            pass.setViewport(viewport[0], viewport[1], viewport[2], viewport[3],
+                                    0f, 1f);
+                            float[] skyColour = frame.skyColour();
+                            if (skyColour != null) {
+                                referenceSky.draw(pass, skyColour[0], skyColour[1], skyColour[2],
+                                        1f);
+                            }
+                            scene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame);
+                            pass.bindVertexSamplers(0, lightmap, sampler);
+                            pass.bindFragmentSamplers(0, atlasTexture, sampler);
+                            for (int layer = 0; layer < scene.layerCount(); layer++) {
+                                if (scene.layerSections(layer) == 0) {
+                                    continue;
+                                }
+                                pass.bindGraphicsPipeline(referencePipelines.handle(layer));
+                                scene.record(pass, buffers, layer);
+                            }
+                            int[] marker = marker(target.width(), target.height());
+                            pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
+                            referenceSky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
+                        }, pixels);
+                        analyse(pixels, width, height, viewport, frame);
+                    }
+                } finally {
+                    if (ownPipelines) {
+                        referencePipelines.close();
+                        referenceSky.close();
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            log.warn("Thermite: SDL window view — reference frame failed ({})", t.toString());
+            log.warn("Thermite: SDL window view — reference frame stack trace:", t);
+        }
+    }
+
+    private void analyse(MemorySegment pixels, int width, int height, int[] viewport,
+                         FrameState.Frame frame) {
+        int total = 0;
+        int magenta = 0;
+        Set<Integer> colours = new HashSet<>();
+        for (int y = 0; y < height; y += 3) {
+            for (int x = 0; x < width; x += 3) {
+                long offset = ((long) y * width + x) * 4;
+                int r = pixels.get(ValueLayout.JAVA_BYTE, offset) & 0xFF;
+                int g = pixels.get(ValueLayout.JAVA_BYTE, offset + 1) & 0xFF;
+                int b = pixels.get(ValueLayout.JAVA_BYTE, offset + 2) & 0xFF;
+                total++;
+                if (r > 200 && g < 60 && b > 200) {
+                    magenta++;
+                }
+                if (colours.size() < 4096) {
+                    colours.add((r << 16) | (g << 8) | b);
+                }
+            }
+        }
+        File file = new File(Minecraft.getInstance().gameDirectory,
+                "thermite-sdl-window-frame.png");
+        writePng(pixels, width, height, file);
+        int[] marker = marker(width, height);
+        float expected = (float) marker[2] * marker[3] / ((float) width * height);
+        float[] projection = frame.projection();
+        log.info("Thermite: SDL window view — projection m22={} m32={} (m32 about -0.1 is a "
+                        + "standard OpenGL depth range, about -0.05 reversed)", projection[10],
+                projection[11]);
+        log.info("Thermite: SDL window view — reference frame {}x{}, world viewport "
+                        + "{}x{}+{}+{} (projection aspect {}, window {}x{}), sampled {} px: {} "
+                        + "magenta ({}%, expected {}%), {} distinct colours; written to {}",
+                width, height, viewport[2], viewport[3], viewport[0], viewport[1],
+                String.format("%.3f", projectionAspect(frame)), frame.windowWidth(),
+                frame.windowHeight(), total, magenta, Math.round(100f * magenta / total),
+                Math.round(100f * expected), colours.size(), file.getAbsolutePath());
+        if (total == 0) {
+            log.error("Thermite: SDL window view FAILED — the reference frame is empty");
+        } else if (magenta < Math.round(total * expected) / 2) {
+            log.error("Thermite: SDL window view FAILED — the reference frame has {} magenta "
+                            + "samples, but the {}x{} marker should cover about {}", magenta,
+                    MARKER, MARKER, Math.round(total * expected));
+        } else if (magenta > Math.round(total * expected) * 2) {
+            // The sky pass covers the viewport, so magenta inside it means the sky
+            // was not drawn and the clear colour is showing through the world.
+            log.error("Thermite: SDL window view FAILED — the reference frame has {} magenta "
+                            + "samples, twice the {} the border accounts for, so the magenta "
+                            + "clear colour is showing inside the world viewport: the sky was "
+                            + "not drawn", magenta, Math.round(total * expected));
+        } else if (colours.size() < 50) {
+            log.error("Thermite: SDL window view FAILED — the reference frame has only {} "
+                    + "distinct colours, so the world is not being drawn", colours.size());
+        } else {
+            log.info("Thermite: SDL window view PASSED — the presented frame's twin holds "
+                    + "Minecraft's world, marked by the {} px magenta square", MARKER);
+        }
+    }
+
+    private static void writePng(MemorySegment pixels, int width, int height, File file) {
+        NativeImage image = new NativeImage(NativeImage.Format.RGBA, width, height, false);
+        try {
+            MemorySegment dst = MemorySegment.ofAddress(image.getPointer())
+                    .reinterpret((long) width * height * 4);
+            MemorySegment.copy(pixels, 0, dst, 0, (long) width * height * 4);
+            image.writeToFile(file);
+        } catch (Throwable t) {
+            log0("writing " + file + " failed: " + t);
+        } finally {
+            image.close();
+        }
+    }
+
+    private void report() {
+        long elapsedNanos = System.nanoTime() - startNanos;
+        double fps = elapsedNanos == 0 ? 0 : frames * 1e9 / elapsedNanos;
+        FrameState.Frame frame = FrameState.latest();
+        int visible = frame == null ? 0 : frame.visible().size();
+        StringBuilder layers = new StringBuilder();
+        for (int layer = 0; layer < scene.layerCount(); layer++) {
+            if (layer > 0) {
+                layers.append(", ");
+            }
+            layers.append(scene.layerSections(layer)).append(' ')
+                    .append(WholeViewScene.layerName(layer));
+        }
+        log.info("Thermite: SDL window view — {} frames ({} presented, {} skipped), {} sections "
+                        + "visible, {} drawn ({}; {} near plane, {} with no mesh), {} vertices, "
+                        + "{} stored meshes ({} KiB), swapchain {}x{}, {} fps, {} ms per frame",
+                frames, presented, skipped, visible, scene.sections(), layers,
+                scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
+                        - scene.nearPlane()), scene.vertexCount(), SectionMeshCapture.held(),
+                SectionMeshCapture.heldBytes() / 1024, swapchain.width(), swapchain.height(),
+                Math.round(fps), Math.round(1000.0 / Math.max(1.0, fps)));
+    }
+
+    private void release() {
+        closeQuietly(buffers);
+        buffers = null;
+        scene = null;
+        closeQuietly(swapchain);
+        closeQuietly(pipelines);
+        closeQuietly(sky);
+        closeQuietly(vs);
+        closeQuietly(fs);
+        closeQuietly(fsCutout);
+        closeQuietly(sampler);
+        closeQuietly(atlasTexture);
+        closeQuietly(lightmap);
+        closeQuietly(window);
+        closeQuietly(compiler);
+        closeQuietly(device);
+    }
+
+    private static void closeQuietly(AutoCloseable closeable) {
+        if (closeable == null) {
+            return;
+        }
+        try {
+            closeable.close();
+        } catch (Throwable ignored) {
+            // Shutting down; a close failure has nowhere to go.
+        }
+    }
+}

@@ -112,6 +112,21 @@ public class ThermiteClient implements ClientModInitializer {
                     WholeViewRenderer.ENABLE_PROPERTY);
         }
 
+        // Opt-in, off by default: draws the world with SDL_GPU into a window SDL
+        // owns and claims, and presents it through that window's swapchain.
+        // This is the first path that needs neither Minecraft's window nor its
+        // GL context to put Metal's pixels on screen.
+        if (WholeViewWindow.enabled()) {
+            WholeViewWindow renderer = WholeViewWindow.arm(LOGGER);
+            HudElementRegistry.addLast(
+                    Identifier.fromNamespaceAndPath(MOD_ID, "sdl_window_world"),
+                    (graphics, tickCounter) -> renderer.renderHud());
+            ClientTickEvents.END_CLIENT_TICK.register(client -> renderer.onClientTick());
+        } else {
+            LOGGER.debug("Thermite: SDL window view disabled (pass -D{}=true to run it)",
+                    WholeViewWindow.ENABLE_PROPERTY);
+        }
+
         // Opt-in, off by default: renders the cube into an offscreen Metal
         // texture and composites the pixels into the game's own GL frame.
         // Registered as a HUD element because the HUD is the one point in the

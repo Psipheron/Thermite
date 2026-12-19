@@ -749,6 +749,90 @@ particle rendering, and any notion of the fog the game applies per frame. The
 image is also a frame behind the world, because the HUD draws the previous
 download.
 
+**19. The world renders into a window SDL owns and presents it there.**
+Claims 17 and 18 produced a world frame and then carried it to the screen through
+Minecraft's own window — offscreen, read back, uploaded into a GL texture, blitted.
+This one presents it the way a renderer does: SDL creates the window, claims it for
+the GPU device, and hands back swapchain images that Metal draws the world into.
+
+```
+Thermite: SDL window view started — device=metal swapchainFormat=B8G8R8A8_UNORM
+          window=854x480 points at 60,60, drawable=1708x960 px, atlas=2048x2048
+Thermite: SDL window view — reference frame 1708x960, world viewport 1708x960+0+0
+          (projection aspect 1.779, window 1708x960), sampled 182400 px:
+          441 magenta (0%, expected 0%), 1598 distinct colours
+Thermite: SDL window view PASSED
+Thermite: SDL window view — 3480 frames (3480 presented, 0 skipped), 47 sections
+          visible, 86 drawn (46 SOLID, 26 CUTOUT, 14 TRANSLUCENT; 18 near plane,
+          0 with no mesh), 108792 vertices, swapchain 1708x960, 51 fps, 20 ms/frame
+```
+
+The pieces:
+
+- **The window.** `device.createWindow(title, 854, 480)` then `SDL_ShowWindow` and
+  `SDL_SyncWindow` — without both, the swapchain works perfectly and nothing is
+  ever composited (claim 6's window demo learned this first). Then
+  `SDL_SetWindowPosition` to a known spot, `SDL_GetGPUSwapchainTextureFormat` for
+  the pipeline's colour format (BGRA8 here; the offscreen target is RGBA8, so the
+  reference render below needs its own pipelines), and `SdlGpuSwapchain` for
+  acquire/begin/present.
+- **The frame.** `WholeViewScene` collects every visible section's mesh — all three
+  layers — bakes the world position into each vertex, and packs them into one
+  vertex and one index buffer. `WholeViewWindow` pushes the four uniform blocks once
+  and draws one `drawIndexedPrimitives` per section per layer. Both this renderer
+  and the composite renderer in claim 18 draw the same `WholeViewScene`, so what a
+  pixel check measures offscreen is what the swapchain was asked to present.
+- **The layers, in vanilla's order.** `SOLID` (terrain), `CUTOUT` (plants, leaves,
+  flowers — the same fragment shader compiled with `ALPHA_CUTOUT` defined, so a
+  leaf's transparent texels are discarded), and `TRANSLUCENT` (water, glass, ice —
+  alpha blended, depth tested but not written, sections sorted back to front). The
+  first version captured `SOLID` only and drew a green world with no plants in it.
+- **The sky and the haze.** One triangle covers the viewport and a 16-byte uniform
+  colours it with the frame's own fog colour (`renderLevel`'s `fogColour`, which
+  `FogRenderer` derives from the sky colour). The same colour and the render
+  distance fill vanilla's `Fog` block, so distance haze fades terrain towards the
+  sky instead of stopping at a hard edge.
+- **The check that cannot be seen.** macOS will not let a process read another
+  window's pixels without Screen Recording permission — `screencapture` fails with
+  "could not create image from display" — so the check does not pretend to read the
+  window. Instead the identical scene (same uniforms, same geometry, same viewport,
+  same pipelines for the target's format) is rendered into an offscreen target once,
+  read back and measured: a 64×64 magenta square is drawn in the corner, no vanilla
+  sky is magenta, and 441 of 182400 sampled pixels are magenta against 456 expected
+  from the square's area. Magenta inside the viewport would mean the clear colour
+  was showing through the terrain, so the check has an upper bound as well as a
+  lower one. The frame is written to `run/thermite-sdl-window-frame.png`.
+- **The game's own frame, beside it.** One client tick after the reference frame,
+  `Screenshot.takeScreenshot` grabs Minecraft's GL frame to
+  `run/thermite-gl-frame.png`, so the two can be compared rather than described.
+- **The viewpoint.** The player is moved to forty blocks above the surface, pitched
+  down, and put in flight (`SectionDrawTest.positionForView`, reused): a camera
+  inside a hillside sees no sky and no plants, and a falling camera changes the
+  visible section set every frame, which for a renderer that packs the visible set
+  means rebuilding it every frame for ever.
+
+What this does not do, and what each missing piece is:
+
+- **The HUD, clouds, the sun and the moon, entities and particles.** None of them
+  are in a chunk section mesh, so none are drawn: the window shows terrain, sky
+  colour and fog. They are separate vanilla renderers with their own shaders and
+  vertex formats.
+- **Input.** The SDL window is a presentation surface with no input handling, so the
+  game's keyboard and mouse still go to Minecraft's GLFW window. Showing the SDL
+  window makes it key and takes the game's mouse capture with it, so the renderer
+  hands focus straight back with `glfwFocusWindow` — otherwise the game ignores
+  every key until the player clicks back into it.
+- **Texture minification.** The block atlas is uploaded as a single mip level and
+  sampled with `NEAREST` mip mode, so distant leaves and grass alias into speckle.
+  Vanilla's atlas is a layered mipmap; generating mips here needs
+  `SDL_GenerateMipmapsForGPUTexture` and a linear mip filter.
+- **Cost.** Packing a frame's geometry copies every visible vertex: at render
+  distance 28 with all three layers that can be 7 million vertices and 200 MB, and
+  before the rebuild was throttled to 4 Hz the frame rate fell to 9 fps while the
+  view streamed. A still view at a modest section count is 50 fps. The real fix is
+  a persistent vertex and index buffer per section — the vertices are world space
+  and never change — instead of one buffer rebuilt per frame.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
@@ -976,6 +1060,56 @@ and read through the same wrong assumption — and only a second source of truth
 disagree. That is the same lesson as the 33-byte pitch above, which is why the
 section framing is now fitted from the mesh instead of hard-coded.
 
+**A world with no grass in it, and the layer nobody read.** The window renderer
+drew stone, dirt and trees with no plants, no flowers and no water, and the first
+explanation — "no sky, so it looks wrong" — was wrong: the capture itself dropped
+them. `SectionMeshCapture.inspect` began with
+
+```java
+if (mesh == null || origin == null || !layer.equals("SOLID")) {
+    return;
+}
+```
+
+because the earlier tests wanted one solid mesh to project, and the whole-view
+renderer had inherited that filter. A frame built from `SOLID` alone is a world
+with its grass, leaves, flowers and water missing — exactly what a player notices
+first. The mixin now hands over every entry of the layer map, the scene draws them
+in vanilla's order, and the progress line says so: `86 drawn (46 SOLID, 26 CUTOUT,
+14 TRANSLUCENT)`.
+
+**A uniform block in the wrong descriptor set is not counted.** The solid-fill
+shader that paints the sky declared `layout(set = 0, binding = 0) uniform Fill`.
+`SpirvBindings` follows Minecraft's convention — sets 1 and 3 are uniform buffers,
+sets 0 and 2 are samplers — so the block was not counted, the shader was created
+with `uniformBufferCount 0`, and the draw failed with
+
+```
+java.lang.IllegalArgumentException: uniformBufferCount 0 is below the shader's used count 1
+```
+
+The generated Metal still used `buffer(0)`; only the number SDL_GPU was told
+disagreed. Set 1 fixed it.
+
+**`frame.windowWidth() / frame.windowHeight()` is integer division.** Both are
+`int`s, so the aspect ratio was `1`, and the world was drawn into a 912×912 square
+inside a 1708×960 frame with magenta bands either side. The fix reads the ratio from
+the projection matrix (`m11/m00`), which is also the more correct source: the matrix
+is what the draw actually uses.
+
+**The check that became the furniture.** The magenta border was the composite's
+evidence in claim 18 — a colour vanilla never produces, in a shape whose share of
+the frame can be computed. In a window that is meant to *show the world* it was in
+the way, framing every image and covering the edge of the view. The marker is now a
+64×64 square in the corner, drawn last with the depth test off: the same measurement
+(441 sampled pixels against 456 expected) without the furniture.
+
+**96 MiB is not enough meshes.** The store's budget evicted sections faster than
+they were rebuilt once a camera moved, and the progress line showed it as holes:
+`209 with no mesh`, then `1421 with no mesh`. It is now 512 MiB, with the baked
+copy no longer cached per section (which had doubled the store's memory for the
+life of the process).
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
@@ -1006,19 +1140,46 @@ realistic shapes, and where each stands now:
 1. **Render offscreen, composite into Minecraft's GL frame — done.** Working,
    with the on-screen check described in claim 6. Reversible: no claim, no
    layer, no risk to the game's rendering.
-2. **Present to a child window / overlay** owned by SDL, positioned over
-   Minecraft's content view. Side-steps the layer conflict because the Metal
-   layer lives on a separate `NSWindow`. Still unbuilt. It would remove the
-   readback entirely, but claim 7 puts an upper bound on what that saves:
-   ~0.3 ms per frame at 1080p.
+2. **Present to a window owned by SDL, beside Minecraft's — done.** Claim 19
+   builds it: a separate `NSWindow` with its own `CAMetalLayer`, claimed with
+   `SDL_ClaimWindowForGPUDevice`, presenting the whole world through its
+   swapchain. It side-steps the layer conflict by construction (the Metal layer
+   is on another window) and removes the readback from the path entirely. What it
+   does not do is make that window the game: the HUD, clouds, sun, entities and
+   input all still belong to Minecraft's GL path, and the player drives the game
+   from the GL window.
 3. **Replace GL wholesale** for the whole frame. Correct long-term, far larger
    than a probe, and requires owning the display loop. Not started.
 
 ## What is next
 
-The composite proves the boundary; it is not the renderer. Claim 7 reordered this
-list: transport is cheap, so the work that matters is what gets rendered and
-where it is drawn, not how the pixels cross to GL.
+Claims 18 and 19 put a whole world on screen; what is left is everything else a
+frame has, and the cost of drawing it.
+
+- **A buffer per section, not a buffer per frame.** The vertices are world space
+  and never change when the camera moves, so re-packing them every frame is pure
+  waste: it is what makes a 2000-section view cost 100 ms a frame. Upload each
+  section's mesh once into its own vertex and index buffer, keep them in a
+  cache keyed by the capture, and draw with `CameraOffset` alone.
+- **Mip the atlas.** `SDL_GenerateMipmapsForGPUTexture` plus a linear mip filter
+  removes the speckle on distant leaves and grass.
+- **The rest of the frame.** Clouds and the sun/moon come from
+  `CloudRenderer`/`SkyRenderer`, entities from `EntityRenderDispatcher`, the HUD
+  from `Gui` — each a separate renderer with its own shader and vertex format.
+  The sky fill and the fog block are already here; what is missing is everything
+  drawn over them.
+- **Input, or a decision not to have any.** A presentation window with no input
+  is a viewer. Making the SDL window playable means either forwarding events into
+  GLFW (fragile) or replacing the game's window and input loop outright (shape 3
+  above), which is the point where "replace the GL path" stops being an
+  experiment.
+- **Then the frame, not the triangle.** Once a section draws, render a whole
+  view offscreen and composite it — the composite path from claim 6 already
+  exists, so what is new is the render target structure (vanilla has around ten),
+  clearing rules, and the cost at window resolution.
+- **Make the composite a real render target.** Today the overlay is a GUI blit
+  in a diagnostic window. The next question is where SDL_GPU output belongs in a
+  frame: over the world, instead of the world, or as a post process.
 
 - **The game's camera and per-draw state.** Claim 15 draws a section with fitted,
   made-up matrices. Vanilla computes `ModelViewMat`, `Projection`, `ChunkPosition`
@@ -1156,6 +1317,13 @@ tools/build-shadercross.sh                   # build SDL_shadercross (vendored, 
 ./gradlew runClient                          # probe only; safe, read-only
 ./gradlew runClient -PthermiteDemoWindow     # SDL-owned window + pixel readback
 ./gradlew runClient -PthermiteComposite      # composite into the game's GL frame
+./gradlew runClient -PthermiteWholeViewWindow --args='--quickPlaySingleplayer "Thermite Test"'
+                                             # the world in a window SDL owns and claims;
+                                             # refuses other saves, writes
+                                             # run/thermite-sdl-window-frame.png and
+                                             # run/thermite-gl-frame.png
+/usr/bin/python3 tools/window-list.py --owner java --size 854x508
+                                             # what the window server has on screen
 tools/check-ffi.sh                           # struct layout audit vs SDL3 headers
 ```
 

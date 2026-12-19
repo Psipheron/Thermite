@@ -349,6 +349,30 @@ public final class SdlNative {
             FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS), SDL);
 
     /**
+     * {@code bool SDL_SetWindowPosition(SDL_Window*, int x, int y)}. Moves the
+     * window to a position in screen points, returning true on success.
+     *
+     * <p>Used to put a window somewhere known rather than wherever the window
+     * server decides: a known position is what makes "is this window on screen?"
+     * answerable from outside the process, and two windows of the same size at
+     * different positions are distinguishable, where two windows on top of each
+     * other are not.
+     */
+    public static final MethodHandle SDL_SetWindowPosition = downcall("SDL_SetWindowPosition",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT), SDL);
+
+    /**
+     * {@code bool SDL_GetWindowPosition(SDL_Window*, int *x, int *y)}. Writes the
+     * window's position in screen points and returns true on success. Reads back
+     * what {@link #SDL_SetWindowPosition} asked for, which is not necessarily
+     * what the manager did.
+     */
+    public static final MethodHandle SDL_GetWindowPosition = downcall("SDL_GetWindowPosition",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
      * {@code bool SDL_GetWindowSizeInPixels(SDL_Window*, int *w, int *h)}.
      * Writes the drawable size in <em>pixels</em> (not points) to the two
      * out-params and returns true on success. Differs from the point size on
@@ -974,6 +998,12 @@ public final class SdlNative {
 
     /** {@code SDL_GPU_BLENDFACTOR_ONE=2}. */
     public static final int SDL_GPU_BLENDFACTOR_ONE = 2;
+
+    /** {@code SDL_GPU_BLENDFACTOR_SRC_ALPHA=7}. */
+    public static final int SDL_GPU_BLENDFACTOR_SRC_ALPHA = 7;
+
+    /** {@code SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA=8}. */
+    public static final int SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA = 8;
 
     // Blend ops.
     /** {@code SDL_GPU_BLENDOP_INVALID=0}. */

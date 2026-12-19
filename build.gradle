@@ -49,6 +49,16 @@ loom {
 				property 'thermite.wholeView', 'true'
 				property 'thermite.testWorld', 'Thermite Test'
 			}
+			// Opt-in: draw the whole world with SDL_GPU into a window SDL owns and
+			// claims, presented through that window's swapchain. Needs a world for
+			// its section meshes and the disposable save, like the whole-view
+			// composite:
+			//   ./gradlew runClient -PthermiteWholeViewWindow \
+			//       --args='--quickPlaySingleplayer "Thermite Test"'
+			if (project.hasProperty('thermiteWholeViewWindow')) {
+				property 'thermite.wholeViewWindow', 'true'
+				property 'thermite.testWorld', 'Thermite Test'
+			}
 			if (project.hasProperty('thermiteSectionDraw')) {
 				property 'thermite.sectionDraw', 'true'
 				property 'thermite.testWorld', 'Thermite Test'
@@ -80,7 +90,8 @@ tasks.register('prepareTestWorld', Copy) {
 }
 
 tasks.matching { it.name == 'runClient' }.configureEach {
-	if (project.hasProperty('thermiteSectionDraw')) {
+	if (project.hasProperty('thermiteSectionDraw')
+			|| project.hasProperty('thermiteWholeViewWindow')) {
 		dependsOn 'prepareTestWorld'
 	}
 }

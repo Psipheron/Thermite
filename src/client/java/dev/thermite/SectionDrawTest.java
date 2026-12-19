@@ -222,7 +222,7 @@ final class SectionDrawTest {
      * that straddle its near plane, and those are the ones the whole-view check cannot
      * project. Forty blocks of clearance gives the view a horizon.
      */
-    private static boolean positionForView(Logger log, Minecraft client) {
+    static boolean positionForView(Logger log, Minecraft client) {
         var level = client.level;
         var player = client.player;
         var server = client.getSingleplayerServer();
@@ -241,6 +241,11 @@ final class SectionDrawTest {
         var serverPlayer = players.get(0);
         serverPlayer.teleportTo(server.overworld(), x + 0.5, targetY, z + 0.5,
                 java.util.Set.of(), serverPlayer.getYRot(), 35f, true);
+        // Hover rather than fall: a camera that keeps moving changes which sections
+        // are visible every frame, and a renderer that rebuilds its frame for the
+        // visible set then rebuilds it every frame for ever.
+        serverPlayer.getAbilities().flying = true;
+        serverPlayer.onUpdateAbilities();
         log.info("Thermite: moved to ({}, {}, {}) at surface {} looking down, for the "
                         + "whole-view pass", x + 0.5, targetY, z + 0.5, surface);
         return true;
@@ -254,7 +259,7 @@ final class SectionDrawTest {
      * level.dat} — a copy keeps the original's level name, which would hide exactly
      * the mistake this check is for.
      */
-    private static String saveFolder(Minecraft client) {
+    static String saveFolder(Minecraft client) {
         try {
             var server = client.getSingleplayerServer();
             if (server == null) {
