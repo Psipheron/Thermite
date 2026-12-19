@@ -263,13 +263,12 @@ public final class EntityCapture {
             PENDING.clear();
         }
         PENDING.add(new Batch(vertices, vertexCount, null, false, vertexCount / 4 * 6,
-                // Identity, not the matrix current at the harvest: particle vertices are
-                // already built relative to the camera (ParticleEngine.extract subtracts
-                // it), and the game's particle pass draws them with no further transform.
-                // Baking the entity-style matrix here put every quad off screen - the box
-                // came back [0, 0, 0, 0] with sane vertices going in, which is what a
-                // double transform looks like.
-                WholeViewScene.IDENTITY, name, atlas, ParticleCapture.LAYOUT, Kind.PARTICLE,
+                // The frame's view matrix, applied at draw time - see EntityLayer.draw.
+                // Particle vertices are built relative to the camera *position* but not
+                // rotated into view space, so identity leaves them unrotated and they land
+                // nowhere; the matrix current at the harvest is whatever pass happened to
+                // be running, not this one.
+                null, name, atlas, ParticleCapture.LAYOUT, Kind.PARTICLE,
                 System.nanoTime()));
     }
 

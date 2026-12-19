@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including thirty-eight conclusions that were wrong and are
+than re-deriving it — including thirty-nine conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1591,6 +1591,36 @@ Two mixin lessons paid for here. A mixin class is not a type another mixin can c
 mixin implements; and everything in `dev.thermite.mixin` is owned by the mixin config, so
 such interfaces cannot live there either ("is in a defined mixin package") — both were
 startup crashes, not wrong pixels.
+
+**36. Particles: captured, drawn, and not on screen - the data does not survive to the draw.**
+
+The capture runs, the vertices it produces are right, and the batch is drawn; the window
+still shows nothing. Two diagnostics had to be fixed before that sentence could be written
+honestly, and one of them was hiding a real bug elsewhere:
+
+- `box()` multiplied the batch's byte offset by the pitch before using it, so every batch that
+  was not first read past where it lived. Entities happened to start at offset 0, so their
+  boxes were sane and the diagnostic looked trustworthy.
+- The particle burst was spawned at the player's feet and measured two seconds later, by which
+  time it was 10 blocks off to the side: `viewport box [-530, 918, -114, 1343]` with positions
+  `(-10.3, -4.3, -5.5)`. Drawn, and nowhere near the frame.
+
+Spawned in front of the camera instead, the positions the draw sees are garbage:
+
+```
+entity particle textures/atlas/particles.png — viewport box [0, 0, 0, 0]
+    positions (NaN, 0.6875, 0.40625) (-40.87685, -101.54072, NaN)
+              (0.9921875, 63.87637, -40.82811) (9.18355E-40, 2.2040519E-38, -1.9567448E-31)
+```
+
+`0.6875`, `0.40625` and `0.9921875` are UV values sitting where positions should be, so the
+bytes that reach the draw are shifted with respect to the layout the draw believes in, and
+the rest is uninitialised. The capture's own log of the same vertex, taken before the pack,
+reads `(-9.03, -7.73, -1.72), uv (0.75, 0.66)` - correct. So the fault is between the sink and
+the draw: the stride or the offset used when the sinks' output is copied into the frame's
+buffer does not match the layout's pitch (28), and the next session starts by asserting that
+one vertex's bytes are identical at the three points they exist - the arena, the batch, and
+the packed buffer.
 
 ## Things we got wrong
 

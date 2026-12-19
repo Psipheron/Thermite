@@ -324,7 +324,12 @@ final class EntityLayer implements AutoCloseable {
         for (Packed entry : packed) {
             EntityCapture.Batch batch = entry.batch();
             System.arraycopy(batch.vertices(), 0, vertexData, vertexOffset, batch.vertices().length);
-            bake(vertexData, vertexOffset, batch.vertexCount(), batch.modelView(), batch.layout());
+            // A batch that carries its own matrix is baked with it; a particle layer carries
+            // none, because its vertices are camera-relative and the transform that takes
+            // them into view space is the frame's own view matrix - the same one the terrain
+            // pass pushes.
+            float[] matrix = batch.modelView() != null ? batch.modelView() : frame.view();
+            bake(vertexData, vertexOffset, batch.vertexCount(), matrix, batch.layout());
             int base = entry.vertexBase();
             if (batch.indices() != null) {
                 if (batch.indices32()) {
@@ -436,10 +441,25 @@ final class EntityLayer implements AutoCloseable {
             EntityCapture.Batch batch = entry.batch();
             String key = batch.renderType() + " " + batch.texture();
             if (reportedBoxes.size() < 64 && reportedBoxes.add(key)) {
-                log.info("Thermite: entity {} — {}, viewport box {}", batch.renderType(),
-                        batch.texture(), box(vertexData, entry, frame));
+                log.info("Thermite: entity {} — {}, viewport box {} {}", batch.renderType(),
+                        batch.texture(), box(vertexData, entry, frame),
+                        batch.kind() == EntityCapture.Kind.PARTICLE
+                                ? "positions " + positions(vertexData, entry) : "");
             }
         }
+    }
+
+    /** The first few baked positions, so a degenerate box can be read as NaN or as a place. */
+    private static String positions(byte[] vertexData, Packed entry) {
+        int pitch = entry.batch().layout().pitch();
+        StringBuilder text = new StringBuilder();
+        for (int v = 0; v < Math.min(4, entry.batch().vertexCount()); v++) {
+            java.nio.FloatBuffer floats = ByteBuffer.wrap(vertexData, entry.vertexBase() + v * pitch,
+                    12).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+            text.append('(').append(floats.get(0)).append(", ").append(floats.get(1))
+                    .append(", ").append(floats.get(2)).append(") ");
+        }
+        return text.toString();
     }
 
     /** Screen bounding box of one batch through the frame's projection and viewport. */
@@ -453,7 +473,10 @@ final class EntityLayer implements AutoCloseable {
         float maxY = -Float.MAX_VALUE;
         boolean any = false;
         for (int v = 0; v < entry.batch().vertexCount(); v++) {
-            int at = entry.vertexBase() * pitch + v * pitch;
+            // vertexBase is already a byte offset into the packed buffer; multiplying it by
+            // the pitch read past the end for every batch that was not first, which is why
+            // a batch's box could come back as [0, 0, 0, 0] while its vertices were fine.
+            int at = entry.vertexBase() + v * pitch;
             java.nio.FloatBuffer floats = ByteBuffer.wrap(vertexData, at, 12)
                     .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
             float x = floats.get(0);

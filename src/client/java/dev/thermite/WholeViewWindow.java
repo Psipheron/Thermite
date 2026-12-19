@@ -361,14 +361,19 @@ final class WholeViewWindow {
         // frame that gets compared against the game's own is then a frame with a screen
         // open, which is the only way "the inventory draws" becomes a number. Opening it
         // later measured the HUD and said nothing about a screen.
-        if (DEBUG_LAYERS && !debugLayersDone && frames > SCREEN_FRAME && minecraft.player != null
+        if (DEBUG_LAYERS && !debugLayersDone && frames > 130 && minecraft.player != null
                 && minecraft.level != null) {
             debugLayersDone = true;
             var player = minecraft.player;
-            for (int i = 0; i < 32; i++) {
+            // Three blocks in front of the camera, not at the player's feet: a burst spawned
+            // at the player and left to drift is somewhere else by the time a frame is
+            // measured, which is exactly how "the particles are drawn" and "the particles are
+            // on screen" came apart. This puts them where the camera is looking.
+            var at = player.getEyePosition().add(player.getLookAngle().scale(3.0));
+            for (int i = 0; i < 48; i++) {
                 minecraft.level.addParticle(net.minecraft.core.particles.ParticleTypes.FLAME,
-                        player.getX(), player.getY() + 1.0, player.getZ(),
-                        (i % 8 - 4) * 0.02, 0.02, (i / 8 - 2) * 0.02);
+                        at.x + (i % 8) * 0.12 - 0.5, at.y + (i / 16) * 0.12, at.z,
+                        0.0, 0.01, 0.0);
             }
             // A thrown item, because that is the shape the packed normal broke: the ender
             // pearl, snowball and potion all draw as core/rendertype_item_entity_translucent_cull
@@ -386,7 +391,7 @@ final class WholeViewWindow {
                     + "exercise the particle and item-entity programs; the line program is "
                     + "exercised by whatever vanilla draws as lines", 32);
         }
-        if (OPEN_INVENTORY && !screenOpened && frames > SCREEN_FRAME && minecraft.player != null) {
+        if (OPEN_INVENTORY && !screenOpened && frames > 130 && minecraft.player != null) {
             screenOpened = true;
             log.info("Thermite: SDL window view — opening the inventory to exercise a screen's "
                     + "GUI pipelines");
