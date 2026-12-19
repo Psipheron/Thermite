@@ -90,6 +90,18 @@ public final class EntityCapture {
         ENTITY,
         /** {@code core/rendertype_item_entity_translucent_cull}: items on the ground. */
         ITEM,
+        /**
+         * {@code core/particle}: the particles vanilla draws through the render-type
+         * funnel. Weather is the same program but is drawn by {@link WeatherLayer}, which
+         * owns the rain and snow textures, so a weather batch is not captured here.
+         */
+        PARTICLE,
+        /**
+         * {@code core/rendertype_lines}: the F3+B hitboxes and every other debug line —
+         * a LINELIST with no texture and no depth test, which is why "hitboxes do not
+         * draw" was a pipeline-topology question and not a capture one.
+         */
+        LINES,
     }
 
     private static final List<Batch> PENDING =
@@ -159,7 +171,14 @@ public final class EntityCapture {
 
             String text = String.valueOf(type);
             Identifier texture = textureOf(text);
-            if (texture == null) {
+            if (texture == null && kind != Kind.LINES) {
+                // A line batch has no texture at all: its colour comes from the vertex.
+                // Anything else that names no texture is named here, once, because the
+                // reason a kind of geometry never appears is usually this line.
+                if (REPORTED.add("no-texture " + shortName(text))) {
+                    LOG.info("Thermite: {} has no texture in its render type — {}",
+                            shortName(text), text);
+                }
                 droppedForTexture++;
                 return;
             }
@@ -177,7 +196,11 @@ public final class EntityCapture {
             }
             PENDING.add(new Batch(vertices, mesh.drawState().vertexCount(), indices, indices32,
                     mesh.drawState().indexCount(), modelView, name, texture,
-                    MinecraftVertexFormats.layout(mesh.drawState().format()), kind,
+                    kind == Kind.LINES
+                            // SDL has no BYTE x3: the normal is dropped rather than the batch.
+                            ? MinecraftVertexFormats.layoutIgnoring(mesh.drawState().format(),
+                                    "Normal")
+                            : MinecraftVertexFormats.layout(mesh.drawState().format()), kind,
                     System.nanoTime()));
         } catch (Throwable ignored) {
             // The capture must never break the frame it is observing.
@@ -229,6 +252,12 @@ public final class EntityCapture {
         }
         if (shader.endsWith("core/rendertype_item_entity_translucent_cull")) {
             return Kind.ITEM;
+        }
+        if (shader.endsWith("core/rendertype_lines")) {
+            return Kind.LINES;
+        }
+        if (shader.endsWith("core/particle") && !shortName(String.valueOf(type)).startsWith("weather")) {
+            return Kind.PARTICLE;
         }
         return null;
     }

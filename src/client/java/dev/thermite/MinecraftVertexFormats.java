@@ -38,6 +38,21 @@ final class MinecraftVertexFormats {
      *                               Minecraft's offsets are not the packed ones
      */
     static SdlGpuVertexFormat.Layout layout(VertexFormat format) {
+        return layoutIgnoring(format);
+    }
+
+    /**
+     * As {@link #layout(VertexFormat)}, omitting the named elements.
+     *
+     * <p>SDL has no three-component {@code BYTE} format, so a format carrying Minecraft's
+     * packed normal cannot be described as it stands — and the line programs need exactly
+     * that ({@code Position, Color, Normal}). Dropping the element rather than the batch
+     * leaves the shader's {@code Normal} input unbound, which Metal reads as zero: the
+     * lines shader uses it only to widen each line along its own normal, so a zero normal
+     * draws a one-pixel line instead of a three-pixel one. The offsets and pitch stay the
+     * game's own, so nothing has to be repacked.
+     */
+    static SdlGpuVertexFormat.Layout layoutIgnoring(VertexFormat format, String... skip) {
         List<SdlGpuVertexFormat.Element> elements = new ArrayList<>();
         List<Integer> offsets = new ArrayList<>();
         int expected = 0;
@@ -47,8 +62,15 @@ final class MinecraftVertexFormats {
                 throw new IllegalStateException("element " + format.getElementName(element)
                         + " sits at " + offset + ", but packed vertices put it at " + expected);
             }
-            elements.add(new SdlGpuVertexFormat.Element(format.getElementName(element),
-                    type(element.type()), element.count()));
+            String name = format.getElementName(element);
+            boolean omitted = false;
+            for (String skipped : skip) {
+                omitted |= skipped.equals(name);
+            }
+            if (!omitted) {
+                elements.add(new SdlGpuVertexFormat.Element(name,
+                        type(element.type()), element.count()));
+            }
             offsets.add(offset);
             expected += element.byteSize();
         }

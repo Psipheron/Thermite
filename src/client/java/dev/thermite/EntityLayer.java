@@ -173,6 +173,10 @@ final class EntityLayer implements AutoCloseable {
                     EntityCapture.Kind.ENTITY, "core/entity"));
             layer.programs.put(EntityCapture.Kind.ITEM, compile(log, device, compiler, corpus,
                     EntityCapture.Kind.ITEM, "core/rendertype_item_entity_translucent_cull"));
+            layer.programs.put(EntityCapture.Kind.PARTICLE, compile(log, device, compiler, corpus,
+                    EntityCapture.Kind.PARTICLE, "core/particle"));
+            layer.programs.put(EntityCapture.Kind.LINES, compile(log, device, compiler, corpus,
+                    EntityCapture.Kind.LINES, "core/rendertype_lines"));
         } catch (Throwable t) {
             layer.close();
             throw t;
@@ -253,8 +257,14 @@ final class EntityLayer implements AutoCloseable {
         // The entity program is a cutout: opaque for the depth buffer, no blending. The
         // item program is translucent in vanilla and its shader already discards alpha
         // below 0.1.
-        boolean translucent = kind == EntityCapture.Kind.ITEM;
-        program.pipeline = device.createGraphicsPipeline(SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+        // Lines are a different topology, and getting that wrong is not a subtle wrong
+        // pixel: a line list drawn as triangles connects vertices that never formed a
+        // triangle, so an F3+B box comes out as a web between entities.
+        int topology = kind == EntityCapture.Kind.LINES
+                ? SDL_GPU_PRIMITIVETYPE_LINELIST : SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        boolean translucent = kind == EntityCapture.Kind.ITEM
+                || kind == EntityCapture.Kind.PARTICLE;
+        program.pipeline = device.createGraphicsPipeline(topology,
                 colourFormat, depthFormat, input,
                 program.vs, program.fs, SDL_GPU_CULLMODE_NONE,
                 /* blend= */ translucent, /* depthWrite= */ !translucent, /* depthTest= */ true);
@@ -292,7 +302,12 @@ final class EntityLayer implements AutoCloseable {
                 skipped++;
                 continue;
             }
-            int count = batch.indexCount() > 0 ? batch.indexCount() : (batch.vertexCount() / 4) * 6;
+            int count = batch.indexCount() > 0 ? batch.indexCount()
+                    : batch.kind() == EntityCapture.Kind.LINES
+                            // A line list with no indices is 0,1, 2,3, ... — one index per
+                            // vertex, two per line.
+                            ? batch.vertexCount()
+                            : (batch.vertexCount() / 4) * 6;
             packed.add(new Packed(batch, vertices, indexCount, count));
             vertexBytes += batch.vertices().length;
             indexCount += count;
@@ -324,6 +339,10 @@ final class EntityLayer implements AutoCloseable {
                     for (int i = 0; i < entry.count(); i++) {
                         indexData[indexOffset + i] = (short) ((source.get(i) & 0xFFFF) + base);
                     }
+                }
+            } else if (batch.kind() == EntityCapture.Kind.LINES) {
+                for (int i = 0; i < entry.count(); i++) {
+                    indexData[indexOffset + i] = (short) (base + i);
                 }
             } else {
                 // Vanilla leaves the index buffer null for quad batches and lets the
@@ -359,8 +378,9 @@ final class EntityLayer implements AutoCloseable {
             int noTexture = 0;
             Program bound = null;
             for (Packed entry : packed) {
-                SdlGpuTexture texture = texture(entry.batch().texture());
-                if (texture == null) {
+                boolean textured = entry.batch().texture() != null;
+                SdlGpuTexture texture = textured ? texture(entry.batch().texture()) : null;
+                if (textured && texture == null) {
                     noTexture++;
                     continue;
                 }
@@ -377,7 +397,9 @@ final class EntityLayer implements AutoCloseable {
                     bindVertexSamplers(pass, program);
                     bound = program;
                 }
-                pass.bindFragmentSamplers(0, texture, sampler);
+                if (texture != null) {
+                    pass.bindFragmentSamplers(0, texture, sampler);
+                }
                 pass.drawIndexedPrimitives(entry.count(), 1, entry.firstIndex(), 0, 0);
                 drawn++;
             }

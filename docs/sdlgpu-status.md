@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including thirty-four conclusions that were wrong and are
+than re-deriving it — including thirty-five conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1457,6 +1457,42 @@ isolates the mip levels, and this one is only "the sampler is closer to vanilla'
 true by default because the reference frame is drawn by the game's own GL path and nothing
 has been removed yet; the flag exists so that keeping both windows stays a deliberate mode
 once GL starts coming out, rather than something that quietly disappears with it.
+
+**32. Lines: the block outline and the hitboxes draw, as a line list.**
+
+The entity funnel refused four render types by name - `lines`, `debug_point`,
+`entity_shadow`, `leash` - and `lines` is the one that mattered: the block outline, the
+hitboxes, and everything else vanilla draws with `core/rendertype_lines`. It was refused
+because the capture had no kind for it, and it could not simply be added: SDL has no
+three-component `BYTE` format and the line vertex format ends in Minecraft's packed
+normal (`Position, Color, Normal`, pitch 20). The normal is now *omitted* from the layout
+rather than the batch being dropped (`MinecraftVertexFormats.layoutIgnoring`), which leaves
+the shader's `Normal` input unbound and read as zero: the lines shader uses it only to
+widen each line along its own normal, so the line is one pixel instead of three.
+
+Two more things were topology, not capture:
+
+- A line list drawn as `TRIANGLELIST` connects vertices that never formed a triangle, so
+  the box comes out as a web. `pipeline` now picks `LINELIST` for `Kind.LINES`.
+- A line batch has no texture; the capture demanded one and its indices are `0,1, 2,3, ...`
+  rather than the quad pattern.
+
+```
+entity program core/rendertype_lines ready — blocks vertex=[Globals, DynamicTransforms, Projection] fragment=[Fog, DynamicTransforms]
+entity batch lines — texture null, 116 vertices, 174 indices
+entities 11/11 batches (3600 vertices last), 0 without a texture
+```
+
+`-PthermiteDebugLayers` spawns 32 particles and is what exercises the rest of this.
+
+*And particles are still not drawn, for a different reason.* `core/particle` is compiled
+(weather already used it), `Kind.PARTICLE` captures anything drawn with it through
+`RenderType.draw` - and 32 spawned flame particles produced **no batch at all**: not
+captured, not refused, not named. So particles in this version do not go through the
+render-type funnel the capture observes, and the next step is to find the path they do
+take (the submit-node collector, most likely) rather than to add a filter. A kind that
+never matches and a kind that matches nothing look identical in a draw count; they are
+told apart by the capture log, which is why it names every batch it refuses.
 
 ## Things we got wrong
 

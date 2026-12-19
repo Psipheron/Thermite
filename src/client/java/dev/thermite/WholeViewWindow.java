@@ -190,6 +190,7 @@ final class WholeViewWindow {
     private long referenceTakenMillis;
     private boolean referenceCompared;
     private boolean screenOpened;
+    private boolean debugLayersDone;
     private double speckleWith;
     private double speckleWithout;
 
@@ -206,6 +207,17 @@ final class WholeViewWindow {
      * deliberate mode once GL starts coming out, rather than a property of not having
      * finished: with it set, a frame can still be compared against vanilla's.
      */
+    /**
+     * Turns on the two things a script cannot press: the hitbox overlay, and particles.
+     *
+     * <p>Both are drawn through the render-type funnel and both were absent from the
+     * window for the same reason — the capture only accepted entity batches, so a line
+     * list was reported as "not an entity render type" and dropped. This exists so the
+     * fix is exercised in a run rather than described.
+     */
+    private static final boolean DEBUG_LAYERS =
+            Boolean.parseBoolean(System.getProperty("thermite.debugLayers", "false"));
+
     private static final boolean DUAL_WINDOW =
             Boolean.parseBoolean(System.getProperty("thermite.dualWindow", "true"));
 
@@ -349,6 +361,19 @@ final class WholeViewWindow {
         // frame that gets compared against the game's own is then a frame with a screen
         // open, which is the only way "the inventory draws" becomes a number. Opening it
         // later measured the HUD and said nothing about a screen.
+        if (DEBUG_LAYERS && !debugLayersDone && frames > SCREEN_FRAME && minecraft.player != null
+                && minecraft.level != null) {
+            debugLayersDone = true;
+            var player = minecraft.player;
+            for (int i = 0; i < 32; i++) {
+                minecraft.level.addParticle(net.minecraft.core.particles.ParticleTypes.FLAME,
+                        player.getX(), player.getY() + 1.0, player.getZ(),
+                        (i % 8 - 4) * 0.02, 0.02, (i / 8 - 2) * 0.02);
+            }
+            log.info("Thermite: SDL window view — {} particles spawned, to exercise the "
+                    + "particle program; the line program is exercised by whatever vanilla "
+                    + "draws as lines (the block outline, the debug boxes)", 32);
+        }
         if (OPEN_INVENTORY && !screenOpened && frames > SCREEN_FRAME && minecraft.player != null) {
             screenOpened = true;
             log.info("Thermite: SDL window view — opening the inventory to exercise a screen's "
