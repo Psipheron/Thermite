@@ -152,14 +152,13 @@ final class WholeViewScene {
             // Origin-baked vertices, so the shader needs one camera offset for the
             // entire frame rather than a uniform per section (SDL_GPU takes four
             // pushes per slot).
-            byte[] baked = SectionMeshCapture.baked(drawn.get(i));
-            System.arraycopy(baked, 0, vertices, vertexCursor, baked.length);
+            int baked = SectionMeshCapture.bakedInto(drawn.get(i), vertices, vertexCursor);
             short[] sectionIndices = SdlGpuQuadIndex.expand(drawn.get(i).vertexCount());
             System.arraycopy(sectionIndices, 0, indices, indexCursor, sectionIndices.length);
             vertexStart[i] = vertexCursor / LAYOUT.pitch();
             firstIndex[i] = indexCursor;
             indexLength[i] = sectionIndices.length;
-            vertexCursor += baked.length;
+            vertexCursor += baked;
             indexCursor += sectionIndices.length;
         }
         return new WholeViewScene(signature(frame), vertices, indices, vertexStart, firstIndex,

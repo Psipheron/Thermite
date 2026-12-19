@@ -1104,11 +1104,21 @@ the way, framing every image and covering the edge of the view. The marker is no
 64×64 square in the corner, drawn last with the depth test off: the same measurement
 (441 sampled pixels against 456 expected) without the furniture.
 
-**96 MiB is not enough meshes.** The store's budget evicted sections faster than
-they were rebuilt once a camera moved, and the progress line showed it as holes:
-`209 with no mesh`, then `1421 with no mesh`. It is now 512 MiB, with the baked
-copy no longer cached per section (which had doubled the store's memory for the
-life of the process).
+**96 MiB is not enough meshes — and 512 MiB is not either, for a different
+reason.** The store's budget evicted sections faster than they were rebuilt once a
+camera moved, and the progress line showed it as holes: `209 with no mesh`, then
+`1421 with no mesh`. Raising it to a fixed 512 MiB fixed the holes and then, after
+twenty-two minutes of flying, killed the renderer:
+
+```
+Thermite: SDL window view failed (java.lang.OutOfMemoryError: Java heap space)
+```
+
+The budget was never the whole cost: a 7-million-vertex frame is another 224 MB of
+packed vertices, and the scene baked each mesh into a fresh array before copying it
+into the frame's. The budget is now a quarter of the heap (64–512 MiB) and
+`bakedInto` writes straight into the frame's array. A fixed budget that ignores the
+allocation it exists to feed is not a budget.
 
 ## Why we are not claiming Minecraft's window
 

@@ -57,7 +57,20 @@ public final class SectionMeshCapture {
      * camera pushed sections out faster than they were rebuilt, which showed up as
      * holes in the world ("209 sections with no mesh" in a progress line).
      */
-    private static final long MESH_BUDGET_BYTES = 512L * 1024 * 1024;
+    private static final long MESH_BUDGET_BYTES = budget();
+
+    /**
+     * A quarter of the heap, at most 512 MiB and at least 64 MiB.
+     *
+     * <p>A fixed budget was wrong in both directions: at 96 MiB it evicted sections
+     * in a large view, and at 512 MiB it left no room for the frame that reads it —
+     * a 7-million-vertex frame is another 224 MB of packed vertices, and the client
+     * died of `OutOfMemoryError` after twenty minutes.
+     */
+    private static long budget() {
+        long quarter = Runtime.getRuntime().maxMemory() / 4;
+        return Math.min(512L * 1024 * 1024, Math.max(64L * 1024 * 1024, quarter));
+    }
 
     private record Key(int x, int y, int z, String layer) {}
 
@@ -82,23 +95,27 @@ public final class SectionMeshCapture {
     }
 
     /**
-     * The mesh with its section origin added to every vertex position, cached.
+     * Writes the mesh with its section origin added to every vertex position into
+     * {@code destination} at {@code offset}, and returns the bytes written.
      *
      * <p>{@code terrain.vsh} adds {@code (ChunkPosition - CameraBlockPos) +
      * CameraOffset} per draw, which needs a uniform push per section — and SDL_GPU
      * applies only four pushes per slot in a pass. Baking the origin in leaves the
      * camera offset as one value for the whole frame: a single push for every
      * section in the view.
+     *
+     * <p>Baking straight into the caller's buffer rather than returning a copy is
+     * what keeps a big frame from needing the geometry twice: a 7-million-vertex
+     * view is 224 MB, and a per-mesh copy on top of the packed result was enough to
+     * exhaust the client's heap ("OutOfMemoryError: Java heap space" after twenty
+     * minutes of flying, with the mesh store also holding half a gigabyte).
      */
-    public static byte[] baked(Captured captured) {
-        // No cache: a baked copy is half the size of the mesh it came from, and
-        // keeping one per captured section doubled the store's memory for as long
-        // as the process lived. A renderer that rebuilds only when the view changes
-        // asks for this once per section per rebuild, so the cost is the copy.
-        byte[] vertices = captured.vertices().clone();
+    public static int bakedInto(Captured captured, byte[] destination, int offset) {
+        byte[] source = captured.vertices();
+        System.arraycopy(source, 0, destination, offset, source.length);
         int positionOffset = captured.layout().offsets().get(0);
         int stride = captured.layout().pitch() / Float.BYTES;
-        java.nio.FloatBuffer floats = ByteBuffer.wrap(vertices)
+        java.nio.FloatBuffer floats = ByteBuffer.wrap(destination, offset, source.length)
                 .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
         for (int v = 0; v < captured.vertexCount(); v++) {
             int base = v * stride + positionOffset / Float.BYTES;
@@ -106,7 +123,7 @@ public final class SectionMeshCapture {
             floats.put(base + 1, floats.get(base + 1) + captured.originY());
             floats.put(base + 2, floats.get(base + 2) + captured.originZ());
         }
-        return vertices;
+        return source.length;
     }
 
     /** How many sections' meshes are held, and how many bytes they take. */
