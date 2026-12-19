@@ -170,6 +170,9 @@ final class WholeViewWindow {
     private SdlGpuTexture lightmap;
 
     private WholeViewScene scene;
+
+    /** The reusable vertex array a rebuild fills; see {@link WholeViewScene.Scratch}. */
+    private final WholeViewScene.Scratch scratch = new WholeViewScene.Scratch();
     private WholeViewScene.Buffers buffers;
     private long lastBuildNanos;
 
@@ -555,7 +558,7 @@ final class WholeViewWindow {
                 return true;   // keep the last frame's geometry; see REBUILD_INTERVAL_NANOS
             }
         }
-        WholeViewScene rebuilt = WholeViewScene.build(frame);
+        WholeViewScene rebuilt = WholeViewScene.build(frame, scratch);
         if (rebuilt == null) {
             return false;
         }
@@ -1045,7 +1048,7 @@ final class WholeViewWindow {
                         + "{} stored meshes ({} KiB), weather {} frames ({} vertices last), "
                         + "entities {}/{} batches ({} vertices last), {} without a texture, "
                         + "{} stale, lightmap {}, fog {}, GUI {}, pushes {}, "
-                        + "heap {} MiB, swapchain {}x{}, {} fps, {} ms per frame",
+                        + "heap {}, swapchain {}x{}, {} fps, {} ms per frame",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
                         - scene.nearPlane()), scene.vertexCount(), SectionMeshCapture.held(),
@@ -1053,16 +1056,38 @@ final class WholeViewWindow {
                 weather.lastVertices(), entities.lastBatches(), entities.lastCaptured(),
                 entities.lastVertices(), entities.lastSkippedTexture(), EntityCapture.stale(),
                 lightmapLayer.describe(), fogDescription(frame), gui.describe(),
-                WholeViewScene.pushCounts(), heapMiB(),
+                WholeViewScene.pushCounts(), heapDescription(),
                 swapchain.width(), swapchain.height(),
                 Math.round(fps), Math.round(1000.0 / Math.max(1.0, fps)));
     }
 
-    /** Heap in use, so a leak shows up in the progress line rather than as an OOM. */
-    private static long heapMiB() {
+    /**
+     * Heap in use against its ceiling, and - every ten seconds - what of it survives a
+     * collection.
+     *
+     * <p>The two answer different questions and the difference is the whole memory
+     * story. If the heap sits near its ceiling and the live set is a fraction of it, the
+     * renderer is *churning*: it is allocating and dropping hundreds of megabytes a
+     * second, and GC has no choice but to run flat out. If the live set is the whole
+     * heap, it is holding the memory and something has to be freed. Forcing the
+     * collection is the only way to tell them apart, which is why it is here and not
+     * left to a profiler: it has to be the same process that drew the frames.
+     */
+    private String heapDescription() {
         Runtime runtime = Runtime.getRuntime();
-        return (runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024);
+        long usedMiB = (runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024);
+        long maxMiB = runtime.maxMemory() / (1024 * 1024);
+        long now = System.nanoTime();
+        if (now - lastCollectionNanos < 10_000_000_000L) {
+            return usedMiB + "/" + maxMiB + " MiB";
+        }
+        lastCollectionNanos = now;
+        System.gc();
+        long liveMiB = (runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024);
+        return usedMiB + "/" + maxMiB + " MiB, " + liveMiB + " live after a collection";
     }
+
+    private long lastCollectionNanos = System.nanoTime();
 
     /**
      * The captured fog, plus whether its colour is the same one this frame was

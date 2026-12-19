@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including thirty-two conclusions that were wrong and are
+than re-deriving it — including thirty-three conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1313,6 +1313,37 @@ in total, thirty of them the startup burst where each texture is first seen and 
 re-read as its content settles, and the steady state **exactly five reads per 30 s** —
 one per texture, all of them the age net. Before the three guards it was eighty.
 
+**28. What the heap is actually made of: 1413 MiB live, 2048 used, and 590 of the live set is ours.**
+
+The window's progress line carries the heap against its ceiling and, every ten
+seconds, what survives a forced collection. The two numbers answer different questions,
+and only both together say whether the renderer is *holding* memory or *churning*
+through it:
+
+```
+heap 1672/2048 MiB, 1413 live after a collection, swapchain 1708x960, 30 fps, 33 ms per frame
+```
+
+`-Xmx` is not set for `runClient`, so on this 8 GiB machine the JVM's ceiling is 2 GiB and
+the whole-view scene is against it — 1413 MiB live, the rest allocation churn, GC running
+continuously. Of that live set, two arrays are this renderer's:
+
+- **293 MiB** of stored section meshes (`SectionMeshCapture` keeps every captured mesh,
+  because a frame is rebuilt from them).
+- **~300 MiB** of packed frame vertices: 9.38 M vertices at a 32-byte pitch.
+
+Both are the same geometry, held twice. That is the memory problem, and it is measurable
+now: the live figure is the number that has to move, and it cannot move because of
+allocator tuning.
+
+*The cheap fixes did not move it, and it is worth saying which is which.* The scratch
+array is now reused between rebuilds instead of allocated per rebuild, the index pattern
+is shared instead of expanded per section (28 MiB of indices and 4,000 `short[]` per
+rebuild became 98 KiB), and the staging copy is a `memcpy` instead of 300 million
+`mapped.set` calls — which is worth what it costs, 26 fps to 30 at the same view — but
+the *peak* is unchanged at 2048, because a reused 300 MiB array is live memory rather
+than garbage. Reuse traded garbage for retention, and the ceiling did not care.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
@@ -1815,6 +1846,19 @@ hold for three frames moved the steady state from about eighty reads to exactly 
 per thirty seconds — and the remaining five are the age net, not the hash, which is the
 measurement that says the flapping is gone rather than merely quieter.
 
+**Reusing the frame's arrays would end the memory pressure.** The heap sat at 99% of
+its 2 GiB ceiling and swung by half a gigabyte every few seconds, so the obvious cause
+looked like churn: a 300 MB `byte[]` allocated four times a second, which is 1.2 GB a
+second of garbage. The scratch array was made reusable, the index array went from 28 MB
+expanded per section to a 98 KiB shared pattern, and the staging copy became a `memcpy`
+(26 fps to 30 at the same view). The heap went on sitting at 99% and the peak did not
+move by a megabyte, which is what the live-set measurement then explained: 1413 MiB of
+the heap is *live*, and 600 of those are two copies of the same section geometry — one
+in the mesh store, one packed for the frame. Reuse converts garbage into retention: the
+peak had nowhere to fall to, because the array that used to be dropped between rebuilds
+is now simply there. The fix is to stop having the second copy, not to allocate it
+better.
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
@@ -1913,12 +1957,14 @@ noticed, and each step has a check that can fail for the reason it is testing.
    27's run), and it is worth knowing exactly what it bought and what it did not:
    `SectionMeshCapture` held a whole view's packed vertices and indices alive after the
    upload, and the reference frame held two 1708x960 RGBA images (13 MB) after the
-   comparison. Both are now freed where they are last read. The heap in the same run
-   still swings between 1243 and 2024 MiB with 4307 stored section meshes at 287 MiB and
-   9.4 M vertices a frame, and the run has no `-Xmx`, so on this 8 GiB machine the JVM's
-   default ceiling is 2 GiB: the whole-view scene is sitting on it. That is the number
-   the per-section cache has to move, and the way to prove it is the same progress line
-   before and after, with the section count held equal.
+   comparison. Both are now freed where they are last read. Claim 28 then measured what
+   is left: 1413 MiB live under a 2 GiB ceiling, of which 293 MiB is the stored section
+   meshes and ~300 MiB is the packed frame — the same geometry held twice. Uploading each
+   section's mesh into its own vertex buffer, at capture time and once, and drawing with
+   the shared quad pattern from index 0, removes the packed frame entirely and lets the
+   CPU copy go with it; the live set should fall by roughly 600 MiB, and the check is the
+   live figure in the same progress line with the section count held equal. Reusing the
+   scratch array instead (done, claim 28) moved fps and not one byte of the peak.
 6. **Mip the atlas — done (claim 27).** Twelve levels generated on the GPU, a
    linear mip filter, and a same-frame A/B that differs only in the sampler: 17.1% of
    the adjacent pixel pairs in the distant band against 20.6% without the levels.

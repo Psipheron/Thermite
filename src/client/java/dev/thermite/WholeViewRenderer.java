@@ -282,10 +282,13 @@ final class WholeViewRenderer {
         return true;
     }
 
+    /** The reusable vertex array a rebuild fills; see {@link WholeViewScene.Scratch}. */
+    private final WholeViewScene.Scratch scratch = new WholeViewScene.Scratch();
+
     /** Renders the frame and returns its RGBA pixels, or null when nothing is visible. */
     private float[] renderFrame(FrameState.Frame frame, BlockAtlas.Snapshot atlas)
             throws Throwable {
-        WholeViewScene scene = WholeViewScene.build(frame);
+        WholeViewScene scene = WholeViewScene.build(frame, scratch);
         if (scene == null) {
             lastSections = 0;
             lastNearPlane = 0;

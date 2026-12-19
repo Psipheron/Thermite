@@ -60,8 +60,26 @@ final class WholeViewScene {
      * rebuild holds the old frame and the new one at once — 600 MB of packed geometry
      * in a process that also stores every section's own mesh. Nothing reads it after
      * {@link #upload}: the draws select slices with the integer arrays below.
+     *
+     * <p>The array itself belongs to the caller's {@link Scratch}, not to the scene, so
+     * the next rebuild refills the same allocation instead of making a new one. A rebuild
+     * happens four times a second and the array is a couple of hundred megabytes: fresh
+     * arrays meant that much garbage per rebuild, which is what kept the heap pinned at
+     * its ceiling with a live set a fraction of it.
      */
     private byte[] vertices;
+    private int vertexBytes;
+    /**
+     * Six indices per quad, one quad pattern, shared by every section.
+     *
+     * <p>Each section's indices are {@code 0,1,2, 0,2,3} per quad relative to that
+     * section's first vertex, and {@code drawIndexedPrimitives} adds the draw's
+     * {@code vertexOffset} to every one of them — so every section's pattern is the same
+     * pattern, and it only has to be as long as the largest section. Before this, every
+     * section's indices were expanded separately and copied into one array the size of
+     * the whole view: 28 MB and 4,000 short arrays per rebuild for a buffer whose first
+     * 98 KB repeat forever.
+     */
     private short[] indices;
     private int verticesInFrame;
     private final int[] vertexStart;
@@ -71,13 +89,14 @@ final class WholeViewScene {
     private final int[] layerCounts;
     private final int nearPlane;
 
-    private WholeViewScene(long signature, byte[] vertices, short[] indices,
+    private WholeViewScene(long signature, byte[] vertices, int vertexBytes, short[] indices,
                           int[] vertexStart, int[] firstIndex, int[] indexLength,
                           int[] layerFirst, int[] layerCounts, int nearPlane) {
         this.signature = signature;
         this.vertices = vertices;
+        this.vertexBytes = vertexBytes;
         this.indices = indices;
-        this.verticesInFrame = vertices.length / LAYOUT.pitch();
+        this.verticesInFrame = vertexBytes / LAYOUT.pitch();
         this.vertexStart = vertexStart;
         this.firstIndex = firstIndex;
         this.indexLength = indexLength;
@@ -100,7 +119,17 @@ final class WholeViewScene {
      * quads — the first frames after entering a world, when the sections near the
      * camera are still compiling.
      */
-    static WholeViewScene build(FrameState.Frame frame) {
+    /**
+     * Reusable vertex storage, one per renderer, so a rebuild does not allocate.
+     *
+     * <p>See the field comment on {@link #vertices}: the array is the size of the whole
+     * view and only grows, because the renderer rebuilds four times a second.
+     */
+    static final class Scratch {
+        private byte[] vertices = new byte[0];
+    }
+
+    static WholeViewScene build(FrameState.Frame frame, Scratch scratch) {
         List<SectionMeshCapture.Captured> drawn = new ArrayList<>();
         int[] layerFirst = new int[LAYERS.length];
         int[] layerCounts = new int[LAYERS.length];
@@ -147,33 +176,36 @@ final class WholeViewScene {
         }
 
         int vertexBytes = 0;
-        int indexCount = 0;
+        int largestSection = 0;
         for (SectionMeshCapture.Captured mesh : drawn) {
             vertexBytes += mesh.vertices().length;
-            indexCount += mesh.vertexCount() / 4 * 6;
+            largestSection = Math.max(largestSection, mesh.vertexCount());
         }
-        byte[] vertices = new byte[vertexBytes];
-        short[] indices = new short[indexCount];
+        if (scratch.vertices.length < vertexBytes) {
+            // Grow, never shrink: the view is the same size from rebuild to rebuild, and
+            // the peak is what this has to hold.
+            scratch.vertices = new byte[vertexBytes];
+        }
+        byte[] vertices = scratch.vertices;
+        short[] indices = SdlGpuQuadIndex.expand(largestSection);
         int[] vertexStart = new int[drawn.size()];
         int[] firstIndex = new int[drawn.size()];
         int[] indexLength = new int[drawn.size()];
         int vertexCursor = 0;
-        int indexCursor = 0;
         for (int i = 0; i < drawn.size(); i++) {
             // Origin-baked vertices, so the shader needs one camera offset for the
             // entire frame rather than a uniform per section (SDL_GPU takes four
             // pushes per slot).
             int baked = SectionMeshCapture.bakedInto(drawn.get(i), vertices, vertexCursor);
-            short[] sectionIndices = SdlGpuQuadIndex.expand(drawn.get(i).vertexCount());
-            System.arraycopy(sectionIndices, 0, indices, indexCursor, sectionIndices.length);
             vertexStart[i] = vertexCursor / LAYOUT.pitch();
-            firstIndex[i] = indexCursor;
-            indexLength[i] = sectionIndices.length;
+            // Every section uses the same pattern from index 0; the draw's vertexOffset
+            // is what moves it onto that section's vertices.
+            firstIndex[i] = 0;
+            indexLength[i] = drawn.get(i).vertexCount() / 4 * 6;
             vertexCursor += baked;
-            indexCursor += sectionIndices.length;
         }
-        return new WholeViewScene(signature(frame), vertices, indices, vertexStart, firstIndex,
-                indexLength, layerFirst, layerCounts, nearPlane);
+        return new WholeViewScene(signature(frame), vertices, vertexBytes, indices, vertexStart,
+                firstIndex, indexLength, layerFirst, layerCounts, nearPlane);
     }
 
     /**
@@ -286,7 +318,7 @@ final class WholeViewScene {
     /** Creates and fills this frame's vertex and index buffer. */
     Buffers upload(SdlGpuDevice device) throws Throwable {
         SdlGpuBuffer vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX,
-                vertices.length);
+                vertexBytes);
         SdlGpuBuffer indexBuffer;
         try {
             indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX,
@@ -296,7 +328,9 @@ final class WholeViewScene {
             throw t;
         }
         try {
-            SdlGpuUpload.bytes(device, vertexBuffer, vertices, "whole view vertices");
+            // Only the used prefix: the scratch array is at least this big, and grows.
+            SdlGpuUpload.bytes(device, vertexBuffer, 0, vertices, 0, vertexBytes,
+                    "whole view vertices");
             SdlGpuUpload.shorts(device, indexBuffer, indices, "whole view indices");
         } catch (Throwable t) {
             vertexBuffer.close();

@@ -86,17 +86,30 @@ public final class SdlGpuUpload {
     /** Uploads raw bytes into {@code target}. */
     public static void bytes(SdlGpuDevice device, SdlGpuBuffer target,
                              byte[] data, String label) throws Throwable {
+        bytes(device, target, 0, data, 0, data.length, label);
+    }
+
+    /**
+     * Uploads {@code length} bytes from {@code data} starting at {@code offset}.
+     *
+     * <p>The whole-array version above is this with the whole array, and exists because
+     * callers usually have exactly that. The range matters for the whole view, whose
+     * vertex array is a reusable scratch buffer that is normally larger than the frame
+     * uses. The copy is a bulk {@code MemorySegment.copy} rather than a loop of
+     * {@code mapped.set} calls: at 200 MB a rebuild the loop was 200 million bounds-checked
+     * writes, and the bulk copy is a {@code memcpy}.
+     */
+    public static void bytes(SdlGpuDevice device, SdlGpuBuffer target, int targetOffset,
+                             byte[] data, int offset, int length, String label) throws Throwable {
         try (SdlGpuTransferBuffer staging = device.createTransferBuffer(
-                SdlNative.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, data.length)) {
+                SdlNative.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, length)) {
             MemorySegment mapped = staging.map(false);
             try {
-                for (int i = 0; i < data.length; i++) {
-                    mapped.set(ValueLayout.JAVA_BYTE, i, data[i]);
-                }
+                MemorySegment.copy(MemorySegment.ofArray(data), offset, mapped, 0, length);
             } finally {
                 staging.unmap();
             }
-            copyToBuffer(device, staging, target, data.length, label);
+            copyToBuffer(device, staging, target, targetOffset, length, label);
         }
     }
 
@@ -143,11 +156,19 @@ public final class SdlGpuUpload {
     public static void copyToBuffer(SdlGpuDevice device,
                                     SdlGpuTransferBuffer staging, SdlGpuBuffer target,
                                     int byteCount, String label) throws Throwable {
+        copyToBuffer(device, staging, target, 0, byteCount, label);
+    }
+
+    /** As above, into the target at {@code targetOffset}. */
+    public static void copyToBuffer(SdlGpuDevice device,
+                                    SdlGpuTransferBuffer staging, SdlGpuBuffer target,
+                                    int targetOffset, int byteCount, String label)
+            throws Throwable {
         SdlGpuCommandBuffer cmdbuf = device.acquireCommandBuffer();
         try {
             SdlGpuCopyPass copy = cmdbuf.beginCopyPass();
             try {
-                copy.uploadToBuffer(staging, 0, target, 0, byteCount);
+                copy.uploadToBuffer(staging, 0, target, targetOffset, byteCount);
                 copy.end();
             } catch (Throwable t) {
                 closeQuietly(copy, "copy pass");
