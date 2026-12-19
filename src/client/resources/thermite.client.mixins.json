@@ -8,6 +8,7 @@
     "FogRendererMixin",
     "GuiRendererMixin",
     "LevelRendererMixin",
+    "ParticleFeatureRendererMixin",
     "LightTextureMixin",
     "ReloadableTextureMixin",
     "RenderSectionMixin",

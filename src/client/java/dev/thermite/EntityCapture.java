@@ -122,6 +122,33 @@ public final class EntityCapture {
 
     private EntityCapture() {}
 
+    /** What the particle path hands over, so its shape is in the log and not in a guess. */
+    public static void describeParticleGroups(
+            net.minecraft.client.renderer.SubmitNodeCollection collection) {
+        try {
+            java.util.List<?> groups = collection.getParticleGroupRenderers();
+            StringBuilder text = new StringBuilder();
+            for (Object group : groups) {
+                text.append(group.getClass().getSimpleName());
+                for (java.lang.reflect.Field field : group.getClass().getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
+                        continue;
+                    }
+                    field.setAccessible(true);
+                    text.append(' ').append(field.getType().getSimpleName());
+                }
+                text.append(' ');
+            }
+            if (REPORTED.add("particles " + text)) {
+                LOG.info("Thermite: particle path — {} group state(s): {}", groups.size(), text);
+            }
+        } catch (Throwable t) {
+            if (REPORTED.add("particles " + t)) {
+                LOG.info("Thermite: particle path could not be described — {}", String.valueOf(t));
+            }
+        }
+    }
+
     static boolean enabled() {
         return Boolean.parseBoolean(System.getProperty(ENABLE_PROPERTY, "false"));
     }

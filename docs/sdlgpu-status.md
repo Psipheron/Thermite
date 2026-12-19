@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including thirty-five conclusions that were wrong and are
+than re-deriving it — including thirty-six conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1493,6 +1493,41 @@ render-type funnel the capture observes, and the next step is to find the path t
 take (the submit-node collector, most likely) rather than to add a filter. A kind that
 never matches and a kind that matches nothing look identical in a draw count; they are
 told apart by the capture log, which is why it names every batch it refuses.
+
+**33. A screen dims the frame, and particles are not where the rest of the geometry is.**
+
+With a screen open the window drew the world at full brightness under the panel, because
+nothing told it that a screen replaces the world with a dimmed copy of itself. The dim is
+reachable and the blur is not: vanilla blurs the game's own framebuffer through a
+post-process (`GuiRenderState`'s `BEFORE_BLUR`/`AFTER_BLUR` strata sit around it), so there
+is no texture for this renderer to sample, but the dark quad over the whole frame is the
+same `core/gui` program the panel uses, in GUI units. Drawing it before the GUI moves the
+whole-frame agreement from 34.1% to 89.5%, and the hotbar from 23.8% to 97.9% — the hotbar
+number was low because vanilla has it dimmed behind the screen, not because the HUD was
+wrong:
+
+```
+screen panel [502, 148, 704, 664] (GUI scale 4): 88.1% with the GUI
+hotbar [490, 872, 728, 88]: 97.9% with
+whole frame [0, 0, 1708, 960]: 89.5% with
+```
+
+What is still missing there is the blur alone, which is a post-process rather than a mesh.
+
+*Particles take a different path, and it is now named.* `-PthermiteDebugLayers` spawns 32
+flame particles; they produce no `RenderType.draw` call at all, so `Kind.PARTICLE` never
+matches. A mixin on `ParticleFeatureRenderer.render` prints what does arrive:
+
+```
+particle path — 1 group state(s): QuadParticleRenderState Map int
+```
+
+That is the new render system's particle path: `ParticleEngine.extract` fills a
+`QuadParticleRenderState` holding, per layer, a `float[]` and an `int[]` per particle, which
+`ParticleFeatureRenderer` writes into a `MappableRingBuffer` and draws through a
+`RenderPass` — no `MeshData`, no `RenderType`. So drawing particles means capturing either
+that ring buffer's bytes (with the layer's texture and format) or the float array and
+rebuilding the quads, not adding accept-rules to the existing capture.
 
 ## Things we got wrong
 

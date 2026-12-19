@@ -686,6 +686,11 @@ final class WholeViewWindow {
             // The GUI last, over the whole frame: it is screen-space, so it goes over the
             // world's viewport rather than inside it, and its pipelines do not test or
             // write depth.
+            if (net.minecraft.client.Minecraft.getInstance().screen != null) {
+                // A screen replaces the world with a dimmed (and, in vanilla, blurred)
+                // copy of it. The blur is unreachable from here, but the dim is not.
+                gui.drawDim(pass, swapFormat, present.width(), present.height());
+            }
             gui.draw(pass, frame, swapFormat, present.width(), present.height());
 
             int[] marker = marker(present.width(), present.height());

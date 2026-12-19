@@ -222,6 +222,14 @@ final class GuiLayer implements AutoCloseable {
     private int drawnFrames;
     private boolean closed;
 
+    /** A screen's full-frame dim: {@code Position, Color}, the same bytes {@code core/gui} takes. */
+    private static final SdlGpuVertexFormat.Layout DIM_LAYOUT = SdlGpuVertexFormat.Layout.of(
+            new SdlGpuVertexFormat.Element("Position", SdlGpuVertexFormat.BufferType.FLOAT, 3),
+            new SdlGpuVertexFormat.Element("Color", SdlGpuVertexFormat.BufferType.UBYTE, 4));
+
+    /** Built on the first frame that has a screen open; the HUD never needs it. */
+    private SdlGpuGraphicsPipeline dimPipeline;
+
     private GuiLayer(Logger log, SdlGpuDevice device, SdlGpuSampler sampler, SdlGpuTexture lightmap,
                      int depthFormat) {
         this.log = log;
@@ -458,6 +466,81 @@ final class GuiLayer implements AutoCloseable {
                 indexBuffer.close();
             }
         }
+    }
+
+    /**
+     * Dims the whole frame, the way vanilla does before a screen draws on top of it.
+     *
+     * <p>Minecraft replaces the world with a blurred copy and then lays a dark quad over
+     * it; the blur is a post-process on the game's own framebuffer, so the SDL window has
+     * no way to sample it (see the note in the status doc). What is reachable is the
+     * dimming, and without it a screen sits on a live, full-brightness world — the panel
+     * reads correctly and everything around it is wrong. This draws that quad, in GUI
+     * units, with the same projection and the same {@code core/gui} program the panel
+     * uses.
+     */
+    void drawDim(SdlGpuRenderPass pass, int colourFormat, int width, int height)
+            throws Throwable {
+        Program program = programs.get(GUI);
+        if (program == null) {
+            return;
+        }
+        if (dimPipeline == null) {
+            // SRC_ALPHA / ONE_MINUS_SRC_ALPHA for colour, ONE / ONE_MINUS_SRC_ALPHA for
+            // alpha: the ordinary "over" blend, which is what a menu's backdrop is.
+            SdlGpuGraphicsPipeline.BlendState blend = SdlGpuGraphicsPipeline.BlendState.of(
+                    SDL_GPU_BLENDFACTOR_SRC_ALPHA, SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                    SDL_GPU_BLENDFACTOR_ONE, SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA);
+            dimPipeline = device.createGraphicsPipeline(SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+                    colourFormat, depthFormat,
+                    DIM_LAYOUT.toVertexInput(program.compiled[0].reflection().inputs()),
+                    program.vs, program.fs, SDL_GPU_CULLMODE_NONE, blend,
+                    /* depthWrite= */ false, /* depthTest= */ false);
+        }
+        float scale = Math.max(1f, Minecraft.getInstance().getWindow().getGuiScale());
+        float w = width / scale;
+        float h = height / scale;
+        // 0.55 alpha: vanilla's menu backdrop is a dim rather than a black-out, and the
+        // panel's own background is drawn opaque on top of it.
+        byte[] vertices = new byte[4 * DIM_LAYOUT.pitch()];
+        float[][] corners = {{0, 0}, {w, 0}, {w, h}, {0, h}};
+        for (int i = 0; i < 4; i++) {
+            int at = i * DIM_LAYOUT.pitch();
+            for (int c = 0; c < 3; c++) {
+                putFloat(vertices, at + c * 4, c < 2 ? corners[i][c] : 0f);
+            }
+            vertices[at + 12] = 0;
+            vertices[at + 13] = 0;
+            vertices[at + 14] = 0;
+            vertices[at + 15] = (byte) 140;
+        }
+        short[] indices = {0, 1, 2, 2, 3, 0};
+        SdlGpuBuffer vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertices.length);
+        SdlGpuBuffer indexBuffer = null;
+        try {
+            SdlGpuUpload.bytes(device, vertexBuffer, vertices, "screen dim");
+            indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX,
+                    indices.length * Short.BYTES);
+            SdlGpuUpload.shorts(device, indexBuffer, indices, "screen dim indices");
+            pushUniforms(pass.commandBuffer(), program, guiProjection());
+            pass.bindGraphicsPipeline(dimPipeline.handle());
+            pass.bindVertexBuffers(0, vertexBuffer, 0);
+            pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+            pass.drawIndexedPrimitives(indices.length, 1, 0, 0, 0);
+        } finally {
+            vertexBuffer.close();
+            if (indexBuffer != null) {
+                indexBuffer.close();
+            }
+        }
+    }
+
+    private static void putFloat(byte[] target, int offset, float value) {
+        int bits = Float.floatToIntBits(value);
+        target[offset] = (byte) bits;
+        target[offset + 1] = (byte) (bits >>> 8);
+        target[offset + 2] = (byte) (bits >>> 16);
+        target[offset + 3] = (byte) (bits >>> 24);
     }
 
     private record Packed(GuiCapture.Batch batch, Program program, SdlGpuGraphicsPipeline pipeline,
