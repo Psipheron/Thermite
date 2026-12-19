@@ -2020,6 +2020,22 @@ noticed, and each step has a check that can fail for the reason it is testing.
    CPU copy go with it; the live set should fall by roughly 600 MiB, and the check is the
    live figure in the same progress line with the section count held equal. Reusing the
    scratch array instead (done, claim 28) moved fps and not one byte of the peak.
+
+   *Where it plugs in, so the next session starts from the design and not from the
+   reading.* The index side is already done: every section's pattern is the same
+   `0,1,2, 0,2,3` per quad and `drawIndexedPrimitives` adds the draw's `vertexOffset`, so
+   one shared pattern sized to the largest section serves all of them with
+   `firstIndex = 0`. What is left is the vertex side: `WholeViewScene.build` stops
+   packing at all and keeps `List<Captured> drawn` plus `layerFirst`/`layerCounts`; a
+   `SectionBuffers` cache (access-ordered `IdentityHashMap<Captured, SdlGpuBuffer>` with a
+   byte budget and eviction through the deferred free SDL already does) uploads a
+   section's *origin-baked* bytes the first time a draw needs it; `record` binds that one
+   buffer and draws `6 * quads` from index 0 with `vertexOffset = 0`; `Buffers` keeps only
+   the shared index buffer. Then `SectionMeshCapture` can drop the CPU copy it makes for
+   us — the game re-uploads a section when it changes, which is a new `Captured` and
+   therefore a new buffer, so a stale one is only ever a missed eviction. The two
+   acceptance checks are the ones already in the progress line: `live after a collection`
+   should fall by ~600 MiB, and `ms per frame` should stop carrying the 4 Hz pack.
 6. **Mip the atlas — done (claim 27).** Twelve levels generated on the GPU, a
    linear mip filter, and a same-frame A/B that differs only in the sampler: 17.1% of
    the adjacent pixel pairs in the distant band against 20.6% without the levels.
