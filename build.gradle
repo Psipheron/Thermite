@@ -40,6 +40,15 @@ loom {
 			// client is killed after a run, and a kill during a chunk write can
 			// scramble a region file) and quits through Minecraft.stop() so the
 			// world is saved on the way out.
+			// Opt-in: draw the whole world with SDL_GPU and composite it over the
+			// game's frame. Needs a world and the disposable save, like the section
+			// draw, because it also writes to the player position.
+			//   ./gradlew runClient -PthermiteWholeView \
+			//       --args='--quickPlaySingleplayer "Thermite Test"'
+			if (project.hasProperty('thermiteWholeView')) {
+				property 'thermite.wholeView', 'true'
+				property 'thermite.testWorld', 'Thermite Test'
+			}
 			if (project.hasProperty('thermiteSectionDraw')) {
 				property 'thermite.sectionDraw', 'true'
 				property 'thermite.testWorld', 'Thermite Test'

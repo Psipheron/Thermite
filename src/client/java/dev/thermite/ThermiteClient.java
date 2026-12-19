@@ -98,6 +98,20 @@ public class ThermiteClient implements ClientModInitializer {
             }
         });
 
+        // Opt-in, off by default: draws the whole world with SDL_GPU and puts the
+        // result over the game's frame. Registered as a HUD element *first*, so it
+        // draws before the vanilla HUD: the world is ours, the HUD stays the game's.
+        if (WholeViewRenderer.enabled()) {
+            WholeViewRenderer renderer = WholeViewRenderer.arm(LOGGER);
+            HudElementRegistry.addLast(
+                    Identifier.fromNamespaceAndPath(MOD_ID, "sdl_world"),
+                    (graphics, tickCounter) -> renderer.renderHud(graphics));
+            ClientTickEvents.END_CLIENT_TICK.register(client -> renderer.onClientTick());
+        } else {
+            LOGGER.debug("Thermite: whole view disabled (pass -D{}=true to run it)",
+                    WholeViewRenderer.ENABLE_PROPERTY);
+        }
+
         // Opt-in, off by default: renders the cube into an offscreen Metal
         // texture and composites the pixels into the game's own GL frame.
         // Registered as a HUD element because the HUD is the one point in the

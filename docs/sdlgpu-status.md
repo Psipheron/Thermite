@@ -712,6 +712,43 @@ What the frame does not have yet: any layer other than `SOLID` (cutout leaves,
 translucent water and glass are missing), entities, sky, and compositing into the
 game's own window.
 
+**18. Metal's world view reaches the game's window.** The previous claim rendered
+the world offscreen and stopped. This one puts it on screen: the frame is read
+back, uploaded into a GL texture through the same path the composite demo proved,
+and blitted over the game's frame from a HUD element, which runs after the world
+and after vanilla's HUD.
+
+```
+Thermite: whole view armed — 854x480 offscreen, composited over the world for 150 frames
+Thermite: whole view started — device=metal target=R8G8B8A8_UNORM 854x480, texture=thermite:sdl_world
+Thermite: whole view — blit into 427x240 gui units at frame 0
+Thermite: whole view — game frame 1708x960 (gui scale 4), sampled 182400 px:
+          39639 magenta (22%), 1062 distinct colours; written to run/thermite-composited.png
+Thermite: whole composite PASSED — Metal's frame is in the game's window
+Thermite: whole view — 150 frames, 95 sections last frame (24 near plane),
+          374982 px covered (91%), 34938 px magenta; submit 1 ms, upload 4 ms per frame
+```
+
+The composite is verified by a marker the shader cannot produce: the image has a
+24-pixel magenta border painted on the CPU side of the readback, and vanilla's sky
+is never magenta. The game's own framebuffer (grabbed from a client tick, when the
+main target holds a complete frame including its HUD pass) contains 22% magenta
+against 19% expected from the border's area, so a missing, stale or partly drawn
+overlay fails rather than passing on a stray pixel.
+
+The cost is 1 ms to submit the offscreen frame and 4 ms to read 854×480 back,
+upload it and blit it, single-threaded, with no pipelining. The pipelined shape
+(submit this frame, drain the previous one) is what the cube composite demo does
+and is the obvious next optimisation; the simple shape was chosen first so every
+per-frame buffer could be released after its fence signalled.
+
+What is still missing from the picture, in the order that matters: the sky (the
+frame's clear colour is the magenta marker, so holes show magenta rather than
+sky), the `CUTOUT` and `TRANSLUCENT` layers (leaves, glass, water), entity and
+particle rendering, and any notion of the fog the game applies per frame. The
+image is also a frame behind the world, because the HUD draws the previous
+download.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not

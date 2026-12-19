@@ -49,6 +49,11 @@ What works today:
   own pushed uniform, and counts how many pushes take effect: four, because
   SDL_GPU holds four per slot. That limit is why the whole-view pass bakes the
   per-section offset into the vertices instead.
+- `./gradlew runClient -PthermiteWholeView` — opt-in, needs `prepareTestWorld`:
+  draws every visible section with SDL_GPU at 854×480, reads the frame back,
+  uploads it to a GL texture and blits it over the game's frame, verifying that a
+  magenta border painted into the Metal image appears in the game's own
+  framebuffer (22% of sampled pixels against 19% expected).
 - `./gradlew runClient -PthermiteSectionDraw` — opt-in, needs `prepareTestWorld`
   first: uploads the game's block atlas to SDL_GPU and draws the captured
   chunk-section mesh with `core/terrain`, checking the atlas colours, the sampled

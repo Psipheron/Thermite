@@ -78,6 +78,43 @@ public final class SectionMeshCapture {
         }
     }
 
+    /**
+     * The mesh with its section origin added to every vertex position, cached.
+     *
+     * <p>{@code terrain.vsh} adds {@code (ChunkPosition - CameraBlockPos) +
+     * CameraOffset} per draw, which needs a uniform push per section — and SDL_GPU
+     * applies only four pushes per slot in a pass. Baking the origin in leaves the
+     * camera offset as one value for the whole frame: a single push for every
+     * section in the view.
+     */
+    public static byte[] baked(Captured captured) {
+        synchronized (BAKED) {
+            byte[] cached = BAKED.get(captured);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        byte[] vertices = captured.vertices().clone();
+        int positionOffset = captured.layout().offsets().get(0);
+        int stride = captured.layout().pitch() / Float.BYTES;
+        java.nio.FloatBuffer floats = ByteBuffer.wrap(vertices)
+                .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+        for (int v = 0; v < captured.vertexCount(); v++) {
+            int base = v * stride + positionOffset / Float.BYTES;
+            floats.put(base, floats.get(base) + captured.originX());
+            floats.put(base + 1, floats.get(base + 1) + captured.originY());
+            floats.put(base + 2, floats.get(base + 2) + captured.originZ());
+        }
+        synchronized (BAKED) {
+            BAKED.put(captured, vertices);
+        }
+        return vertices;
+    }
+
+    /** Baked copies, keyed by the capture they came from (identity, not equals). */
+    private static final java.util.Map<Captured, byte[]> BAKED =
+            java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
+
     /** How many sections' meshes are held, and how many bytes they take. */
     public static int held() {
         synchronized (MESHES) {
