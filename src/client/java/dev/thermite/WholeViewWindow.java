@@ -157,6 +157,7 @@ final class WholeViewWindow {
     private SdlGpuShader fsCutout;
     private int swapFormat;
     private TerrainPipelines pipelines;
+    private WeatherLayer weather;
     private SolidFill sky;
     private SdlGpuSampler sampler;
     private SdlGpuTexture atlasTexture;
@@ -375,7 +376,6 @@ final class WholeViewWindow {
                 fsCutout);
         sky = SolidFill.create(device, compiler, swapFormat,
                 device.preferredDepthStencilFormat());
-
         atlasTexture = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
                 SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
                 atlas.width(), atlas.height(), 1, 1, SDL_GPU_SAMPLECOUNT_1);
@@ -391,6 +391,9 @@ final class WholeViewWindow {
         byte[] white = new byte[16 * 16 * 4];
         java.util.Arrays.fill(white, (byte) 255);
         SdlGpuUpload.rgba8Texture(device, lightmap, white, 16, 16, "sdl window lightmap");
+        // After the lightmap exists: the particle vertex shader samples it.
+        weather = WeatherLayer.create(log, device, compiler, swapFormat,
+                device.preferredDepthStencilFormat(), lightmap);
 
         swapchain = new SdlGpuSwapchain(device, window);
         started = true;
@@ -515,6 +518,8 @@ final class WholeViewWindow {
                 pass.bindGraphicsPipeline(pipelines.handle(layer));
                 scene.record(pass, buffers, layer);
             }
+            weather.draw(pass, frame, atlas);
+
             int[] marker = marker(present.width(), present.height());
             pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
             sky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
@@ -628,6 +633,8 @@ final class WholeViewWindow {
                                 pass.bindGraphicsPipeline(referencePipelines.handle(layer));
                                 scene.record(pass, buffers, layer);
                             }
+                            weather.draw(pass, frame, atlas);
+
                             int[] marker = marker(target.width(), target.height());
                             pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
                             referenceSky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
@@ -734,11 +741,13 @@ final class WholeViewWindow {
         }
         log.info("Thermite: SDL window view — {} frames ({} presented, {} skipped), {} sections "
                         + "visible, {} drawn ({}; {} near plane, {} with no mesh), {} vertices, "
-                        + "{} stored meshes ({} KiB), swapchain {}x{}, {} fps, {} ms per frame",
+                        + "{} stored meshes ({} KiB), weather {} frames ({} vertices last), "
+                        + "swapchain {}x{}, {} fps, {} ms per frame",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
                         - scene.nearPlane()), scene.vertexCount(), SectionMeshCapture.held(),
-                SectionMeshCapture.heldBytes() / 1024, swapchain.width(), swapchain.height(),
+                SectionMeshCapture.heldBytes() / 1024, weather.drawnFrames(),
+                weather.lastVertices(), swapchain.width(), swapchain.height(),
                 Math.round(fps), Math.round(1000.0 / Math.max(1.0, fps)));
     }
 
@@ -747,6 +756,7 @@ final class WholeViewWindow {
         buffers = null;
         scene = null;
         closeQuietly(swapchain);
+        closeQuietly(weather);
         closeQuietly(pipelines);
         closeQuietly(sky);
         closeQuietly(vs);

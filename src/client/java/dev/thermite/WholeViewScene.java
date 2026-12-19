@@ -282,13 +282,29 @@ final class WholeViewScene {
      */
     void pushUniforms(SdlGpuCommandBuffer cmdbuf, SdlGpuShaderCompiler.Compiled[] compiled,
                       BlockAtlas.Snapshot atlas, FrameState.Frame frame) throws Throwable {
+        pushUniforms(cmdbuf, compiled, atlas, frame, frame.view());
+    }
+
+    /**
+     * Pushes every uniform block a compiled program declares, with
+     * {@code modelView} as {@code ModelViewMat}.
+     *
+     * <p>The terrain pass passes the frame's view matrix, because its world
+     * position is baked into the vertices. Any other pass — weather, and the
+     * entities and GUI that come after — passes whatever matrix was current when
+     * the game drew it, which is what that geometry's positions are relative to.
+     */
+    static void pushUniforms(SdlGpuCommandBuffer cmdbuf, SdlGpuShaderCompiler.Compiled[] compiled,
+                             BlockAtlas.Snapshot atlas, FrameState.Frame frame, float[] modelView)
+            throws Throwable {
         CameraGlobals globals = new CameraGlobals(0, 0, 0,
                 (float) -frame.cameraX(), (float) -frame.cameraY(), (float) -frame.cameraZ());
         try (Arena tmp = Arena.ofConfined()) {
             for (int stage = 0; stage < compiled.length; stage++) {
                 for (int slot = 0; slot < compiled[stage].uniformBlocks().size(); slot++) {
                     MemorySegment data = blockData(tmp,
-                            compiled[stage].uniformBlocks().get(slot), frame, globals, atlas);
+                            compiled[stage].uniformBlocks().get(slot), frame, globals, atlas,
+                            modelView);
                     if (stage == 0) {
                         cmdbuf.pushVertexUniformData(slot, data, (int) data.byteSize());
                     } else {
@@ -337,11 +353,12 @@ final class WholeViewScene {
                                  float offsetX, float offsetY, float offsetZ) {}
 
     private static MemorySegment blockData(Arena arena, String block, FrameState.Frame frame,
-                                           CameraGlobals globals, BlockAtlas.Snapshot atlas) {
+                                           CameraGlobals globals, BlockAtlas.Snapshot atlas,
+                                           float[] modelView) {
         switch (block) {
             case "ChunkSection" -> {
                 MemorySegment data = arena.allocate(96);
-                writeMatrix(data, 0, frame.view());
+                writeMatrix(data, 0, modelView);
                 data.set(ValueLayout.JAVA_FLOAT, 64, 1f);           // ChunkVisibility
                 data.set(ValueLayout.JAVA_INT, 72, atlas.width());  // TextureSize
                 data.set(ValueLayout.JAVA_INT, 76, atlas.height());
@@ -396,10 +413,17 @@ final class WholeViewScene {
             }
             case "DynamicTransforms" -> {
                 MemorySegment data = arena.allocate(160);
-                writeMatrix(data, 0, IDENTITY);
-                data.set(ValueLayout.JAVA_FLOAT, 64, 1f);
-                data.set(ValueLayout.JAVA_FLOAT, 68, 1f);
-                data.set(ValueLayout.JAVA_FLOAT, 72, 1f);
+                writeMatrix(data, 0, modelView);
+                // ColorModulator carries the day's brightness. The lightmap we
+                // upload is a white 16x16 texture, so without this the world would be
+                // as bright at midnight as at noon; vanilla gets the same effect from
+                // the lightmap, which it builds from the sky light of each vertex. The
+                // difference is that this is one number for the frame and cannot make
+                // a torch glow — recorded in the status doc rather than hidden.
+                float day = daylight();
+                data.set(ValueLayout.JAVA_FLOAT, 64, day);
+                data.set(ValueLayout.JAVA_FLOAT, 68, day);
+                data.set(ValueLayout.JAVA_FLOAT, 72, day);
                 data.set(ValueLayout.JAVA_FLOAT, 76, 1f);
                 writeMatrix(data, 96, IDENTITY);
                 return data;
@@ -410,6 +434,25 @@ final class WholeViewScene {
 
     private static final float[] IDENTITY = {1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f,
             0f, 0f, 0f, 1f};
+
+    /**
+     * How bright the world is at this moment: 1 in daylight, about 0.18 at midnight,
+     * from the level's own sky darkness (which already includes rain and storms).
+     */
+    private static float daylight() {
+        try {
+            net.minecraft.client.multiplayer.ClientLevel level =
+                    net.minecraft.client.Minecraft.getInstance().level;
+            if (level == null) {
+                return 1f;
+            }
+            float darkness = Math.min(1f, level.getSkyDarken() / 11f);
+            float day = 1f - darkness;
+            return 0.18f + 0.82f * day * day;
+        } catch (Throwable t) {
+            return 1f;
+        }
+    }
 
     private static void writeMatrix(MemorySegment dst, long offset, float[] m) {
         for (int i = 0; i < 16; i++) {

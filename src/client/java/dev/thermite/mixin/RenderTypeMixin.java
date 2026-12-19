@@ -3,6 +3,7 @@ package dev.thermite.mixin;
 import com.mojang.blaze3d.vertex.MeshData;
 
 import dev.thermite.RenderTypeCensus;
+import dev.thermite.WeatherCapture;
 
 import net.minecraft.client.renderer.rendertype.RenderType;
 
@@ -24,6 +25,10 @@ abstract class RenderTypeMixin {
 
     @Inject(method = "draw", at = @At("HEAD"))
     private void thermite$census(MeshData mesh, CallbackInfo ci) {
-        RenderTypeCensus.record((RenderType) (Object) this, mesh);
+        RenderType type = (RenderType) (Object) this;
+        RenderTypeCensus.record(type, mesh);
+        // Weather is not chunk geometry, so this is the only place its batch and
+        // the matrix it was drawn with are both in scope.
+        WeatherCapture.observe(type, mesh);
     }
 }

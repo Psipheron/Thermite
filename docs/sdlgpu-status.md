@@ -1162,6 +1162,33 @@ into the frame's. The budget is now a quarter of the heap (64–512 MiB) and
 `bakedInto` writes straight into the frame's array. A fixed budget that ignores the
 allocation it exists to feed is not a budget.
 
+**A layer built before the texture it binds existed.** `WeatherLayer` was created
+next to the other pipelines, above the lightmap — it only stores the handle and
+binds it at draw time, so nothing complained at creation. The first draw did:
+
+```
+Thermite: SDL window view failed (java.lang.NullPointerException: Cannot invoke
+"dev.thermite.sdl.SdlGpuTexture.handle()" because the return value of
+"dev.thermite.sdl.SdlGpuRenderPass$TextureSamplerBinding.texture()" is null)
+	at knot//dev.thermite.WeatherLayer.draw(WeatherLayer.java:196)
+```
+
+The lightmap is created after the pipelines, so `weather` had been constructed with
+`null`. Moving the creation below the lightmap — and saying why in a comment — was
+the whole fix. A class that holds a resource handle for later use moves the failure
+to the first frame, which is why the stack trace named `draw` and not `create`.
+
+**"The rain is drawn stretched."** The first SDL_GPU frame with rain in it showed
+long, thin, mostly-vertical blue wedges across the whole view, and the obvious
+reading was that the quads had been interpreted with the wrong vertex layout or the
+wrong matrix — a 28-byte pitch instead of the terrain's 32 would do exactly that.
+Then the game's own frame at the same camera was written beside it
+(`run/thermite-gl-frame.png`) and showed the same long streaks. Vanilla's rain is
+not a small sprite: each quad spans the fallen distance of a rain column, so the
+streak *is* the geometry. The layout was right and the suspicion was wrong;
+without a second source of truth for the same instant there would have been nothing
+to check the guess against.
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
