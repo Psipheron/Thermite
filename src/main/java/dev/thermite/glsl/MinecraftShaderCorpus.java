@@ -38,8 +38,28 @@ public final class MinecraftShaderCorpus {
      *                 (e.g. {@code fog.glsl})
      * @param pairs    shader pairs by path without extension (e.g.
      *                 {@code core/terrain}), in name order
+     * @param vertex   every vertex shader by path without extension, including the
+     *                 ones that have no fragment shader of the same name
+     * @param fragment every fragment shader, likewise
      */
-    public record Corpus(Map<String, String> includes, Map<String, Pair> pairs) {}
+    public record Corpus(Map<String, String> includes, Map<String, Pair> pairs,
+                         Map<String, String> vertex, Map<String, String> fragment) {
+
+        /**
+         * One vertex shader by name, whether or not a fragment shader shares the
+         * name. Vanilla pairs some stages across names — the lightmap is
+         * {@code core/screenquad} + {@code core/lightmap} — so a corpus that only
+         * knew pairs could not name them.
+         */
+        public String vertexOnly(String name) {
+            return vertex.get(name);
+        }
+
+        /** One fragment shader by name; see {@link #vertexOnly}. */
+        public String fragmentOnly(String name) {
+            return fragment.get(name);
+        }
+    }
 
     private MinecraftShaderCorpus() {}
 
@@ -93,7 +113,8 @@ public final class MinecraftShaderCorpus {
                 pairs.put(name, new Pair(vertex.get(name), frag));
             }
         });
-        return new Corpus(Map.copyOf(includes), Map.copyOf(pairs));
+        return new Corpus(Map.copyOf(includes), Map.copyOf(pairs), Map.copyOf(vertex),
+                Map.copyOf(fragment));
     }
 
     private static String readEntry(ZipFile zip, ZipEntry entry) throws IOException {

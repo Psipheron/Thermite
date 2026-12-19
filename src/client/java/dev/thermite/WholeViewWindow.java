@@ -159,6 +159,7 @@ final class WholeViewWindow {
     private TerrainPipelines pipelines;
     private WeatherLayer weather;
     private EntityLayer entities;
+    private LightmapLayer lightmapLayer;
     private SolidFill sky;
     private SdlGpuSampler sampler;
     private SdlGpuTexture atlasTexture;
@@ -218,6 +219,12 @@ final class WholeViewWindow {
             // batch this frame wanted to draw had a texture: the item atlas is dumped
             // through the game's own texture atlas and lands a few frames in, and a
             // frame that skipped it would be measured as if items were not being drawn.
+            if (frames == REFERENCE_FRAME + 60) {
+                // The table the world is lit with, as a 16x16 PNG: the sky-light corner
+                // and the block-light corner are daylight and a torch.
+                lightmapLayer.dumpOnce(new File(Minecraft.getInstance().gameDirectory,
+                        "thermite-lightmap.png").toPath());
+            }
             if (!referenceChecked && frames >= REFERENCE_FRAME
                     && (entities.lastSkippedTexture() == 0
                             || frames > REFERENCE_FRAME + 600)) {
@@ -386,18 +393,18 @@ final class WholeViewWindow {
         atlasTexture = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
                 SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
                 atlas.width(), atlas.height(), 1, 1, SDL_GPU_SAMPLECOUNT_1);
-        lightmap = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
-                SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                16, 16, 1, 1, SDL_GPU_SAMPLECOUNT_1);
         sampler = device.createSampler(SDL_GPU_FILTER_NEAREST, SDL_GPU_FILTER_NEAREST,
                 SDL_GPU_SAMPLERMIPMAPMODE_NEAREST, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
                 SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
                 SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, false, false);
         SdlGpuUpload.rgba8Texture(device, atlasTexture, atlas.rgba(), atlas.width(),
                 atlas.height(), "sdl window atlas");
-        byte[] white = new byte[16 * 16 * 4];
-        java.util.Arrays.fill(white, (byte) 255);
-        SdlGpuUpload.rgba8Texture(device, lightmap, white, 16, 16, "sdl window lightmap");
+        // The lightmap is not a white placeholder any more: it is the table vanilla
+        // renders from the game's own LightmapInfo numbers, and every world pass
+        // samples it as Sampler2. Created here so the weather and entity layers get
+        // its handle; painted each frame before the passes that read it.
+        lightmapLayer = LightmapLayer.create(log, device, compiler);
+        lightmap = lightmapLayer.texture();
         // After the lightmap exists: the particle vertex shader samples it.
         weather = WeatherLayer.create(log, device, compiler, swapFormat,
                 device.preferredDepthStencilFormat(), lightmap);
@@ -511,6 +518,9 @@ final class WholeViewWindow {
         // in uniform pushes, against the four per slot that take effect.
         WholeViewScene.resetPushes();
         entities.beginFrame();
+        // This frame's lightmap first: an earlier pass in the same command buffer, so
+        // the world below samples this frame's table rather than the last one's.
+        lightmapLayer.render(present.commandBuffer());
         SdlGpuRenderPass pass = present.beginRenderPass(CLEAR.r(), CLEAR.g(), CLEAR.b(),
                 CLEAR.a());
         boolean ended = false;
@@ -758,7 +768,7 @@ final class WholeViewWindow {
                         + "visible, {} drawn ({}; {} near plane, {} with no mesh), {} vertices, "
                         + "{} stored meshes ({} KiB), weather {} frames ({} vertices last), "
                         + "entities {}/{} batches ({} vertices last), {} without a texture, "
-                        + "{} stale, pushes {}, "
+                        + "{} stale, lightmap {}, pushes {}, "
                         + "swapchain {}x{}, {} fps, {} ms per frame",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
@@ -766,7 +776,8 @@ final class WholeViewWindow {
                 SectionMeshCapture.heldBytes() / 1024, weather.drawnFrames(),
                 weather.lastVertices(), entities.lastBatches(), entities.lastCaptured(),
                 entities.lastVertices(), entities.lastSkippedTexture(), EntityCapture.stale(),
-                WholeViewScene.pushCounts(), swapchain.width(), swapchain.height(),
+                lightmapLayer.describe(), WholeViewScene.pushCounts(), swapchain.width(),
+                swapchain.height(),
                 Math.round(fps), Math.round(1000.0 / Math.max(1.0, fps)));
     }
 
@@ -777,6 +788,7 @@ final class WholeViewWindow {
         closeQuietly(swapchain);
         closeQuietly(weather);
         closeQuietly(entities);
+        closeQuietly(lightmapLayer);
         closeQuietly(pipelines);
         closeQuietly(sky);
         closeQuietly(vs);
@@ -784,7 +796,6 @@ final class WholeViewWindow {
         closeQuietly(fsCutout);
         closeQuietly(sampler);
         closeQuietly(atlasTexture);
-        closeQuietly(lightmap);
         closeQuietly(window);
         closeQuietly(compiler);
         closeQuietly(device);

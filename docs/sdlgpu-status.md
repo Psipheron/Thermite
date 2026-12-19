@@ -960,6 +960,65 @@ What this does not do yet:
   skip it (`0 without a texture` is the count that says it has caught up). The
   reference frame waits for that count to reach zero.
 
+**23. The real lightmap: the world lit by vanilla's own numbers.** Every pass up to
+here uploaded a white 16×16 texture where the lightmap belongs, so every vertex
+asked for full brightness and the day was faked with one `ColorModulator` for the
+frame — measured at 1.55× too bright in the rain, and unable to make a torch glow.
+1.21.11 builds that table on the GPU: `core/lightmap` takes a `LightmapInfo` block
+and paints sky light down one axis, block light down the other, with the cubic that
+makes a torch warm, night vision, darkness and a gamma curve. `LightmapLayer` runs
+that program into a 16×16 target each frame, and the terrain, weather and entity
+passes sample it as `Sampler2` exactly as before. `ColorModulator` is white again.
+
+**Where the numbers come from.** Not from a re-derivation. The block is seven
+floats — ambient light factor, sky factor, block factor, night vision, darkness,
+world darkening, brightness — and two colours, and working them back out means
+re-deriving half of `LightTexture.updateLightTexture`: option values, mob-effect
+blends, environment attributes, the dimension's ambient light. Each of those is a
+chance to be subtly wrong in a way nobody can see until the light is wrong. So
+`LightmapCapture` reads them out of the block the game itself fills, through a mixin
+on `Std140Builder`. The shader is vanilla's, the numbers are vanilla's, so the table
+is vanilla's — including the parts this project has no business guessing at.
+
+Evidence, from the disposable save at noon:
+
+```
+SDL window view — 6000 frames (6000 presented, 0 skipped), 2051 sections visible,
+4329 drawn (...), 8722344 vertices, ..., entities 8/8 batches (2832 vertices last),
+0 without a texture, 0 stale, lightmap ambient=0.00 sky=1.00 block=1.50 night=0.00
+darken=0.00 gamma=0.50 skyColour=(1.00,1.00,1.00), pushes vertex=[2, 2, 1]
+fragment=[2, 2, 1], swapchain 1708x960, 30 fps, 33 ms per frame
+```
+
+The table itself is read back once and written to `run/thermite-lightmap.png`, and
+both of its axes are logged as grey levels, because "the lightmap is uploaded" and
+"the lightmap is a ramp" are different claims:
+
+```
+sky ramp   (block 0)  [25 35 45 55 67 79 92 105 120 135 151 168 185 204 225 251]
+block ramp (sky 0)    [25 39 54 69 85 101 118 135 152 169 186 204 222 244 252 252]
+corners:  sky 15/block 0  #FBFBFB      block 15/sky 0  #FCFCFC
+```
+
+Sky light 0 is 25/255 and sky light 15 is 251/255: the day and the night both live
+in that axis, and a torch lives in the other one. **And the frame's brightness now
+matches the game's own**: median luminance over the same world region of both frames
+from the same tick is 71.8 against 78.2 — a ratio of **0.92**, where the
+`ColorModulator` stand-in measured 1.55. The residual 8% is most likely the fog:
+`WholeViewScene` still builds the `Fog` block from the render distance rather than
+from the game's own fog settings, which is the next lighting-shaped thing to fix.
+
+What is still approximate:
+
+- **The fog**, as above: colour and distances are the frame's sky colour and a
+  function of render distance, not the game's fog.
+- **The lightmap's mip level.** Vanilla's light texture is 16×16 with no mips, and so
+  is this one, so this is the one place where "no mips" is exactly vanilla's choice.
+- **Rain and night are untested against the game's frame.** The mechanism is
+  vanilla's shader fed vanilla's factors, and the factors are logged every report
+  (`sky=1.00` at noon); a rain or night run would show them move, and the frame
+  comparison is the check to repeat.
+
 ## Things we got wrong
 
 Each is recorded because it was a plausible-looking result that was not
@@ -1356,6 +1415,41 @@ frame reports zero batches without a texture (with a cap, so a failure to load
 cannot hang the run). A measured frame is a frame with everything in it, or the
 measurement is of something else.
 
+**A recorder armed at the head of a method that returns early.** Capturing the
+`LightmapInfo` block by arming a thread-local at the head of
+`LightTexture.updateLightTexture` and disarming it at the tail looked symmetrical.
+The method returns early when the lightmap is not dirty, so the recorder stayed
+armed and collected the next thirteen floats *any* pass wrote — and the progress
+line faithfully reported them:
+
+```
+lightmap ambient=0.00 sky=1024.00 block=403.20 night=448.00 darken=1024.00 gamma=0.00
+```
+
+A 2 ms deadline did not help: the next block follows within the same millisecond.
+The fix is to arm where the block is actually started rather than where the method
+is entered — a redirect of `Std140Builder.intoBuffer` inside `updateLightTexture`,
+which is reached only on the path that builds the block, and the recorder stops
+itself after thirteen values. Two lessons worth keeping: a plausible-looking pair of
+hooks is not evidence of symmetry, and a value that arrives from the wrong place
+looks exactly like a value that is wrong.
+
+**A GL fullscreen triangle renders the lightmap upside down on SDL_GPU.** With the
+table being painted, the world came out almost black — sky visible, terrain barely
+lit — and the readback said why:
+
+```
+sky ramp (block 0) [251 252 ... 25]      ← sky 0 bright, sky 15 dark
+```
+
+Vanilla's `core/screenquad` is written for GL, where `gl_Position.y = -1` is the
+bottom of the target *and* texture coordinate `v = 0` is the bottom of the texture.
+SDL_GPU keeps those two conventions apart: it samples with (0,0) at the **top-left**,
+while NDC -1 is still the bottom of the render target. Rendering the triangle
+unchanged paints the table mirrored, so a daylight vertex (sky 15) sampled the dark
+end. Flipping y in the vertex stage is the whole fix, and the flipped ramp
+`[25 35 … 251]` is the check.
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
@@ -1399,10 +1493,10 @@ realistic shapes, and where each stands now:
 
 ## What is next
 
-Claims 19 to 22 put the world, the sky, fog, the weather and the entities on
-screen, and the census said what the rest of the frame costs. The order below comes from that
-measurement, not from the order things are noticed, and each step has a check that
-can fail for the reason it is testing.
+Claims 19 to 23 put the world, the sky, fog, the weather, the entities and the
+light they are lit by on screen, and the census said what the rest of the frame
+costs. The order below comes from that measurement, not from the order things are
+noticed, and each step has a check that can fail for the reason it is testing.
 
 1. **Per-draw state, without a push per draw — measured, not built.** SDL_GPU
    3.4.14 has no uniform-buffer binding at all: the only uniform interface is four
@@ -1415,14 +1509,11 @@ can fail for the reason it is testing.
 2. **Entities — done (claim 22).** Both entity-level programs, per-entity matrices
    baked into the vertices, CPU lighting, and screen-space boxes logged so "drawn"
    and "drawn where vanilla put it" stay separate claims.
-3. **The real lightmap, next.** Today a white 16×16 texture, so the world is lit at full
-   brightness and `ColorModulator` carries a single number for the day; measured
-   at 1.55× too bright in a rain frame (claim 21). 1.21.11 no longer builds the
-   lightmap on the CPU: it renders `core/lightmap` into a 16×16 target from a
-   `LightmapInfo` block (ambient light, sky factor, block factor, night vision,
-   darkness, brightness, sky-light and ambient colours) each frame. Compiling that
-   program and running the same pass is how this gets fixed properly — it brings
-   torch light and night vision with it, which a colour modulator cannot.
+3. **The real lightmap — done (claim 23).** `core/lightmap` run into a 16×16 target
+   from the game's own `LightmapInfo` block, read out of the block rather than
+   re-derived. The frame is now within 8% of the game's own brightness (0.92 against
+   1.55 before), and the table's two axes are logged: sky 0→15 is 25→251, block 0→15
+   is 25→252, so day, night and a torch all come from the same table.
 4. **GUI and 2D.** The census says the HUD and text do not go through
    `RenderType.draw` at all, so the first job is to find their real funnel
    (`GuiRenderer`) and count it the same way, rather than assuming the terrain

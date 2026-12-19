@@ -461,16 +461,14 @@ final class WholeViewScene {
             case "DynamicTransforms" -> {
                 MemorySegment data = arena.allocate(160);
                 writeMatrix(data, 0, modelView);
-                // ColorModulator carries the day's brightness. The lightmap we
-                // upload is a white 16x16 texture, so without this the world would be
-                // as bright at midnight as at noon; vanilla gets the same effect from
-                // the lightmap, which it builds from the sky light of each vertex. The
-                // difference is that this is one number for the frame and cannot make
-                // a torch glow — recorded in the status doc rather than hidden.
-                float day = daylight();
-                data.set(ValueLayout.JAVA_FLOAT, 64, day);
-                data.set(ValueLayout.JAVA_FLOAT, 68, day);
-                data.set(ValueLayout.JAVA_FLOAT, 72, day);
+                // ColorModulator is white: the day's brightness used to ride here as
+                // one number for the frame, because the lightmap was a white texture.
+                // It is now the table vanilla renders (LightmapLayer), so the day, the
+                // rain and a torch all arrive per vertex through UV2 instead, and a
+                // frame-wide number on top of that would count them twice.
+                data.set(ValueLayout.JAVA_FLOAT, 64, 1f);
+                data.set(ValueLayout.JAVA_FLOAT, 68, 1f);
+                data.set(ValueLayout.JAVA_FLOAT, 72, 1f);
                 data.set(ValueLayout.JAVA_FLOAT, 76, 1f);
                 writeMatrix(data, 96, IDENTITY);
                 return data;
@@ -485,25 +483,6 @@ final class WholeViewScene {
      */
     static final float[] IDENTITY = {1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f,
             0f, 0f, 0f, 1f};
-
-    /**
-     * How bright the world is at this moment: 1 in daylight, about 0.18 at midnight,
-     * from the level's own sky darkness (which already includes rain and storms).
-     */
-    private static float daylight() {
-        try {
-            net.minecraft.client.multiplayer.ClientLevel level =
-                    net.minecraft.client.Minecraft.getInstance().level;
-            if (level == null) {
-                return 1f;
-            }
-            float darkness = Math.min(1f, level.getSkyDarken() / 11f);
-            float day = 1f - darkness;
-            return 0.18f + 0.82f * day * day;
-        } catch (Throwable t) {
-            return 1f;
-        }
-    }
 
     /**
      * Vanilla's two diffuse lights, straight out of

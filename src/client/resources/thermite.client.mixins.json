@@ -5,8 +5,10 @@
   "compatibilityLevel": "JAVA_21",
   "client": [
     "LevelRendererMixin",
+    "LightTextureMixin",
     "RenderSectionMixin",
-    "RenderTypeMixin"
+    "RenderTypeMixin",
+    "Std140BuilderMixin"
   ],
   "injectors": {
     "defaultRequire": 1
