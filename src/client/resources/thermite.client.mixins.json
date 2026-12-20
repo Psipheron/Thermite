@@ -15,6 +15,7 @@
     "ReloadableTextureMixin",
     "RenderSectionMixin",
     "RenderTypeMixin",
+    "SkyRendererMixin",
     "Std140BuilderMixin"
   ],
   "injectors": {

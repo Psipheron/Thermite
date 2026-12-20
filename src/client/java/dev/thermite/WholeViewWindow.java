@@ -1141,7 +1141,7 @@ final class WholeViewWindow {
                         + "{} stored meshes ({} KiB), section buffers {} ({}, {} uploads), "
                         + "weather {} frames ({} vertices last), "
                         + "entities {}/{} batches ({} vertices last), {} without a texture, "
-                        + "{} stale, lightmap {}, fog {}, GUI {}, pushes {}, "
+                        + "{} stale, lightmap {}, fog {}, {}, GUI {}, pushes {}, "
                         + "heap {}, swapchain {}x{}, {} fps, {} ms per frame",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
@@ -1153,7 +1153,7 @@ final class WholeViewWindow {
                 weather.drawnFrames(),
                 weather.lastVertices(), entities.lastBatches(), entities.lastCaptured(),
                 entities.lastVertices(), entities.lastSkippedTexture(), EntityCapture.stale(),
-                lightmapLayer.describe(), fogDescription(frame), gui.describe(),
+                lightmapLayer.describe(), fogDescription(frame), SkyCapture.describe(), gui.describe(),
                 WholeViewScene.pushCounts(), heapDescription(),
                 swapchain.width(), swapchain.height(),
                 Math.round(fps), Math.round(1000.0 / Math.max(1.0, fps)));

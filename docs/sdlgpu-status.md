@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including forty-one conclusions that were wrong and are
+than re-deriving it — including forty-two conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1693,6 +1693,26 @@ the one that is re-rendered each frame into the presented pass.
 The forced light is on by default because the alternative today is invisible particles; the cost
 is that particles do not darken at night, and `-Dthermite.particleLight=false` reproduces the
 broken version for whoever takes the question next.
+
+**39. The sky is captured, and it is not a render type.**
+
+The sky is the last whole-screen thing missing, and it cannot be captured the way everything
+else is: `SkyRenderer` owns its own buffers (dome, stars, sun, moon, sunrise glow) and draws them
+with its own pipelines, so none of it reaches `RenderType.draw`. What it does hand over once a
+frame is a `SkyRenderState`, and a mixin at the return of `extractRenderState` copies it:
+
+```
+skybox=NONE sun=0.049 moon=3.190 stars=0.000 phase=FULL_MOON colour=... sunrise=...
+```
+
+Those are the parameters every sky buffer is built from, so a renderer can draw the same sun and
+moon without re-deriving the time of day. The geometry, read out of the class rather than
+guessed: `renderSun` translates to `(0, 100, 0)`, scales by `(30, 1, 30)`, and draws a
+four-vertex, six-index quad from the celestials atlas, inside a pose that has already been
+rotated by `Y(-90)` and then `X(sunAngle * 360)`; the moon is the same shape at a smaller scale
+with the phase selecting a cell of a 4x2 atlas. That is the whole job for the sun and moon - a
+quad, a texture and two rotations - which is why capturing the state was the part worth doing
+first.
 
 ## Things we got wrong
 
