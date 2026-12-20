@@ -711,7 +711,6 @@ final class WholeViewWindow {
             if (skyLayer != null) {
                 skyLayer.draw(pass, frame, atlas);
             }
-            }
             scene.pushUniforms(present.commandBuffer(), compiled, atlas, frame);
             pass.bindVertexSamplers(0, lightmap, sampler);
             pass.bindFragmentSamplers(0, atlasTexture, sampler);
