@@ -340,6 +340,9 @@ final class EntityLayer implements AutoCloseable {
             // pass pushes.
             float[] matrix = batch.modelView() != null ? batch.modelView() : frame.view();
             bake(vertexData, vertexOffset, batch.vertexCount(), matrix, batch.layout());
+            if (batch.kind() == EntityCapture.Kind.PARTICLE && FORCE_PARTICLE_LIGHT) {
+                forceFullLight(vertexData, vertexOffset, batch);
+            }
             int base = entry.vertexBase();
             if (batch.indices() != null) {
                 if (batch.indices32()) {
@@ -444,7 +447,42 @@ final class EntityLayer implements AutoCloseable {
     private record Packed(EntityCapture.Batch batch, int vertexBase, int byteBase, int firstIndex,
                           int count) {}
 
+    /**
+     * Light every particle as if it were in full sky and block light - a stopgap, on by default.
+     *
+     * <p>With the game's own light coordinates the particles are drawn and invisible: the
+     * vertex shader multiplies the colour by {@code texelFetch(Sampler2, UV2 / 16, 0)}, and
+     * whatever that fetch returns here is black. Forcing the coordinates to the bright corner
+     * of the lightmap puts the flames on screen exactly where vanilla has them (measured: the
+     * same flame burst, same frame, same place), which is what named the multiplier.
+     *
+     * <p>What is *not* established is why: the same lightmap and the same coordinates light the
+     * HUD's text correctly in the GUI pass, so this is either the entity pass's sampler binding
+     * or the lightmap texture the entity layer holds. Forcing the light makes particles work
+     * today at the cost of not darkening at night; {@code -Dthermite.particleLight=false}
+     * reproduces the invisible version for whoever picks the question up.
+     *
+     * <p>The particle vertex shader multiplies the colour by
+     * {@code texelFetch(Sampler2, UV2 / 16, 0)}. If the lightmap lookup is what is turning a
+     * correctly placed, opaque, textured quad into nothing, forcing the UV2 coordinates shows
+     * it - and shows it without touching the pipeline, the texture or the geometry.
+     */
+    private static final boolean FORCE_PARTICLE_LIGHT =
+            Boolean.parseBoolean(System.getProperty("thermite.particleLight", "true"));
+
     private static final java.util.Set<String> PACKED_LOGGED = new java.util.HashSet<>();
+
+    /** Writes {@code UV2 = (240, 240)} into every vertex of a particle batch. */
+    private static void forceFullLight(byte[] vertexData, int offset, EntityCapture.Batch batch) {
+        int pitch = batch.layout().pitch();
+        for (int v = 0; v < batch.vertexCount(); v++) {
+            int at = offset + v * pitch + 24;
+            vertexData[at] = (byte) 240;
+            vertexData[at + 1] = 0;
+            vertexData[at + 2] = (byte) 240;
+            vertexData[at + 3] = 0;
+        }
+    }
 
     /** The first {@code length} bytes of {@code data} as hex, so a shift is visible. */
     private static String hex(byte[] data, int offset, int length) {

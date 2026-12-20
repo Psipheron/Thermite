@@ -88,6 +88,11 @@ loom {
 			// Exercise the parts of the frame that need input: the F3+B hitboxes and a
 			// burst of particles. Without this neither can be checked from a script.
 			//   ./gradlew runClient -PthermiteWholeViewWindow -PthermiteDebugLayers
+			// Experiment: light particles as if fully lit, to tell a lightmap problem from a
+			// texture or geometry one.
+			if (project.hasProperty('thermiteParticleLight')) {
+				property 'thermite.particleLight', 'true'
+			}
 			if (project.hasProperty('thermiteDebugLayers')) {
 				property 'thermite.debugLayers', 'true'
 			}

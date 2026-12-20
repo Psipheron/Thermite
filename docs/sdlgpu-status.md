@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including forty conclusions that were wrong and are
+than re-deriving it — including forty-one conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1668,6 +1668,31 @@ That is where this stands: the capture is done, the geometry is done, and the la
 shading question with three candidates and a one-run test each. What is *not* acceptable is the
 state before the frame was read: a paragraph in this document claiming the capture was broken,
 based on a box computation and no picture.
+
+**38. Particles: the light was the multiplier, and it is now forced.**
+
+Three candidates, one run. Forcing every particle's light coordinate to the bright corner of
+the lightmap - without touching the pipeline, the texture, the geometry or the blending - puts
+the flame burst on screen exactly where vanilla has it:
+
+```
+-PthermiteParticleLight   →  the flames appear, same frame, same place, same size
+```
+
+So the loss was the vertex stage's `texelFetch(Sampler2, UV2 / 16, 0)`: with the game's own light
+coordinates that fetch is black here, and a black fragment with the texture's alpha blended onto
+the world is nothing at all. The two other candidates - the texture sample and `ColorModulator` -
+are excluded by the same picture: the sprite appears with its own colours and alpha.
+
+*Why the fetch is black is not established*, and the thing that makes it interesting is that
+the same lightmap texture lights the HUD's text correctly in the GUI pass. So it is either the
+entity pass's sampler binding (the particle program declares `[Sampler2]`, which the entity layer
+binds when it binds the program) or a difference between the lightmap the entity layer holds and
+the one that is re-rendered each frame into the presented pass.
+
+The forced light is on by default because the alternative today is invisible particles; the cost
+is that particles do not darken at night, and `-Dthermite.particleLight=false` reproduces the
+broken version for whoever takes the question next.
 
 ## Things we got wrong
 
