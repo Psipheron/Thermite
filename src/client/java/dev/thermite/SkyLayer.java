@@ -1,0 +1,304 @@
+package dev.thermite;
+
+import com.mojang.blaze3d.platform.NativeImage;
+
+import dev.thermite.glsl.GlslPrep;
+import dev.thermite.glsl.MinecraftShaderCorpus;
+import dev.thermite.sdl.SdlGpuBuffer;
+import dev.thermite.sdl.SdlGpuDevice;
+import dev.thermite.sdl.SdlGpuGraphicsPipeline;
+import dev.thermite.sdl.SdlGpuRenderPass;
+import dev.thermite.sdl.SdlGpuSampler;
+import dev.thermite.sdl.SdlGpuShader;
+import dev.thermite.sdl.SdlGpuShaderCompiler;
+import dev.thermite.sdl.SdlGpuTexture;
+import dev.thermite.sdl.SdlGpuUpload;
+import dev.thermite.sdl.SdlGpuVertexFormat;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.state.SkyRenderState;
+import net.minecraft.resources.Identifier;
+
+import org.slf4j.Logger;
+
+import java.io.InputStream;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+
+import static dev.thermite.sdl.SdlNative.*;
+
+/**
+ * Draws the sun and the moon.
+ *
+ * <p>The sky is its own renderer in this version - {@code SkyRenderer} owns a buffer per element
+ * and draws them with pipelines of its own, so none of it reaches the render-type funnel and none
+ * of it is in the capture. {@link SkyCapture} keeps the state it extracts (the sun and moon
+ * angles, the moon phase), and this draws two quads from that state.
+ *
+ * <p>The geometry is vanilla's, read out of the class rather than guessed: {@code renderSun}
+ * translates to {@code (0, 100, 0)}, scales by {@code (30, 1, 30)} and draws a four-vertex,
+ * six-index quad, inside a pose that has already been rotated by {@code Y(-90)} and then
+ * {@code X(sunAngle * 360)}. The moon is the same shape at {@code (20, 1, 20)}, and its texture is
+ * chosen by the phase.
+ *
+ * <p>Both are drawn before the world, with the depth test and the depth write off: they are the
+ * background, and the terrain in front of them must win without a fight.
+ */
+final class SkyLayer implements AutoCloseable {
+
+    private static final String PROGRAM = "core/position_tex_color";
+
+    /** Position, UV0, Color: what {@code position_tex_color} declares, at 24 bytes. */
+    private static final SdlGpuVertexFormat.Layout LAYOUT = SdlGpuVertexFormat.Layout.of(
+            new SdlGpuVertexFormat.Element("Position", SdlGpuVertexFormat.BufferType.FLOAT, 3),
+            new SdlGpuVertexFormat.Element("UV0", SdlGpuVertexFormat.BufferType.FLOAT, 2),
+            new SdlGpuVertexFormat.Element("Color", SdlGpuVertexFormat.BufferType.UBYTE, 4));
+
+    private final Logger log;
+    private final SdlGpuDevice device;
+    private final SdlGpuShader vs;
+    private final SdlGpuShader fs;
+    private final SdlGpuShaderCompiler.Compiled[] compiled;
+    private final SdlGpuGraphicsPipeline pipeline;
+    private final SdlGpuTexture sun;
+    private final SdlGpuTexture moon;
+    private final Map<String, SdlGpuTexture> phases = new HashMap<>();
+    private final SdlGpuSampler sampler;
+    private int drawnFrames;
+
+    private SkyLayer(Logger log, SdlGpuDevice device, SdlGpuShader vs, SdlGpuShader fs,
+                     SdlGpuShaderCompiler.Compiled[] compiled, SdlGpuGraphicsPipeline pipeline,
+                     SdlGpuTexture sun, SdlGpuTexture moon, SdlGpuSampler sampler) {
+        this.log = log;
+        this.device = device;
+        this.vs = vs;
+        this.fs = fs;
+        this.compiled = compiled;
+        this.pipeline = pipeline;
+        this.sun = sun;
+        this.moon = moon;
+        this.sampler = sampler;
+    }
+
+    static SkyLayer create(Logger log, SdlGpuDevice device, SdlGpuShaderCompiler compiler,
+                           SdlGpuSampler sampler, int colourFormat, int depthFormat)
+            throws Throwable {
+        MinecraftShaderCorpus.Corpus corpus = MinecraftShaderCorpus.read(
+                MinecraftShaderCorpus.locate());
+        MinecraftShaderCorpus.Pair shaders = corpus.pairs().get(PROGRAM);
+        if (shaders == null) {
+            throw new IllegalStateException("no shader pair " + PROGRAM + " in the client jar");
+        }
+        GlslPrep.Prepared prepared = GlslPrep.prepare(shaders.vertex(), shaders.fragment(),
+                corpus.includes());
+        SdlGpuShaderCompiler.Compiled vsCompiled = compiler.compileGlsl(PROGRAM + ".vsh",
+                prepared.vertex(), SdlGpuShaderCompiler.STAGE_VERTEX, "main", Map.of());
+        SdlGpuShaderCompiler.Compiled fsCompiled = compiler.compileGlsl(PROGRAM + ".fsh",
+                prepared.fragment(), SdlGpuShaderCompiler.STAGE_FRAGMENT, "main", Map.of());
+        SdlGpuShader vs = compiler.createShader(device, vsCompiled,
+                vsCompiled.uniformBlocks().size());
+        SdlGpuShader fs;
+        try {
+            fs = compiler.createShader(device, fsCompiled, fsCompiled.uniformBlocks().size());
+        } catch (Throwable t) {
+            vs.close();
+            throw t;
+        }
+        SdlGpuGraphicsPipeline pipeline;
+        SdlGpuTexture sun = null;
+        SdlGpuTexture moon = null;
+        try {
+            pipeline = device.createGraphicsPipeline(SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+                    colourFormat, depthFormat,
+                    LAYOUT.toVertexInput(vsCompiled.reflection().inputs()),
+                    vs, fs, SDL_GPU_CULLMODE_NONE,
+                    // Alpha blend: the sprites have soft edges.
+                    SdlGpuGraphicsPipeline.BlendState.of(SDL_GPU_BLENDFACTOR_SRC_ALPHA,
+                            SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_GPU_BLENDFACTOR_ONE,
+                            SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA),
+                    /* depthWrite= */ false, /* depthTest= */ false);
+            sun = load(device, log, "textures/environment/celestial/sun.png");
+            moon = null;   // the phase's own sprite is chosen at draw time
+        } catch (Throwable t) {
+            vs.close();
+            fs.close();
+            throw t;
+        }
+        log.info("Thermite: sky layer ready — {} blocks vertex={} fragment={}, samplers {}",
+                PROGRAM, vsCompiled.uniformBlocks(), fsCompiled.uniformBlocks(),
+                fsCompiled.samplers());
+        return new SkyLayer(log, device, vs, fs,
+                new SdlGpuShaderCompiler.Compiled[] {vsCompiled, fsCompiled}, pipeline, sun, moon,
+                sampler);
+    }
+
+    /** The moon's sprite for one phase, from the celestials atlas's source directory. */
+    private SdlGpuTexture moonTexture(String phase) {
+        String name = phase.toLowerCase(java.util.Locale.ROOT);
+        SdlGpuTexture cached = phases.get(name);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            SdlGpuTexture texture = load(device, log,
+                    "textures/environment/celestial/moon/" + name + ".png");
+            if (texture != null) {
+                phases.put(name, texture);
+            }
+            return texture;
+        } catch (Throwable t) {
+            log.warn("Thermite: sky layer — no moon sprite for {} ({})", name, String.valueOf(t));
+            return null;
+        }
+    }
+
+    private static SdlGpuTexture load(SdlGpuDevice device, Logger log, String path)
+            throws Throwable {
+        Identifier id = Identifier.withDefaultNamespace(path);
+        Optional<net.minecraft.server.packs.resources.Resource> resource =
+                Minecraft.getInstance().getResourceManager().getResource(id);
+        if (resource.isEmpty()) {
+            log.warn("Thermite: sky layer — no resource {}", id);
+            return null;
+        }
+        try (InputStream in = resource.get().open(); NativeImage image = NativeImage.read(in)) {
+            try (var arena = java.lang.foreign.Arena.ofConfined()) {
+                SdlGpuTexture texture = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
+                        SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                        image.getWidth(), image.getHeight(), 1, 1, SDL_GPU_SAMPLECOUNT_1);
+                byte[] rgba = new byte[image.getWidth() * image.getHeight() * 4];
+                for (int y = 0; y < image.getHeight(); y++) {
+                    for (int x = 0; x < image.getWidth(); x++) {
+                        int argb = image.getPixel(x, y);
+                        int at = (y * image.getWidth() + x) * 4;
+                        rgba[at] = (byte) (argb >> 16);
+                        rgba[at + 1] = (byte) (argb >> 8);
+                        rgba[at + 2] = (byte) argb;
+                        rgba[at + 3] = (byte) (argb >> 24);
+                    }
+                }
+                SdlGpuUpload.rgba8Texture(device, texture, rgba, image.getWidth(),
+                        image.getHeight(), id.toString());
+                return texture;
+            }
+        }
+    }
+
+    /** Draws the sun and moon for this frame, before the world. */
+    void draw(SdlGpuRenderPass pass, FrameState.Frame frame, BlockAtlas.Snapshot atlas)
+            throws Throwable {
+        SkyRenderState sky = SkyCapture.latest();
+        if (sky == null || sun == null) {
+            return;
+        }
+        SdlGpuTexture moonTexture = sky.moonPhase == null ? null : moonTexture(sky.moonPhase.name());
+
+        int pitch = LAYOUT.pitch();
+        byte[] vertices = new byte[2 * 4 * pitch];
+        int written = quad(vertices, 0, frame, sky.sunAngle, 30f, 100f);
+        int count = 4;
+        if (moonTexture != null) {
+            written = quad(vertices, written, frame, sky.moonAngle, 20f, 100f);
+            count = 8;
+        }
+        short[] indices = {0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4};
+
+        SdlGpuBuffer vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, written);
+        SdlGpuBuffer indexBuffer = null;
+        try {
+            SdlGpuUpload.bytes(device, vertexBuffer, 0, vertices, 0, written, "sky vertices");
+            int indexCount = count == 8 ? 12 : 6;
+            indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX,
+                    indexCount * Short.BYTES);
+            SdlGpuUpload.shorts(device, indexBuffer,
+                    java.util.Arrays.copyOf(indices, indexCount), "sky indices");
+            WholeViewScene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame,
+                    WholeViewScene.IDENTITY);
+            pass.bindGraphicsPipeline(pipeline.handle());
+            pass.bindVertexBuffers(0, vertexBuffer, 0);
+            pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+            pass.bindFragmentSamplers(0, sun, sampler);
+            pass.drawIndexedPrimitives(6, 1, 0, 0, 0);
+            if (count == 8) {
+                pass.bindFragmentSamplers(0, moonTexture, sampler);
+                pass.drawIndexedPrimitives(6, 1, 6, 4, 0);
+            }
+            drawnFrames++;
+        } finally {
+            vertexBuffer.close();
+            if (indexBuffer != null) {
+                indexBuffer.close();
+            }
+        }
+    }
+
+    /**
+     * One quad, at {@code radius} in y and {@code halfSize} across, rotated by vanilla's sky pose.
+     *
+     * <p>The pose is {@code X(angle * 360) * Y(-90)} applied to a quad that has been scaled and
+     * translated to {@code (0, radius, 0)} - and then the frame's view matrix, because the sky is
+     * camera-relative like everything else this renderer draws.
+     */
+    private static int quad(byte[] vertices, int offset, FrameState.Frame frame, float angle,
+                            float halfSize, float radius) {
+        float radians = (float) Math.toRadians(angle * 360.0);
+        float cosY = (float) Math.cos(Math.toRadians(-90.0));
+        float sinY = (float) Math.sin(Math.toRadians(-90.0));
+        float cosX = (float) Math.cos(radians);
+        float sinX = (float) Math.sin(radians);
+        float[] m = frame.view();
+        int pitch = LAYOUT.pitch();
+        float[][] corners = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+        float[][] uv = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        for (int i = 0; i < 4; i++) {
+            float x = corners[i][0] * halfSize;
+            float y = radius;
+            float z = corners[i][1] * halfSize;
+            // Y(-90): x' = x cos + z sin, z' = -x sin + z cos
+            float rx = x * cosY + z * sinY;
+            float rz = -x * sinY + z * cosY;
+            // X(angle * 360): y' = y cos - z sin, z' = y sin + z cos
+            float ry = y * cosX - rz * sinX;
+            float rz2 = y * sinX + rz * cosX;
+            int at = offset + i * pitch;
+            put(vertices, at, m, rx, ry, rz2);
+            putFloat(vertices, at + 12, uv[i][0]);
+            putFloat(vertices, at + 16, uv[i][1]);
+            vertices[at + 20] = (byte) 255;
+            vertices[at + 21] = (byte) 255;
+            vertices[at + 22] = (byte) 255;
+            vertices[at + 23] = (byte) 255;
+        }
+        return offset + 4 * pitch;
+    }
+
+    /** Writes the view-space position of a world-relative point. */
+    private static void put(byte[] target, int offset, float[] m, float x, float y, float z) {
+        putFloat(target, offset, m[0] * x + m[4] * y + m[8] * z + m[12]);
+        putFloat(target, offset + 4, m[1] * x + m[5] * y + m[9] * z + m[13]);
+        putFloat(target, offset + 8, m[2] * x + m[6] * y + m[10] * z + m[14]);
+    }
+
+    private static void putFloat(byte[] target, int offset, float value) {
+        int bits = Float.floatToIntBits(value);
+        target[offset] = (byte) bits;
+        target[offset + 1] = (byte) (bits >>> 8);
+        target[offset + 2] = (byte) (bits >>> 16);
+        target[offset + 3] = (byte) (bits >>> 24);
+    }
+
+    @Override
+    public void close() {
+        pipeline.close();
+        vs.close();
+        fs.close();
+        if (sun != null) {
+            sun.close();
+        }
+        for (SdlGpuTexture texture : phases.values()) {
+            texture.close();
+        }
+        phases.clear();
+    }
+}

@@ -176,6 +176,8 @@ final class WholeViewWindow {
     private LightmapLayer lightmapLayer;
     private GuiLayer gui;
     private SolidFill sky;
+    /** The sun and moon, drawn from the sky state the game extracts. */
+    private SkyLayer skyLayer;
     private SdlGpuSampler sampler;
     private SdlGpuSampler samplerNoMips;
     private boolean mipmapsGenerated;
@@ -533,6 +535,10 @@ final class WholeViewWindow {
                 SDL_GPU_SAMPLERMIPMAPMODE_NEAREST, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
                 SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
                 SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, false, false);
+        // After the sampler, which the sky layer needs: creating it before left the layer with
+        // a null sampler and the first sky bind threw a NullPointerException into the frame.
+        skyLayer = SkyLayer.create(log, device, compiler, sampler, swapFormat,
+                device.preferredDepthStencilFormat());
         SdlGpuUpload.rgba8Texture(device, atlasTexture, atlas.rgba(), atlas.width(),
                 atlas.height(), "sdl window atlas");
         mipmapsGenerated = generateAtlasMipmaps();
@@ -698,6 +704,13 @@ final class WholeViewWindow {
             float[] skyColour = frame.skyColour();
             if (skyColour != null) {
                 sky.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f);
+            }
+            // Then the sun and moon *over* the solid sky: the fill is opaque, so drawing them
+            // first paints them out - which is exactly what the first frame showed, a night
+            // world with no moon in it. The world is drawn after both and covers them anyway.
+            if (skyLayer != null) {
+                skyLayer.draw(pass, frame, atlas);
+            }
             }
             scene.pushUniforms(present.commandBuffer(), compiled, atlas, frame);
             pass.bindVertexSamplers(0, lightmap, sampler);
@@ -1219,6 +1232,8 @@ final class WholeViewWindow {
         closeQuietly(gui);
         closeQuietly(pipelines);
         closeQuietly(sky);
+        closeQuietly(skyLayer);
+        skyLayer = null;
         closeQuietly(vs);
         closeQuietly(fs);
         closeQuietly(fsCutout);
