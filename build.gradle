@@ -91,6 +91,11 @@ loom {
 			if (project.hasProperty('thermiteDebugLayers')) {
 				property 'thermite.debugLayers', 'true'
 			}
+			// Which frame becomes the reference frame. The debug-layer run wants a later one:
+			// the world is still streaming at 150 and the picture comes out black.
+			if (project.hasProperty('thermiteReferenceFrame')) {
+				property 'thermite.referenceFrame', "${project.property('thermiteReferenceFrame')}"
+			}
 			if (project.hasProperty('thermiteDualWindow')) {
 				property 'thermite.dualWindow', 'true'
 			}

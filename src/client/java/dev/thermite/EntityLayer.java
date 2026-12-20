@@ -709,6 +709,19 @@ final class EntityLayer implements AutoCloseable {
             pendingAtlasDumps.remove(id);
             log.info("Thermite: entity atlas {} uploaded at {}x{}", id,
                     image.getWidth(), image.getHeight());
+            if (id.getPath().contains("particles")) {
+                // The particle atlas is the one texture whose content decides whether a
+                // particle batch is visible at all: a blank dump samples transparent texels
+                // and draws nothing, which looks exactly like a pipeline that never ran.
+                try {
+                    Path copy = client.gameDirectory.toPath()
+                            .resolve("thermite-particles-atlas.png").toAbsolutePath();
+                    image.writeToFile(copy);
+                    log.info("Thermite: particle atlas written to {}", copy);
+                } catch (Throwable t) {
+                    log.warn("Thermite: particle atlas copy failed ({})", String.valueOf(t));
+                }
+            }
             return texture;
         }
     }

@@ -117,7 +117,17 @@ final class WholeViewWindow {
      * still be standing where the player logged in, which is a valid frame but not
      * a representative one.
      */
-    private static final int REFERENCE_FRAME = 150;
+    /**
+     * Which presented frame becomes the reference frame.
+     *
+     * <p>150 by default - a HUD frame needs no particular amount of world. The debug-layer
+     * diagnostic takes it later, because the first frame the world is streamed into is not a
+     * frame worth photographing: at 150 this run's reference held 1,179 drawn sections and the
+     * picture came out black, which is a fact about the world's streaming, not about the
+     * renderer.
+     */
+    private static final int REFERENCE_FRAME =
+            Integer.getInteger("thermite.referenceFrame", 150);
 
     /** Frames between progress lines. */
     private static final int REPORT_FRAMES = 120;
@@ -361,8 +371,9 @@ final class WholeViewWindow {
         // frame that gets compared against the game's own is then a frame with a screen
         // open, which is the only way "the inventory draws" becomes a number. Opening it
         // later measured the HUD and said nothing about a screen.
-        if (DEBUG_LAYERS && !debugLayersDone && frames > 130 && minecraft.player != null
-                && minecraft.level != null) {
+        // Continuous while the diagnostic is on: a flame burst spawned once has burned out by
+        // the time a later frame is photographed.
+        if (DEBUG_LAYERS && frames > 20 && minecraft.player != null && minecraft.level != null) {
             debugLayersDone = true;
             var player = minecraft.player;
             // Three blocks in front of the camera, not at the player's feet: a burst spawned
@@ -370,9 +381,9 @@ final class WholeViewWindow {
             // measured, which is exactly how "the particles are drawn" and "the particles are
             // on screen" came apart. This puts them where the camera is looking.
             var at = player.getEyePosition().add(player.getLookAngle().scale(3.0));
-            for (int i = 0; i < 48; i++) {
+            for (int i = 0; i < 8; i++) {
                 minecraft.level.addParticle(net.minecraft.core.particles.ParticleTypes.FLAME,
-                        at.x + (i % 8) * 0.12 - 0.5, at.y + (i / 16) * 0.12, at.z,
+                        at.x + (i - 4) * 0.15, at.y + (i % 3) * 0.15, at.z,
                         0.0, 0.01, 0.0);
             }
             // A thrown item, because that is the shape the packed normal broke: the ender

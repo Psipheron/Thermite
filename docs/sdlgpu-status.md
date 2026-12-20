@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including thirty-nine conclusions that were wrong and are
+than re-deriving it — including forty conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1631,6 +1631,43 @@ naming because each looked like a rendering bug:*
   good batch read as `(NaN, 0.6875, 0.40625)` - a UV where a position belongs - and produced a
   confident paragraph in this document claiming the capture was broken. The byte-level check
   that disproved it took one run.
+
+**37. Particles are drawn and cannot be seen, and the picture is what said so.**
+
+The numbers said the particles were fine; the frame said otherwise. Rendering the same tick's
+frame and reading it back:
+
+- our frame: terrain, rain, HUD - and no flames where the game's own frame has them;
+- the capture: two layers, hundreds of particles;
+- the geometry: `viewport box [774, 364, 939, 554]`, positions three blocks in front of the
+  camera, byte-identical from the capture into the frame's buffer;
+- the vertex bytes: `... ffffffff ...` - opaque white in the colour;
+- the texture: the particle atlas dumped to `run/thermite-particles-atlas.png` has real
+  sprites in it.
+
+So everything that can be checked before the shader is right, and nothing appears. The
+remaining possibilities are all in the shading, and the particle shaders say which are worth
+testing:
+
+```glsl
+// particle.vsh
+vertexColor = Color * texelFetch(Sampler2, UV2 / 16, 0);
+// particle.fsh
+vec4 color = texture(Sampler0, texCoord0) * vertexColor * ColorModulator;
+if (color.a < 0.1) discard;
+```
+
+Three multipliers, three ways to be invisible: the lightmap fetch (a wrong `UV2` packing or a
+stale lightmap gives black), the texture sample (a UV in the wrong space gives transparent,
+which the `discard` turns into nothing at all), and `ColorModulator` (a block this renderer
+fills itself). One of them is zeroing the colour, and the way to name it is to force each to a
+known value in turn - full light, white texture, opaque and no depth test - and photograph the
+frame after each.
+
+That is where this stands: the capture is done, the geometry is done, and the last mile is a
+shading question with three candidates and a one-run test each. What is *not* acceptable is the
+state before the frame was read: a paragraph in this document claiming the capture was broken,
+based on a box computation and no picture.
 
 ## Things we got wrong
 
