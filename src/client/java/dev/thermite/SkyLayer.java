@@ -275,9 +275,12 @@ final class SkyLayer implements AutoCloseable {
             // Y(-90): x' = x cos + z sin, z' = -x sin + z cos
             float rx = x * cosY + z * sinY;
             float rz = -x * sinY + z * cosY;
-            // X(angle * 360): y' = y cos - z sin, z' = y sin + z cos
-            float ry = y * cosX - rz * sinX;
-            float rz2 = y * sinX + rz * cosX;
+            // X(angle * 360), with the sign that puts the body in front of the camera.
+            // In vanilla's convention the camera looks down -z; rotated the other way the
+            // disc spends most of its arc behind the camera, which draws nothing at all and
+            // looks exactly like a sky layer that never ran.
+            float ry = y * cosX + rz * sinX;
+            float rz2 = -y * sinX + rz * cosX;
             int at = offset + i * pitch;
             put(vertices, at, m, rx, ry, rz2);
             putFloat(vertices, at + 12, uv[i][0]);

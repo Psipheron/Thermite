@@ -423,6 +423,11 @@ final class EntityLayer implements AutoCloseable {
             int drawn = 0;
             int noTexture = 0;
             Program bound = null;
+            // The pipeline, not the program, is what has to be rebound: the same program
+            // serves an opaque batch and a blended one, and binding on program identity
+            // left the second kind drawn with the first one's pipeline - the player's outer
+            // skin layer opaque black over the layer it should be transparent over.
+            java.lang.foreign.MemorySegment boundPipeline = null;
             for (Packed entry : packed) {
                 boolean textured = entry.batch().texture() != null;
                 SdlGpuTexture texture = textured ? texture(entry.batch().texture()) : null;
@@ -440,9 +445,12 @@ final class EntityLayer implements AutoCloseable {
                     // its own blocks pushed again.
                     WholeViewScene.pushUniforms(pass.commandBuffer(), program.compiled, atlas,
                             frame, WholeViewScene.IDENTITY);
+                    bound = program;
+                }
+                if (!program.pipeline.handle().equals(boundPipeline)) {
                     pass.bindGraphicsPipeline(program.pipeline.handle());
                     bindVertexSamplers(pass, program);
-                    bound = program;
+                    boundPipeline = program.pipeline.handle();
                 }
                 if (texture != null) {
                     pass.bindFragmentSamplers(0, texture, sampler);

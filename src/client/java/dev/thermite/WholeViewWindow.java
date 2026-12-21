@@ -247,6 +247,10 @@ public final class WholeViewWindow {
     private static final boolean SKY_LAYER =
             Boolean.parseBoolean(System.getProperty("thermite.skyLayer", "false"));
 
+    /** Re-aims the camera up every frame, for photographing the sun and the moon. */
+    private static final boolean LOOK_UP =
+            Boolean.parseBoolean(System.getProperty("thermite.lookUp", "false"));
+
     private static final boolean DEBUG_LAYERS =
             Boolean.parseBoolean(System.getProperty("thermite.debugLayers", "false"));
 
@@ -424,11 +428,12 @@ public final class WholeViewWindow {
             // at the player and left to drift is somewhere else by the time a frame is
             // measured, which is exactly how "the particles are drawn" and "the particles are
             // on screen" came apart. This puts them where the camera is looking.
-            // Look up once, on the first diagnostic frame and never again: the sun and the
-            // moon are in the sky, and a frame taken staring at a cave wall says nothing
-            // about either - but a diagnostic that re-aims the camera every frame takes the
-            // camera away from whoever is using the client, which is not a diagnostic.
-            if (!debugLayersDone) {
+            // Look up only when asked: the sun and the moon are in the sky, and a frame
+            // taken staring at the sea says nothing about either - but a diagnostic that
+            // re-aims the camera at -70 degrees every frame takes the camera away from
+            // whoever is using the client. This is opt-in (`-PthermiteLookUp`) for that
+            // reason; without it the camera belongs to the person holding the mouse.
+            if (LOOK_UP) {
                 player.setXRot(-70.0f);
             }
             var at = player.getEyePosition().add(player.getLookAngle().scale(3.0));
