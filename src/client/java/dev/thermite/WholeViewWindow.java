@@ -566,10 +566,6 @@ public final class WholeViewWindow {
         // geometry, but a wrong pose or a wrong index offset draws them as spikes across the
         // frame rather than as a disc, and that is worse than no moon at all.
         if (SKY_LAYER) {
-            // After the sampler, which the sky layer needs: creating it before left the layer
-            // with a null sampler and the first sky bind threw a NullPointerException.
-            skyLayer = SkyLayer.create(log, device, compiler, sampler, swapFormat,
-                    device.preferredDepthStencilFormat());
         }
         SdlGpuUpload.rgba8Texture(device, atlasTexture, atlas.rgba(), atlas.width(),
                 atlas.height(), "sdl window atlas");
@@ -583,6 +579,13 @@ public final class WholeViewWindow {
         // its handle; painted each frame before the passes that read it.
         lightmapLayer = LightmapLayer.create(log, device, compiler);
         lightmap = lightmapLayer.texture();
+        // After the sampler *and* the lightmap: the sky program fetches the lightmap in its
+        // vertex stage, and creating the layer before either existed left a null in the
+        // sampler binding, which is a NullPointerException on the first sky draw.
+        if (SKY_LAYER) {
+            skyLayer = SkyLayer.create(log, device, compiler, sampler, lightmap, swapFormat,
+                    device.preferredDepthStencilFormat());
+        }
         // After the lightmap exists: the particle vertex shader samples it.
         weather = WeatherLayer.create(log, device, compiler, swapFormat,
                 device.preferredDepthStencilFormat(), lightmap);

@@ -47,13 +47,14 @@ import static dev.thermite.sdl.SdlNative.*;
  */
 final class SkyLayer implements AutoCloseable {
 
-    private static final String PROGRAM = "core/position_tex_color";
+    private static final String PROGRAM = "core/rendertype_text";
 
     /** Position, UV0, Color: what {@code position_tex_color} declares, at 24 bytes. */
     private static final SdlGpuVertexFormat.Layout LAYOUT = SdlGpuVertexFormat.Layout.of(
             new SdlGpuVertexFormat.Element("Position", SdlGpuVertexFormat.BufferType.FLOAT, 3),
             new SdlGpuVertexFormat.Element("UV0", SdlGpuVertexFormat.BufferType.FLOAT, 2),
-            new SdlGpuVertexFormat.Element("Color", SdlGpuVertexFormat.BufferType.UBYTE, 4));
+            new SdlGpuVertexFormat.Element("Color", SdlGpuVertexFormat.BufferType.UBYTE, 4),
+            new SdlGpuVertexFormat.Element("UV2", SdlGpuVertexFormat.BufferType.SHORT, 2));
 
     private final Logger log;
     private final SdlGpuDevice device;
@@ -65,11 +66,13 @@ final class SkyLayer implements AutoCloseable {
     private final SdlGpuTexture moon;
     private final Map<String, SdlGpuTexture> phases = new HashMap<>();
     private final SdlGpuSampler sampler;
+    private final SdlGpuTexture lightmap;
     private int drawnFrames;
 
     private SkyLayer(Logger log, SdlGpuDevice device, SdlGpuShader vs, SdlGpuShader fs,
                      SdlGpuShaderCompiler.Compiled[] compiled, SdlGpuGraphicsPipeline pipeline,
-                     SdlGpuTexture sun, SdlGpuTexture moon, SdlGpuSampler sampler) {
+                     SdlGpuTexture sun, SdlGpuTexture moon, SdlGpuSampler sampler,
+                     SdlGpuTexture lightmap) {
         this.log = log;
         this.device = device;
         this.vs = vs;
@@ -79,10 +82,12 @@ final class SkyLayer implements AutoCloseable {
         this.sun = sun;
         this.moon = moon;
         this.sampler = sampler;
+        this.lightmap = lightmap;
     }
 
     static SkyLayer create(Logger log, SdlGpuDevice device, SdlGpuShaderCompiler compiler,
-                           SdlGpuSampler sampler, int colourFormat, int depthFormat)
+                           SdlGpuSampler sampler, SdlGpuTexture lightmap, int colourFormat,
+                           int depthFormat)
             throws Throwable {
         MinecraftShaderCorpus.Corpus corpus = MinecraftShaderCorpus.read(
                 MinecraftShaderCorpus.locate());
@@ -130,7 +135,7 @@ final class SkyLayer implements AutoCloseable {
                 fsCompiled.samplers());
         return new SkyLayer(log, device, vs, fs,
                 new SdlGpuShaderCompiler.Compiled[] {vsCompiled, fsCompiled}, pipeline, sun, moon,
-                sampler);
+                sampler, lightmap);
     }
 
     /** The moon's sprite for one phase, from the celestials atlas's source directory. */
@@ -218,6 +223,8 @@ final class SkyLayer implements AutoCloseable {
             pass.bindGraphicsPipeline(pipeline.handle());
             pass.bindVertexBuffers(0, vertexBuffer, 0);
             pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+            pass.bindVertexSamplers(0, new SdlGpuRenderPass.TextureSamplerBinding[] {
+                    new SdlGpuRenderPass.TextureSamplerBinding(lightmap, sampler)});
             pass.bindFragmentSamplers(0, sun, sampler);
             pass.drawIndexedPrimitives(6, 1, 0, 0, 0);
             if (count == 8) {
@@ -250,7 +257,9 @@ final class SkyLayer implements AutoCloseable {
         float sinY = (float) Math.sin(Math.toRadians(-90.0));
         float cosX = (float) Math.cos(radians);
         float sinX = (float) Math.sin(radians);
-        float[] m = frame.view();
+        // No view matrix: vanilla draws the sky in a pose that is already camera-relative,
+        // and compounding it with the world's view threw the quad out of the frame.
+        float[] m = WholeViewScene.IDENTITY;
         int pitch = LAYOUT.pitch();
         float[][] corners = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
         float[][] uv = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
@@ -268,6 +277,10 @@ final class SkyLayer implements AutoCloseable {
             put(vertices, at, m, rx, ry, rz2);
             putFloat(vertices, at + 12, uv[i][0]);
             putFloat(vertices, at + 16, uv[i][1]);
+            vertices[at + 24] = (byte) 240;
+            vertices[at + 25] = 0;
+            vertices[at + 26] = (byte) 240;
+            vertices[at + 27] = 0;
             vertices[at + 20] = (byte) 255;
             vertices[at + 21] = (byte) 255;
             vertices[at + 22] = (byte) 255;
