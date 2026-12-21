@@ -583,6 +583,10 @@ final class EntityLayer implements AutoCloseable {
     private static final boolean PARTICLE_DEPTH =
             Boolean.parseBoolean(System.getProperty("thermite.particleDepth", "true"));
 
+    /** The scaffold for "is it UV0 or is it the geometry": one texel of an opaque texture. */
+    private static final boolean PARTICLE_SOLID =
+            Boolean.parseBoolean(System.getProperty("thermite.particleSolid", "false"));
+
     private static final boolean PARTICLE_VIEW_SPACE =
             Boolean.parseBoolean(System.getProperty("thermite.particleViewSpace", "true"));
 
@@ -666,6 +670,26 @@ final class EntityLayer implements AutoCloseable {
      * for, {@code Color} whether the vertex colour has been zeroed, and {@code UV2} whether
      * the lightmap is being asked for a texel that is black.
      */
+    /** Points every vertex at the middle of a texture, so the sampled texel is known. */
+    private static void forceWhiteUv(byte[] vertexData, int offset, EntityCapture.Batch batch) {
+        var layout = batch.layout();
+        int uv = -1;
+        for (int i = 0; i < layout.elements().size(); i++) {
+            if (layout.elements().get(i).attribute().equals("UV0")) {
+                uv = layout.offsets().get(i);
+            }
+        }
+        if (uv < 0) {
+            return;
+        }
+        ByteBuffer view = ByteBuffer.wrap(vertexData).order(ByteOrder.LITTLE_ENDIAN);
+        for (int v = 0; v < batch.vertexCount(); v++) {
+            int at = offset + v * layout.pitch() + uv;
+            view.putFloat(at, 0.5f);
+            view.putFloat(at + 4, 0.5f);
+        }
+    }
+
     private static String firstVertex(byte[] vertexData, Packed entry) {
         var layout = entry.batch().layout();
         StringBuilder text = new StringBuilder();

@@ -93,6 +93,11 @@ loom {
 			if (project.hasProperty('thermiteParticleLight')) {
 				property 'thermite.particleLight', 'true'
 			}
+			// Scaffold: draw particles from an opaque white texture with every vertex pointed
+			// at its middle. Quads appear = the geometry is fine and UV0 or the atlas is not.
+			if (project.hasProperty('thermiteParticleSolid')) {
+				property 'thermite.particleSolid', 'true'
+			}
 			// Experiment: draw particles with no depth test, to tell "hidden by a block" from
 			// "depth computed wrong": -PthermiteParticleNoDepth=true
 			if (project.hasProperty('thermiteParticleNoDepth')) {
