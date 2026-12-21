@@ -536,12 +536,50 @@ final class EntityLayer implements AutoCloseable {
                     ? PACKED_LOGGED.add("box " + entry.byteBase() + " " + batch.vertexCount())
                     : reportedBoxes.add(key);
             if (first && reportedBoxes.size() < 64) {
-                log.info("Thermite: entity {} — {}, viewport box {} {} {}{}", batch.renderType(),
+                log.info("Thermite: entity {} — {}, viewport box {} {} {}{}{}", batch.renderType(),
                         batch.texture(), box(vertexData, entry, frame),
                         "vertices " + batch.vertexCount(), "bytes " + entry.byteBase(),
-                        particle ? "positions " + positions(vertexData, entry) : "");
+                        particle ? "positions " + positions(vertexData, entry) : "",
+                        " first vertex " + firstVertex(vertexData, entry));
             }
         }
+    }
+
+    /**
+     * The first baked vertex, attribute by attribute.
+     *
+     * <p>A batch that draws black has three candidates and this tells them apart without
+     * another run: {@code UV0} says whether the right part of the texture is being asked
+     * for, {@code Color} whether the vertex colour has been zeroed, and {@code UV2} whether
+     * the lightmap is being asked for a texel that is black.
+     */
+    private static String firstVertex(byte[] vertexData, Packed entry) {
+        var layout = entry.batch().layout();
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < layout.elements().size(); i++) {
+            var element = layout.elements().get(i);
+            int at = entry.byteBase() + layout.offsets().get(i);
+            text.append(element.attribute()).append('=');
+            if (element.type() == SdlGpuVertexFormat.BufferType.FLOAT) {
+                java.nio.FloatBuffer f = ByteBuffer.wrap(vertexData, at, 4 * element.count())
+                        .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+                for (int k = 0; k < element.count(); k++) {
+                    text.append(String.format("%.3f ", f.get(k)));
+                }
+            } else if (element.type() == SdlGpuVertexFormat.BufferType.UBYTE) {
+                for (int k = 0; k < element.count(); k++) {
+                    text.append(vertexData[at + k] & 0xFF).append(' ');
+                }
+            } else if (element.type() == SdlGpuVertexFormat.BufferType.SHORT) {
+                java.nio.ShortBuffer sh = ByteBuffer.wrap(vertexData, at, 2 * element.count())
+                        .order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+                for (int k = 0; k < element.count(); k++) {
+                    text.append(sh.get(k) & 0xFFFF).append(' ');
+                }
+            }
+            text.append(' ');
+        }
+        return text.toString().trim();
     }
 
     /** The first few baked positions, so a degenerate box can be read as NaN or as a place. */

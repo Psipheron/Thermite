@@ -203,6 +203,21 @@ public final class WholeViewWindow {
     private boolean referenceCompared;
     private boolean screenOpened;
     private boolean debugLayersDone;
+
+    /**
+     * Which gate a frame stopped at, when it stopped at one.
+     *
+     * <p>"The window only updates in F5" is a statement about a gate, and there are five of
+     * them; counting them per progress line says which one, instead of another round of
+     * guessing at a picture.
+     */
+    private final int[] stalled = new int[5];
+
+    /** {@code no-frame/no-visible/no-atlas/not-started/no-geometry}, in that order. */
+    private String stalledText() {
+        return stalled[0] + "/" + stalled[1] + "/" + stalled[2] + "/" + stalled[3] + "/"
+                + stalled[4];
+    }
     private double speckleWith;
     private double speckleWithout;
 
@@ -285,12 +300,15 @@ public final class WholeViewWindow {
         try {
             FrameState.Frame frame = FrameState.latest();
             if (frame == null || frame.visible().isEmpty() || atlas == null) {
+                stalled[frame == null ? 0 : frame.visible().isEmpty() ? 1 : 2]++;
                 return;   // not in a world yet, or the atlas has not been read
             }
             if (!started && !start()) {
+                stalled[3]++;
                 return;
             }
             if (!ensureGeometry(frame)) {
+                stalled[4]++;
                 return;
             }
             try (SdlGpuSwapchain.Frame present = swapchain.beginFrame()) {
@@ -406,9 +424,13 @@ public final class WholeViewWindow {
             // at the player and left to drift is somewhere else by the time a frame is
             // measured, which is exactly how "the particles are drawn" and "the particles are
             // on screen" came apart. This puts them where the camera is looking.
-            // Look up: the sun and the moon are in the sky, and a diagnostic frame taken
-            // staring at a cave wall says nothing about either.
-            player.setXRot(-70.0f);
+            // Look up once, on the first diagnostic frame and never again: the sun and the
+            // moon are in the sky, and a frame taken staring at a cave wall says nothing
+            // about either - but a diagnostic that re-aims the camera every frame takes the
+            // camera away from whoever is using the client, which is not a diagnostic.
+            if (!debugLayersDone) {
+                player.setXRot(-70.0f);
+            }
             var at = player.getEyePosition().add(player.getLookAngle().scale(3.0));
             // Every frame, not once: flames live about a second, so a burst spawned at frame
             // 20 has burned out by the time frame 360 is photographed, and a picture of a
@@ -1195,7 +1217,7 @@ public final class WholeViewWindow {
                         + "weather {} frames ({} vertices last), "
                         + "entities {}/{} batches ({} vertices last), {} without a texture, "
                         + "{} stale, lightmap {}, fog {}, {}, GUI {}, pushes {}, "
-                        + "heap {}, swapchain {}x{}, {} fps, {} ms per frame",
+                        + "heap {}, swapchain {}x{}, {} fps, {} ms per frame, gates {}",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
                         - scene.nearPlane()), scene.vertexCount(), SectionMeshCapture.held(),
@@ -1209,7 +1231,8 @@ public final class WholeViewWindow {
                 lightmapLayer.describe(), fogDescription(frame), SkyCapture.describe(), gui.describe(),
                 WholeViewScene.pushCounts(), heapDescription(),
                 swapchain.width(), swapchain.height(),
-                Math.round(fps), Math.round(1000.0 / Math.max(1.0, fps)));
+                Math.round(fps), Math.round(1000.0 / Math.max(1.0, fps)),
+                stalledText());
     }
 
     /**

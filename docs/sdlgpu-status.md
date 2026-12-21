@@ -2275,17 +2275,20 @@ larger view. The pack was never live: it was freed immediately after the upload,
 was real but it was in allocation and bandwidth (33 ms to 26 ms a frame), not in bytes
 held. The bytes held are the capture's own CPU copies.
 
-**The black square in the middle of the frame was the moon.** It sat in the centre of a
-third-person view, where a sky quad put by a sky layer whose placement is admittedly wrong
-could well have been, and it was black like a sprite whose transparent border is being
-written as opaque. Photographing the same viewpoint with `thermite.skyLayer` off left the
-square in exactly the same place and shape: it is the player, two blocks tall in the middle
-of an F5 view, and the sun and the moon had nothing to do with it. What the picture did say,
-once that was known, is that entity *geometry* is right and entity *texture* is not - the
-default skin is blue denim and green wool, and it drew as black and dark purple. The
-uploaded pixels are not the fault: the skin this backend uploads is byte-identical to the
-64x64 PNG in the client jar (`thermite-skin.png`, 42481 bytes, same as the jar's copy). The
-fault is downstream of the upload, in the sampling or in the light the shader multiplies by.
+**The black square in the middle of the frame was the player, not the moon.** That was the
+reading of a frame with `thermite.skyLayer` off, which still had a black shape in the middle
+of it: two objects in one place were taken for one, and the sun and the moon were declared
+innocent by a picture that could not acquit them. They are two faults drawn over each
+other from that viewpoint - a moon behind an opaque black square, and a player whose skin
+draws black - and the report that said so ("they are two different things") was right while
+the measurement was not. A picture that puts two faults in one
+pixel says nothing about either until one of them is removed. The moon's fault is the
+sprite: `sun.png` and `moon/full_moon.png` are palette PNGs with no `tRNS` chunk, so the
+moon is a disc on an *opaque black square*, and vanilla draws them with additive blending so
+that black contributes nothing. This backend blended them with `SRC_ALPHA,
+ONE_MINUS_SRC_ALPHA`, which turns "nothing" into a black square. The player's fault is
+still open, and it is not the upload: the skin this backend uploads is byte-identical to the
+64x64 PNG in the client jar (42481 bytes, `thermite-skin.png`).
 
 **Particles were drawn, three blocks in front of the camera.** That claim came from a frame
 that had a flame in it, and it was wrong twice over. The burst was spawned once, at frame 20,

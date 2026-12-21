@@ -118,9 +118,14 @@ final class SkyLayer implements AutoCloseable {
                     colourFormat, depthFormat,
                     LAYOUT.toVertexInput(vsCompiled.reflection().inputs()),
                     vs, fs, SDL_GPU_CULLMODE_NONE,
-                    // Alpha blend: the sprites have soft edges.
+                    // Additive, not alpha: the celestial sprites have no transparency at
+                    // all - `sun.png` and `moon/full_moon.png` are palette PNGs with a
+                    // palette and no `tRNS` chunk, so the moon arrives as a disc on an
+                    // opaque black square. Vanilla blends them additively, which makes the
+                    // black contribute nothing; alpha blending makes it a black square with
+                    // a moon in it, which is exactly what was on screen.
                     SdlGpuGraphicsPipeline.BlendState.of(SDL_GPU_BLENDFACTOR_SRC_ALPHA,
-                            SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_GPU_BLENDFACTOR_ONE,
+                            SDL_GPU_BLENDFACTOR_ONE, SDL_GPU_BLENDFACTOR_ONE,
                             SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA),
                     /* depthWrite= */ false, /* depthTest= */ false);
             sun = load(device, log, "textures/environment/celestial/sun.png");
