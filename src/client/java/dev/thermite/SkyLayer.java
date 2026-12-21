@@ -343,7 +343,7 @@ final class SkyLayer implements AutoCloseable {
     /** The frame's view matrix without its translation, so a direction stays a direction. */
     private static float[] ROTATION_ONLY;
 
-    private static float[] rotationOnly(FrameState.Frame frame) {
+    static float[] rotationOnly(FrameState.Frame frame) {
         float[] cached = ROTATION_ONLY;
         float[] view = frame.view();
         if (cached != null && cached[0] == view[0] && cached[5] == view[5]

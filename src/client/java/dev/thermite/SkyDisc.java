@@ -156,8 +156,13 @@ final class SkyDisc implements AutoCloseable {
     /** Draws the disc for this frame with {@code colour} as {@code ColorModulator}. */
     void draw(SdlGpuRenderPass pass, FrameState.Frame frame, BlockAtlas.Snapshot atlas,
               float[] colour) throws Throwable {
+        // The camera's rotation, not the identity: the disc is a fixed shape in the world,
+        // so it has to turn with the view. Built in camera space with the identity it stayed
+        // put while the camera turned, and the fog gradient appeared to follow the view -
+        // "the fog depends on where I look", which is what a world-anchored effect must never
+        // do.
         WholeViewScene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame,
-                WholeViewScene.IDENTITY, colour);
+                SkyLayer.rotationOnly(frame), colour);
         pass.bindGraphicsPipeline(pipeline.handle());
         pass.bindVertexBuffers(0, vertices, 0);
         pass.bindIndexBuffer(indices, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
