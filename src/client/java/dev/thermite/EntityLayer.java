@@ -423,7 +423,7 @@ final class EntityLayer implements AutoCloseable {
             // alone leaves the quads correctly shaped in the wrong place - which is the
             // difference between them being visible at 8 degrees of pitch and at 23.
             float[] matrix = batch.kind() == EntityCapture.Kind.PARTICLE
-                    ? WholeViewScene.IDENTITY
+                    ? PARTICLE_TO_VIEW
                     : batch.modelView() != null ? batch.modelView() : frame.view();
             bake(vertexData, vertexOffset, batch.vertexCount(), matrix, batch.layout());
             if (batch.kind() == EntityCapture.Kind.PARTICLE && FORCE_PARTICLE_LIGHT) {
@@ -578,6 +578,22 @@ final class EntityLayer implements AutoCloseable {
      */
     private static final boolean PARTICLE_DEPTH =
             Boolean.parseBoolean(System.getProperty("thermite.particleDepth", "true"));
+
+    /**
+     * The frame the particle capture writes in, mapped to this projection's frame.
+     *
+     * <p>A burst spawned three blocks in front of the eye comes out of the capture at
+     * {@code (1.83, 0.68, 1.63)} - z positive - while this projection looks down negative z.
+     * The capture's frame has its forward axis the other way round, so every quad was drawn
+     * behind the camera: visible only when the view was turned away from it, gone as the
+     * camera pitched, and edge-on (facing 0.002) for the same reason. One z flip is the whole
+     * correction, and culling is off for particles, so the mirror costs no faces.
+     */
+    private static final float[] PARTICLE_TO_VIEW = {
+            1f, 0f, 0f, 0f,
+            0f, 1f, 0f, 0f,
+            0f, 0f, -1f, 0f,
+            0f, 0f, 0f, 1f};
 
     /** The scaffold for "is it UV0 or is it the geometry": one texel of an opaque texture. */
     private static final boolean PARTICLE_SOLID =

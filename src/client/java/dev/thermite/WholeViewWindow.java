@@ -177,6 +177,8 @@ public final class WholeViewWindow {
     private GuiLayer gui;
     private static final java.util.Set<Long> SKY_TIMED = new java.util.HashSet<>();
 
+    private static final java.util.Set<String> PACKED_SPAWNED = new java.util.HashSet<>();
+
     /** True when this frame has no terrain geometry, so it is sky and HUD alone. */
     private boolean skyOnly;
 
@@ -457,15 +459,23 @@ public final class WholeViewWindow {
             if (LOOK_UP) {
                 player.setXRot(-70.0f);
             }
-            // Above the head, not along the look vector: a burst spawned three blocks ahead
-            // ends up inside the ground the moment the camera looks down more than a few
-            // degrees, and the depth test then hides it - correctly - which reads as
-            // "particles stop rendering below eight degrees of pitch". This point is always
-            // in open air, so the diagnostic measures the renderer and not the terrain.
-            var at = player.position().add(0.0, 2.6, 0.0);
+            // Three blocks ahead *horizontally* and half a block above the eye, so the burst
+            // is neither inside the ground (which the depth test hides, correctly) nor beside
+            // the camera (which the near plane clips). Both of those were measured here: along
+            // the look vector it goes underground as the camera pitches down, and above the
+            // head it lands at z = +0.05 in camera space, right on the near plane.
+            var look = player.getLookAngle();
+            double horizontal = Math.sqrt(look.x * look.x + look.z * look.z);
+            var at = horizontal < 1.0e-4 ? player.getEyePosition().add(0, 0.5, 0)
+                    : player.getEyePosition().add(look.x / horizontal * 3.0, 0.5,
+                            look.z / horizontal * 3.0);
             // Every frame, not once: flames live about a second, so a burst spawned at frame
             // 20 has burned out by the time frame 360 is photographed, and a picture of a
             // frame with no particles in it says nothing about whether particles draw.
+            if (PACKED_SPAWNED.add("spawn")) {
+                log.info("Thermite: particle burst spawned at {} (player at {} {} {})",
+                        at, player.getX(), player.getY(), player.getZ());
+            }
             for (int i = 0; i < 8; i++) {
                 minecraft.level.addParticle(net.minecraft.core.particles.ParticleTypes.FLAME,
                         at.x + (i - 4) * 0.15, at.y + (i % 3) * 0.15, at.z,
