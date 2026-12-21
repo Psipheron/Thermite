@@ -418,8 +418,13 @@ final class EntityLayer implements AutoCloseable {
             // which reads the baked positions - reported boxes four orders of magnitude too
             // wide.
             float[] matrix = batch.modelView() != null ? batch.modelView()
+                    // Rotation without translation for particles: their positions are
+                    // already camera-relative, so the full view matrix would subtract the
+                    // camera twice and throw them off screen - but the identity leaves the
+                    // quads facing whichever way they were captured, which is edge-on as soon
+                    // as the view turns, and an edge-on quad is invisible.
                     : batch.kind() == EntityCapture.Kind.PARTICLE && PARTICLE_VIEW_SPACE
-                            ? WholeViewScene.IDENTITY : frame.view();
+                            ? SkyLayer.rotationOnly(frame) : frame.view();
             bake(vertexData, vertexOffset, batch.vertexCount(), matrix, batch.layout());
             if (batch.kind() == EntityCapture.Kind.PARTICLE && FORCE_PARTICLE_LIGHT) {
                 forceFullLight(vertexData, vertexOffset, batch);

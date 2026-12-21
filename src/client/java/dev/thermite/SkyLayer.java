@@ -358,12 +358,40 @@ final class SkyLayer implements AutoCloseable {
             vertices[at + 25] = 0;
             vertices[at + 26] = (byte) 240;
             vertices[at + 27] = 0;
-            vertices[at + 20] = (byte) 255;
-            vertices[at + 21] = (byte) 255;
-            vertices[at + 22] = (byte) 255;
+            // Dimmed by the rain. Vanilla's rain does not leave the sun at full white: the
+            // sky greys over and the disc goes with it, which is why a bright sun in the rain
+            // reads as wrong even though its position is right.
+            int light = (int) (255 * brightness());
+            vertices[at + 20] = (byte) light;
+            vertices[at + 21] = (byte) light;
+            vertices[at + 22] = (byte) light;
             vertices[at + 23] = (byte) 255;
         }
         return offset + 4 * pitch;
+    }
+
+    /**
+     * How bright the sky is, as a factor the discs' vertex colour is multiplied by.
+     *
+     * <p>Read from the level's own rain level rather than inferred: rain greys the sky and
+     * takes the sun with it, and a disc drawn at full white in the rain is the one thing that
+     * still looks like a clear day.
+     */
+    private static float brightness() {
+        try {
+            var minecraft = Minecraft.getInstance();
+            if (minecraft == null || minecraft.level == null) {
+                return 1f;
+            }
+            float rain = minecraft.level.getRainLevel(1f);
+            float thunder = minecraft.level.getThunderLevel(1f);
+            // Full rain takes the disc out entirely. Dimming it to a third is not enough:
+            // the discs are blended additively, so a third of a very bright sprite added to a
+            // grey sky still reads as bright - the rain has to reach zero or it does not show.
+            return Math.max(0f, 1f - 1.5f * rain - 0.3f * thunder);
+        } catch (Throwable t) {
+            return 1f;
+        }
     }
 
     /** The frame's view matrix without its translation, so a direction stays a direction. */

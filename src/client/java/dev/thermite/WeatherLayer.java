@@ -57,6 +57,11 @@ import static dev.thermite.sdl.SdlNative.*;
 final class WeatherLayer implements AutoCloseable {
 
     /** Block format without Normal: Position, UV0, Color, UV2. */
+    /** The layout the bound pipeline was built for, so a different one is noticed. */
+    private String pipelineLayout;
+
+    private static final java.util.Set<String> REPORTED = new java.util.HashSet<>();
+
     private static final SdlGpuVertexFormat.Layout LAYOUT = SdlGpuVertexFormat.Layout.of(
             new SdlGpuVertexFormat.Element("Position", SdlGpuVertexFormat.BufferType.FLOAT, 3),
             new SdlGpuVertexFormat.Element("UV0", SdlGpuVertexFormat.BufferType.FLOAT, 2),
@@ -155,9 +160,11 @@ final class WeatherLayer implements AutoCloseable {
             vs.close();
             throw t;
         }
-        return new WeatherLayer(log, device, vs, fs, pipeline,
+        WeatherLayer layer = new WeatherLayer(log, device, vs, fs, pipeline,
                 new SdlGpuShaderCompiler.Compiled[] {vsCompiled, fsCompiled}, lightmap, sampler,
                 rain, snow);
+        layer.pipelineLayout = LAYOUT.describe();
+        return layer;
     }
 
     /**
@@ -176,6 +183,17 @@ final class WeatherLayer implements AutoCloseable {
             return;
         }
         if (!weather.mode().equals("QUADS") || weather.vertexCount() % 4 != 0) {
+            return;
+        }
+        if (weather.layout() != null && !weather.layout().describe().equals(pipelineLayout)) {
+            // The game wrote a different vertex format than the pipeline was built for.
+            // Say so once and draw nothing: a mismatched stride reads positions from the
+            // wrong bytes and fans the quads out from the middle of the screen, which is
+            // worse than a frame without rain.
+            if (REPORTED.add("layout " + weather.layout().describe())) {
+                log.warn("Thermite: weather vertices are {}, the pipeline was built for {} —"
+                        + " not drawn", weather.layout().describe(), pipelineLayout);
+            }
             return;
         }
         byte[] vertices = weather.vertices();

@@ -35,6 +35,10 @@ public final class WeatherCapture {
     /** Same switch as the renderer it feeds. */
     static final String ENABLE_PROPERTY = WholeViewWindow.ENABLE_PROPERTY;
 
+    private static final java.util.Set<String> REPORTED = new java.util.HashSet<>();
+    private static final org.slf4j.Logger LOG =
+            org.slf4j.LoggerFactory.getLogger("thermite");
+
     /** Largest batch copied, in bytes. A weather batch is a few hundred kilobytes. */
     private static final int MAX_BYTES = 8 * 1024 * 1024;
 
@@ -48,6 +52,7 @@ public final class WeatherCapture {
      * @param nanos       when it was captured, so a stale batch can be dropped
      */
     public record Snapshot(byte[] vertices, int vertexCount, String mode, float[] modelView,
+                           dev.thermite.sdl.SdlGpuVertexFormat.Layout layout,
                     String textureHint, long nanos) {
 
         boolean fresh() {
@@ -90,8 +95,23 @@ public final class WeatherCapture {
             float[] modelView = new float[16];
             var matrix = RenderSystem.getModelViewMatrix();
             matrix.get(modelView);
+            // What the game actually wrote, in the game's own words. The layout this capture
+            // unpacks is the block format without Normal at 28 bytes; if the weather format
+            // differs by so much as one byte per vertex, every position read past the first
+            // is a fraction of the one before and the quads fan out from the middle of the
+            // screen - which is what the rain looked like.
+            if (REPORTED.add("format " + mesh.drawState().format())) {
+                LOG.info("Thermite: weather {} vertices, {} indices, vertexFormat {}, layout {}",
+                        mesh.drawState().vertexCount(), mesh.drawState().indexCount(),
+                        mesh.drawState().format(),
+                        MinecraftVertexFormats.layout(mesh.drawState().format()).describe());
+            }
+            // The layout comes from the format the game wrote, not from an assumption about
+            // it: a format one byte different per vertex reads every position after the first
+            // from the wrong place, and the quads fan out from the middle of the screen.
+            var layout = MinecraftVertexFormats.layout(mesh.drawState().format());
             latest = new Snapshot(vertices, mesh.drawState().vertexCount(),
-                    String.valueOf(mesh.drawState().mode()), modelView, textureHint(text),
+                    String.valueOf(mesh.drawState().mode()), modelView, layout, textureHint(text),
                     System.nanoTime());
         } catch (Throwable ignored) {
             // The capture must never break the frame it is observing.

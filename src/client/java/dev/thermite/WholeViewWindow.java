@@ -177,6 +177,9 @@ public final class WholeViewWindow {
     private GuiLayer gui;
     private static final java.util.Set<Long> SKY_TIMED = new java.util.HashSet<>();
 
+    /** True when this frame has no terrain geometry, so it is sky and HUD alone. */
+    private boolean skyOnly;
+
     private SolidFill sky;
     /** The graded sky disc, drawn over the flat fill so a failure leaves the fill standing. */
     private SkyDisc skyDisc;
@@ -324,8 +327,14 @@ public final class WholeViewWindow {
                 return;
             }
             if (!ensureGeometry(frame)) {
+                // A frame with no terrain in it is still a frame: the sky, the discs and the
+                // HUD are all it needs. Returning here is what froze the window above the
+                // horizon - the geometry builder has nothing to build, says so with a null,
+                // and the whole frame goes with it.
+                skyOnly = true;
                 stalled[4]++;
-                return;
+            } else {
+                skyOnly = false;
             }
             try (SdlGpuSwapchain.Frame present = swapchain.beginFrame()) {
                 if (!present.presentable()) {
@@ -804,15 +813,17 @@ public final class WholeViewWindow {
                 // is the part of the frame that only changes when the sun is on screen.
                 log.warn("Thermite: sky pass took {} ms (fill, disc, sun and moon)", skyTaken);
             }
-            scene.pushUniforms(present.commandBuffer(), compiled, atlas, frame);
-            pass.bindVertexSamplers(0, lightmap, sampler);
-            pass.bindFragmentSamplers(0, atlasTexture, sampler);
-            for (int layer = 0; layer < scene.layerCount(); layer++) {
-                if (scene.layerSections(layer) == 0) {
-                    continue;
+            if (!skyOnly && scene != null && buffers != null) {
+                scene.pushUniforms(present.commandBuffer(), compiled, atlas, frame);
+                pass.bindVertexSamplers(0, lightmap, sampler);
+                pass.bindFragmentSamplers(0, atlasTexture, sampler);
+                for (int layer = 0; layer < scene.layerCount(); layer++) {
+                    if (scene.layerSections(layer) == 0) {
+                        continue;
+                    }
+                    pass.bindGraphicsPipeline(pipelines.handle(layer));
+                    scene.record(pass, buffers, layer, sectionBuffers);
                 }
-                pass.bindGraphicsPipeline(pipelines.handle(layer));
-                scene.record(pass, buffers, layer, sectionBuffers);
             }
             weather.draw(pass, frame, atlas);
             entities.draw(pass, frame, atlas);
