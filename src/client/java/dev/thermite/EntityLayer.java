@@ -323,6 +323,17 @@ final class EntityLayer implements AutoCloseable {
         for (EntityCapture.Batch batch : batches) {
             if (batch.vertexCount() <= 0 || vertices + batch.vertexCount() > MAX_VERTICES) {
                 skipped++;
+                // The 16-bit index budget is spent in capture order, so a full frame drops
+                // whatever comes last - and "particles draw when I look at the sky" is what
+                // that looks like from the outside: fewer entity batches in front of them,
+                // budget left over, particles drawn. Named when it happens, because a batch
+                // that is silently not drawn is a picture with no explanation in it.
+                if (batch.kind() == EntityCapture.Kind.PARTICLE
+                        && PACKED_LOGGED.add("budget " + batch.vertexCount())) {
+                    log.warn("Thermite: particle batch of {} vertices dropped — {} of {}"
+                                    + " vertices already spent", batch.vertexCount(), vertices,
+                            MAX_VERTICES);
+                }
                 continue;
             }
             int count = batch.indexCount() > 0 ? batch.indexCount()
