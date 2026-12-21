@@ -307,9 +307,17 @@ public final class WholeViewWindow {
         }
         try {
             FrameState.Frame frame = FrameState.latest();
-            if (frame == null || frame.visible().isEmpty() || atlas == null) {
-                stalled[frame == null ? 0 : frame.visible().isEmpty() ? 1 : 2]++;
+            if (frame == null || atlas == null) {
+                stalled[frame == null ? 0 : 2]++;
                 return;   // not in a world yet, or the atlas has not been read
+            }
+            // An empty visible list is not "not ready yet" - it is a frame pointed at the sky,
+            // with no terrain sections in the frustum. Bailing out on it froze the window the
+            // moment the camera went above the last section's edge, which the gates read as
+            // `0/1745/733/0/0`: 1745 frames thrown away for saying "there is no terrain here",
+            // and the sky, which is exactly what those frames are for, went with them.
+            if (frame.visible().isEmpty()) {
+                stalled[1]++;
             }
             if (!started && !start()) {
                 stalled[3]++;
