@@ -2316,6 +2316,16 @@ gizmos, emitted by `EntityHitboxDebugRenderer.emitGizmos` and drawn from
 `DrawableGizmoPrimitives`, which is a path of its own and one this backend has never
 exercised.
 
+**The particle batch was dropped for the index budget, and now it says so.** A frame's
+entity batches share one 16-bit index buffer, the budget (65536 vertices) is spent in capture
+order, and whatever comes last is dropped silently. Looking down at the terrain, with 21
+entity batches drawn, the log reads `particle batch of 556 vertices dropped - 65504 of 65536
+vertices already spent`, five times: the budget is exhausted to within 32 vertices and every
+particle in the frame is thrown away. That is the whole of "particles render when I look at
+the sky" - fewer entity batches in front of them, budget to spare - and it is the report that
+pointed at it. The fix is not a bigger constant: 32-bit indices remove the cap, and until then
+a batch that does not fit is at least named.
+
 ## Why we are not claiming Minecraft's window
 
 Drawing into Minecraft's own window directly is still the obvious-looking path
