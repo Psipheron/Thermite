@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including forty-four conclusions that were wrong and are
+than re-deriving it — including forty-seven conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -2274,6 +2274,36 @@ larger view. The pack was never live: it was freed immediately after the upload,
 300 MiB was garbage, not retention, and the live figure had never included it. The saving
 was real but it was in allocation and bandwidth (33 ms to 26 ms a frame), not in bytes
 held. The bytes held are the capture's own CPU copies.
+
+**The black square in the middle of the frame was the moon.** It sat in the centre of a
+third-person view, where a sky quad put by a sky layer whose placement is admittedly wrong
+could well have been, and it was black like a sprite whose transparent border is being
+written as opaque. Photographing the same viewpoint with `thermite.skyLayer` off left the
+square in exactly the same place and shape: it is the player, two blocks tall in the middle
+of an F5 view, and the sun and the moon had nothing to do with it. What the picture did say,
+once that was known, is that entity *geometry* is right and entity *texture* is not - the
+default skin is blue denim and green wool, and it drew as black and dark purple. The
+uploaded pixels are not the fault: the skin this backend uploads is byte-identical to the
+64x64 PNG in the client jar (`thermite-skin.png`, 42481 bytes, same as the jar's copy). The
+fault is downstream of the upload, in the sampling or in the light the shader multiplies by.
+
+**Particles were drawn, three blocks in front of the camera.** That claim came from a frame
+that had a flame in it, and it was wrong twice over. The burst was spawned once, at frame 20,
+of a diagnostic that is photographed at frame 360 - a flame lives about a second, so every
+frame that was ever looked at had no particles in it, and the flame that was seen came from
+somewhere else in the picture. The particles were also being baked with the frame's view
+matrix although the game writes their quads through a pose that is already camera-relative:
+the give-away is in the box diagnostic, which read `[-493, -122358, 37661, 920]` - a box
+fifty times taller than the window - and in the positions, `(0.15, -0.60, 0.20)`, which are
+the offsets the burst was spawned with, not places in the world. Baking those with the world
+matrix subtracts the camera twice.
+
+**The debug layers exercise the hitboxes.** The comment said so and the code only ever
+spawned particles: F3+B is a keypress, and nothing in the diagnostic pressed it. In this
+version hitboxes are not even the render-type line list that the note assumed - they are
+gizmos, emitted by `EntityHitboxDebugRenderer.emitGizmos` and drawn from
+`DrawableGizmoPrimitives`, which is a path of its own and one this backend has never
+exercised.
 
 ## Why we are not claiming Minecraft's window
 

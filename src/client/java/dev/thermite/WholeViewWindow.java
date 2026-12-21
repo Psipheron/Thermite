@@ -222,10 +222,11 @@ public final class WholeViewWindow {
     /**
      * Turns on the two things a script cannot press: the hitbox overlay, and particles.
      *
-     * <p>Both are drawn through the render-type funnel and both were absent from the
-     * window for the same reason — the capture only accepted entity batches, so a line
-     * list was reported as "not an entity render type" and dropped. This exists so the
-     * fix is exercised in a run rather than described.
+     * <p>The particles are exercised here; the hitboxes are not. F3+B is a keypress
+     * this cannot press, and the note that used to say both were drawn through the
+     * render-type funnel was a claim nothing measured — in this version hitboxes are
+     * gizmos, emitted by {@code EntityHitboxDebugRenderer.emitGizmos} and rendered from
+     * {@code DrawableGizmoPrimitives}, which is a path worth testing but is not this one.
      */
     /** Whether to draw the sun and the moon; see the note where the layer is created. */
     private static final boolean SKY_LAYER =
@@ -400,7 +401,6 @@ public final class WholeViewWindow {
         // Continuous while the diagnostic is on: a flame burst spawned once has burned out by
         // the time a later frame is photographed.
         if (DEBUG_LAYERS && frames > 20 && minecraft.player != null && minecraft.level != null) {
-            debugLayersDone = true;
             var player = minecraft.player;
             // Three blocks in front of the camera, not at the player's feet: a burst spawned
             // at the player and left to drift is somewhere else by the time a frame is
@@ -410,6 +410,9 @@ public final class WholeViewWindow {
             // staring at a cave wall says nothing about either.
             player.setXRot(-70.0f);
             var at = player.getEyePosition().add(player.getLookAngle().scale(3.0));
+            // Every frame, not once: flames live about a second, so a burst spawned at frame
+            // 20 has burned out by the time frame 360 is photographed, and a picture of a
+            // frame with no particles in it says nothing about whether particles draw.
             for (int i = 0; i < 8; i++) {
                 minecraft.level.addParticle(net.minecraft.core.particles.ParticleTypes.FLAME,
                         at.x + (i - 4) * 0.15, at.y + (i % 3) * 0.15, at.z,
@@ -418,18 +421,21 @@ public final class WholeViewWindow {
             // A thrown item, because that is the shape the packed normal broke: the ender
             // pearl, snowball and potion all draw as core/rendertype_item_entity_translucent_cull
             // with the 36-byte format.
-            try {
-                var pearl = new net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl(
-                        net.minecraft.world.entity.EntityType.ENDER_PEARL, minecraft.level);
-                pearl.setPos(player.getX() + 2.0, player.getY() + 1.0, player.getZ());
-                minecraft.level.addFreshEntity(pearl);
-            } catch (Throwable t) {
-                log.warn("Thermite: could not spawn an ender pearl for the diagnostic ({})",
-                        t.toString());
+            if (!debugLayersDone) {
+                debugLayersDone = true;
+                try {
+                    var pearl = new net.minecraft.world.entity.projectile.throwableitemprojectile.ThrownEnderpearl(
+                            net.minecraft.world.entity.EntityType.ENDER_PEARL, minecraft.level);
+                    pearl.setPos(player.getX() + 2.0, player.getY() + 1.0, player.getZ());
+                    minecraft.level.addFreshEntity(pearl);
+                } catch (Throwable t) {
+                    log.warn("Thermite: could not spawn an ender pearl for the diagnostic ({})",
+                            t.toString());
+                }
+                log.info("Thermite: SDL window view — 8 particles per frame and one ender "
+                        + "pearl spawned, to exercise the particle and item-entity programs; "
+                        + "the line program is exercised by whatever vanilla draws as lines");
             }
-            log.info("Thermite: SDL window view — {} particles and an ender pearl spawned, to "
-                    + "exercise the particle and item-entity programs; the line program is "
-                    + "exercised by whatever vanilla draws as lines", 32);
         }
         if (OPEN_INVENTORY && !screenOpened && frames > 130 && minecraft.player != null) {
             screenOpened = true;

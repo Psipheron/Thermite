@@ -93,6 +93,11 @@ loom {
 			if (project.hasProperty('thermiteParticleLight')) {
 				property 'thermite.particleLight', 'true'
 			}
+			// Experiment: bake particle quads with the world view matrix again, to reproduce
+			// the "no particles" frame on demand.
+			if (project.hasProperty('thermiteParticleWorld')) {
+				property 'thermite.particleViewSpace', 'false'
+			}
 			// The sun and moon, opt-in while their placement is unverified.
 			if (project.hasProperty('thermiteSkyLayer')) {
 				property 'thermite.skyLayer', 'true'
@@ -107,6 +112,12 @@ loom {
 			}
 			if (project.hasProperty('thermiteDualWindow')) {
 				property 'thermite.dualWindow', 'true'
+			}
+			// Which save the renderer is allowed to draw. The whole-view property pins
+			// "Thermite Test"; this overrides it so a world made by hand can be used:
+			//   -PthermiteTestWorld="New World (1)"
+			if (project.hasProperty('thermiteTestWorld')) {
+				property 'thermite.testWorld', "${project.property('thermiteTestWorld')}"
 			}
 			if (project.hasProperty('thermiteOpenInventory')) {
 				property 'thermite.openInventory', 'true'

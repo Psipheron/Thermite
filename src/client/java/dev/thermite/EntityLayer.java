@@ -334,11 +334,16 @@ final class EntityLayer implements AutoCloseable {
                         hex(vertexData, vertexOffset, Math.min(32, batch.vertices().length)),
                         batch.layout().pitch());
             }
-            // A batch that carries its own matrix is baked with it; a particle layer carries
-            // none, because its vertices are camera-relative and the transform that takes
-            // them into view space is the frame's own view matrix - the same one the terrain
-            // pass pushes.
-            float[] matrix = batch.modelView() != null ? batch.modelView() : frame.view();
+            // A batch that carries its own matrix is baked with it. A particle layer carries
+            // none: the game writes its quads through a pose that is already camera-relative,
+            // so the transform that takes them into view space is the identity, not the
+            // frame's view matrix. Baking the world matrix on top of vertices that already
+            // had it applied is what threw the quads off screen while the box arithmetic -
+            // which reads the baked positions - reported boxes four orders of magnitude too
+            // wide.
+            float[] matrix = batch.modelView() != null ? batch.modelView()
+                    : batch.kind() == EntityCapture.Kind.PARTICLE && PARTICLE_VIEW_SPACE
+                            ? WholeViewScene.IDENTITY : frame.view();
             bake(vertexData, vertexOffset, batch.vertexCount(), matrix, batch.layout());
             if (batch.kind() == EntityCapture.Kind.PARTICLE && FORCE_PARTICLE_LIGHT) {
                 forceFullLight(vertexData, vertexOffset, batch);
@@ -469,6 +474,17 @@ final class EntityLayer implements AutoCloseable {
      */
     private static final boolean FORCE_PARTICLE_LIGHT =
             Boolean.parseBoolean(System.getProperty("thermite.particleLight", "true"));
+
+    /**
+     * Whether a particle quad is already in view space when it is captured.
+     *
+     * <p>Its box reading {@code [-493, -122358, 37661, 920]} - a screen a hundred times too
+     * tall - is one measurement that a transform has been applied twice. This flag draws
+     * the same quads with the identity instead, so "the quads are in the wrong place" and
+     * "the quads are not drawn at all" can be told apart by looking at one frame.
+     */
+    private static final boolean PARTICLE_VIEW_SPACE =
+            Boolean.parseBoolean(System.getProperty("thermite.particleViewSpace", "true"));
 
     private static final java.util.Set<String> PACKED_LOGGED = new java.util.HashSet<>();
 
@@ -765,6 +781,21 @@ final class EntityLayer implements AutoCloseable {
     }
 
     private SdlGpuTexture upload(NativeImage image, String name) throws Throwable {
+        // A player's skin is the one texture on this path whose content can be checked
+        // against a file: the default skins ship in the client jar, so a dump that differs
+        // from that PNG says the pixels were moved, and one that matches says they were not
+        // and the fault is in the sampling or the matrix.
+        if (name.contains("/entity/player/")) {
+            try {
+                Path copy = client.gameDirectory.toPath()
+                        .resolve("thermite-skin.png").toAbsolutePath();
+                image.writeToFile(copy);
+                log.info("Thermite: uploaded skin {} at {}x{} written to {}", name,
+                        image.getWidth(), image.getHeight(), copy);
+            } catch (Throwable t) {
+                log.warn("Thermite: skin dump failed ({})", String.valueOf(t));
+            }
+        }
         int width = image.getWidth();
         int height = image.getHeight();
         byte[] rgba = new byte[width * height * 4];
