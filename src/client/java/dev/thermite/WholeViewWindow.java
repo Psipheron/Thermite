@@ -842,12 +842,9 @@ public final class WholeViewWindow {
      * colour is why the daytime sky read as a flat blue that was not quite right.
      */
     private static float[] skyFillColour(FrameState.Frame frame) {
-        var sky = SkyCapture.latest();
-        if (sky != null && sky.skyColor != 0) {
-            int rgb = sky.skyColor;
-            return new float[] {((rgb >> 16) & 0xFF) / 255f, ((rgb >> 8) & 0xFF) / 255f,
-                    (rgb & 0xFF) / 255f};
-        }
+        // The fog colour, not the sky colour: the fill is what shows *below* the horizon -
+        // the disc only covers what is above it - and below the horizon the sky is the fog.
+        // Filling with the sky colour put a blue that belongs overhead underneath the world.
         return frame.skyColour();
     }
 
