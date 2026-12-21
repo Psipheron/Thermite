@@ -329,6 +329,9 @@ final class WholeViewScene {
      */
     private static final ThreadLocal<float[]> MODULATOR = new ThreadLocal<>();
 
+    /** One line per distinct fog array length, so the layout is visible once. */
+    private static final java.util.Set<Integer> FOG_LOGGED = new java.util.HashSet<>();
+
     static void pushUniforms(SdlGpuCommandBuffer cmdbuf, SdlGpuShaderCompiler.Compiled[] compiled,
                              BlockAtlas.Snapshot atlas, FrameState.Frame frame, float[] modelView)
             throws Throwable {
@@ -494,6 +497,20 @@ final class WholeViewScene {
                 float[] fog = FogCapture.latest();
                 if (fog == null) {
                     fog = placeholderFog(frame);
+                }
+                // What the block is about to be filled from, in the game's own order. std140
+                // pads FogColor to a vec4 and the six distances after it; if the captured array
+                // is not already in that shape, a sequential copy shifts every distance by one
+                // slot - which for a particle two blocks from the eye is the difference between
+                // no fog and total fog, and total fog multiplies by a colour whose alpha the
+                // particle shader then discards on.
+                if (FOG_LOGGED.add(fog.length)) {
+                    StringBuilder text = new StringBuilder();
+                    for (int i = 0; i < fog.length; i++) {
+                        text.append(i).append('=').append(fog[i]).append(' ');
+                    }
+                    org.slf4j.LoggerFactory.getLogger("thermite").info(
+                            "Thermite: fog block from {} floats: {}", fog.length, text.toString().trim());
                 }
                 for (int i = 0; i < fog.length; i++) {
                     data.set(ValueLayout.JAVA_FLOAT, i * 4L, fog[i]);
