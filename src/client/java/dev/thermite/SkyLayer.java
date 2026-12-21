@@ -178,13 +178,23 @@ final class SkyLayer implements AutoCloseable {
                         SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
                         image.getWidth(), image.getHeight(), 1, 1, SDL_GPU_SAMPLECOUNT_1);
                 byte[] rgba = new byte[image.getWidth() * image.getHeight() * 4];
+                int lastX = image.getWidth() - 1;
+                int lastY = image.getHeight() - 1;
                 for (int y = 0; y < image.getHeight(); y++) {
                     for (int x = 0; x < image.getWidth(); x++) {
                         int argb = image.getPixel(x, y);
                         int at = (y * image.getWidth() + x) * 4;
-                        rgba[at] = (byte) (argb >> 16);
-                        rgba[at + 1] = (byte) (argb >> 8);
-                        rgba[at + 2] = (byte) argb;
+                        // The glow does not reach zero at the sprite's edge: the sun's outer
+                        // ring is (1,1,0) and its next is (2,2,0), so drawn additively over a
+                        // night sky the quad's boundary is a visible green-tinged square with
+                        // the disc inside it. Fade the last two texels to black on the way to
+                        // the GPU - the sprite has no alpha to do it for us, and a hard edge
+                        // in a texture this small is a hard edge on screen.
+                        float fade = Math.min(1f, Math.min(Math.min(x, y),
+                                Math.min(lastX - x, lastY - y)) / 2f);
+                        rgba[at] = (byte) (int) (((argb >> 16) & 0xFF) * fade);
+                        rgba[at + 1] = (byte) (int) (((argb >> 8) & 0xFF) * fade);
+                        rgba[at + 2] = (byte) (int) ((argb & 0xFF) * fade);
                         rgba[at + 3] = (byte) (argb >> 24);
                     }
                 }
