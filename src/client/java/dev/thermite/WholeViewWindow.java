@@ -176,6 +176,8 @@ public final class WholeViewWindow {
     private LightmapLayer lightmapLayer;
     private GuiLayer gui;
     private SolidFill sky;
+    /** The graded sky disc, drawn over the flat fill so a failure leaves the fill standing. */
+    private SkyDisc skyDisc;
     /** The sun and moon, drawn from the sky state the game extracts. */
     private SkyLayer skyLayer;
     private SdlGpuSampler sampler;
@@ -566,6 +568,8 @@ public final class WholeViewWindow {
                 fsCutout);
         sky = SolidFill.create(device, compiler, swapFormat,
                 device.preferredDepthStencilFormat());
+        skyDisc = SkyDisc.create(log, device, compiler, swapFormat,
+                device.preferredDepthStencilFormat());
         // Mips, as vanilla's atlases have them: a two-texel-wide leaf block minified into
         // one pixel of distant terrain aliases without them, which is the speckle that
         // covers every far hill. The level count is the atlas's own size, and the levels
@@ -772,6 +776,10 @@ public final class WholeViewWindow {
             float[] skyColour = skyFillColour(frame);
             if (skyColour != null) {
                 sky.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f);
+                // Over the fill and under the discs: `core/sky` is the sky colour put
+                // through the fog with FogSkyEnd, so the disc is sky overhead and fog at the
+                // horizon, which is the haze vanilla has and a flat fill cannot.
+                skyDisc.draw(pass, frame, atlas, skyColour);
             }
             // Then the sun and moon *over* the solid sky: the fill is opaque, so drawing them
             // first paints them out - which is exactly what the first frame showed, a night

@@ -321,9 +321,36 @@ final class WholeViewScene {
      * entities and GUI that come after — passes whatever matrix was current when
      * the game drew it, which is what that geometry's positions are relative to.
      */
+    /**
+     * The colour this push sets {@code ColorModulator} to, or null for white.
+     *
+     * <p>Only the sky uses anything else: `core/sky`'s whole fragment body is
+     * `ColorModulator` run through the fog, so the sky colour has to arrive that way.
+     */
+    private static final ThreadLocal<float[]> MODULATOR = new ThreadLocal<>();
+
     static void pushUniforms(SdlGpuCommandBuffer cmdbuf, SdlGpuShaderCompiler.Compiled[] compiled,
                              BlockAtlas.Snapshot atlas, FrameState.Frame frame, float[] modelView)
             throws Throwable {
+        pushUniforms(cmdbuf, compiled, atlas, frame, modelView, null);
+    }
+
+    static void pushUniforms(SdlGpuCommandBuffer cmdbuf, SdlGpuShaderCompiler.Compiled[] compiled,
+                             BlockAtlas.Snapshot atlas, FrameState.Frame frame, float[] modelView,
+                             float[] modulator)
+            throws Throwable {
+        MODULATOR.set(modulator);
+        try {
+            pushUniformsInner(cmdbuf, compiled, atlas, frame, modelView);
+        } finally {
+            MODULATOR.remove();
+        }
+    }
+
+    private static void pushUniformsInner(SdlGpuCommandBuffer cmdbuf,
+                                          SdlGpuShaderCompiler.Compiled[] compiled,
+                                          BlockAtlas.Snapshot atlas, FrameState.Frame frame,
+                                          float[] modelView) throws Throwable {
         CameraGlobals globals = new CameraGlobals(0, 0, 0,
                 (float) -frame.cameraX(), (float) -frame.cameraY(), (float) -frame.cameraZ());
         try (Arena tmp = Arena.ofConfined()) {
@@ -494,9 +521,10 @@ final class WholeViewScene {
                 // It is now the table vanilla renders (LightmapLayer), so the day, the
                 // rain and a torch all arrive per vertex through UV2 instead, and a
                 // frame-wide number on top of that would count them twice.
-                data.set(ValueLayout.JAVA_FLOAT, 64, 1f);
-                data.set(ValueLayout.JAVA_FLOAT, 68, 1f);
-                data.set(ValueLayout.JAVA_FLOAT, 72, 1f);
+                float[] modulator = MODULATOR.get();
+                data.set(ValueLayout.JAVA_FLOAT, 64, modulator == null ? 1f : modulator[0]);
+                data.set(ValueLayout.JAVA_FLOAT, 68, modulator == null ? 1f : modulator[1]);
+                data.set(ValueLayout.JAVA_FLOAT, 72, modulator == null ? 1f : modulator[2]);
                 data.set(ValueLayout.JAVA_FLOAT, 76, 1f);
                 writeMatrix(data, 96, IDENTITY);
                 return data;
