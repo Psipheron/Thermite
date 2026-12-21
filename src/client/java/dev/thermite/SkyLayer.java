@@ -47,7 +47,15 @@ import static dev.thermite.sdl.SdlNative.*;
  */
 final class SkyLayer implements AutoCloseable {
 
-    private static final String PROGRAM = "core/rendertype_text";
+    /**
+     * {@code core/position_tex_color}, not {@code core/rendertype_text}: the text shader ends
+     * with {@code apply_fog}, so the discs were fogged like any quad at radius 100. That is
+     * normally nothing - the fog starts at 403 blocks - but rain shrinks the fog distances,
+     * and once they fall under 100 the sun and moon are tinted toward the fog colour and the
+     * edge of each quad turns into a visible border. It got worse when it rained because it
+     * was the fog, and no amount of mipmapping fixes a quad whose border is a different colour.
+     */
+    private static final String PROGRAM = "core/position_tex_color";
 
     /** Position, UV0, Color: what {@code position_tex_color} declares, at 24 bytes. */
     private static final SdlGpuVertexFormat.Layout LAYOUT = SdlGpuVertexFormat.Layout.of(
@@ -186,9 +194,17 @@ final class SkyLayer implements AutoCloseable {
                 log.warn("Thermite: sky sprite dump failed ({})", String.valueOf(t));
             }
             try (var arena = java.lang.foreign.Arena.ofConfined()) {
+                // Mip levels, because the sprite is magnified many times over: a 32x32 disc
+                // stretched across a 60-block quad is a couple of dozen pixels per texel, so
+                // without levels the glow's rings come out as wide flat terraces that meet the
+                // quad's edge at full strength - the square. Generating them needs the texture
+                // to be a colour target as well, which SDL asserts on.
+                int levels = 1 + Integer.numberOfTrailingZeros(
+                        Integer.highestOneBit(Math.max(image.getWidth(), image.getHeight())));
                 SdlGpuTexture texture = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
-                        SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                        image.getWidth(), image.getHeight(), 1, 1, SDL_GPU_SAMPLECOUNT_1);
+                        SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                        SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+                        image.getWidth(), image.getHeight(), 1, levels, SDL_GPU_SAMPLECOUNT_1);
                 byte[] rgba = new byte[image.getWidth() * image.getHeight() * 4];
                 int lastX = image.getWidth() - 1;
                 int lastY = image.getHeight() - 1;
@@ -212,6 +228,14 @@ final class SkyLayer implements AutoCloseable {
                 }
                 SdlGpuUpload.rgba8Texture(device, texture, rgba, image.getWidth(),
                         image.getHeight(), id.toString());
+                var cmdbuf = device.acquireCommandBuffer();
+                cmdbuf.generateMipmaps(texture);
+                java.lang.foreign.MemorySegment fence = cmdbuf.submitAndAcquireFence();
+                try {
+                    cmdbuf.waitForFence(fence);
+                } finally {
+                    SDL_ReleaseGPUFence.invokeExact(device.handle(), fence);
+                }
                 return texture;
             }
         }
@@ -259,8 +283,10 @@ final class SkyLayer implements AutoCloseable {
             pass.bindGraphicsPipeline(pipeline.handle());
             pass.bindVertexBuffers(0, vertexBuffer, 0);
             pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
-            pass.bindVertexSamplers(0, new SdlGpuRenderPass.TextureSamplerBinding[] {
-                    new SdlGpuRenderPass.TextureSamplerBinding(lightmap, sampler)});
+            if (!compiled[0].samplers().isEmpty()) {
+                pass.bindVertexSamplers(0, new SdlGpuRenderPass.TextureSamplerBinding[] {
+                        new SdlGpuRenderPass.TextureSamplerBinding(lightmap, sampler)});
+            }
             pass.bindFragmentSamplers(0, sun, sampler);
             pass.drawIndexedPrimitives(6, 1, 0, 0, 0);
             if (count == 8) {

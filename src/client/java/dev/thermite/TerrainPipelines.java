@@ -6,7 +6,7 @@ import dev.thermite.sdl.SdlGpuShader;
 
 import java.lang.foreign.MemorySegment;
 
-import static dev.thermite.sdl.SdlNative.SDL_GPU_CULLMODE_NONE;
+import static dev.thermite.sdl.SdlNative.SDL_GPU_CULLMODE_BACK;
 import static dev.thermite.sdl.SdlNative.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
 
 /**
@@ -50,14 +50,14 @@ final class TerrainPipelines implements AutoCloseable {
             throws Throwable {
         SdlGpuGraphicsPipeline opaque = device.createGraphicsPipeline(
                 SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, colourFormat, depthFormat, vertexInput, vs,
-                fsOpaque, SDL_GPU_CULLMODE_NONE);
+                fsOpaque, SDL_GPU_CULLMODE_BACK);
         SdlGpuGraphicsPipeline cutout = null;
         SdlGpuGraphicsPipeline translucent = null;
         try {
             cutout = device.createGraphicsPipeline(SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, colourFormat,
-                    depthFormat, vertexInput, vs, fsCutout, SDL_GPU_CULLMODE_NONE);
+                    depthFormat, vertexInput, vs, fsCutout, SDL_GPU_CULLMODE_BACK);
             translucent = device.createGraphicsPipeline(SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-                    colourFormat, depthFormat, vertexInput, vs, fsOpaque, SDL_GPU_CULLMODE_NONE,
+                    colourFormat, depthFormat, vertexInput, vs, fsOpaque, SDL_GPU_CULLMODE_BACK,
                     /* blend= */ true, /* depthWrite= */ false);
         } catch (Throwable t) {
             if (cutout != null) {
