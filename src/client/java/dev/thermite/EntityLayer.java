@@ -145,6 +145,9 @@ final class EntityLayer implements AutoCloseable {
     private int lastSkippedTexture;
     private int lastVertices;
     private int skipped;
+    /** Calls per progress line, so a frame that draws its entities twice is visible. */
+    private int beginCalls;
+    private int drawCalls;
 
     private EntityLayer(Logger log, SdlGpuDevice device, int colourFormat, int depthFormat,
                         SdlGpuTexture lightmap, SdlGpuTexture blockAtlas) {
@@ -292,6 +295,20 @@ final class EntityLayer implements AutoCloseable {
      * program serves `entity_solid`, `entity_cutout_no_cull` and `entity_translucent`, and
      * only the last one is blended in vanilla.
      */
+    /**
+     * How many times a frame's entities were taken and drawn since the last progress line.
+     *
+     * <p>One and one is right. Two of each per presented frame would double the batches in
+     * the budget, halve the frame rate, and put a second copy of every quad a little away
+     * from the first - which is what "two suns about 30% apart" describes.
+     */
+    String callCounts() {
+        String text = beginCalls + " takes, " + drawCalls + " draws";
+        beginCalls = 0;
+        drawCalls = 0;
+        return text;
+    }
+
     private static boolean blends(EntityCapture.Batch batch) {
         return batch.renderType().contains("translucent");
     }
@@ -302,6 +319,7 @@ final class EntityLayer implements AutoCloseable {
      * the reference frame is what the check measures.
      */
     void beginFrame() {
+        beginCalls++;
         frameBatches = EntityCapture.take();
         lastCaptured = frameBatches.size();
     }
@@ -313,6 +331,7 @@ final class EntityLayer implements AutoCloseable {
      */
     void draw(SdlGpuRenderPass pass, FrameState.Frame frame, BlockAtlas.Snapshot atlas)
             throws Throwable {
+        drawCalls++;
         List<EntityCapture.Batch> batches = frameBatches;
         if (batches.isEmpty()) {
             return;
