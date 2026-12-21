@@ -212,6 +212,15 @@ final class SkyLayer implements AutoCloseable {
             written = quad(vertices, written, frame, sky.moonAngle, 20f, 100f);
             count = 8;
         }
+        // Where the two quads land, in screen pixels. "The sky layer draws nothing" and "the
+        // sky layer draws the moon behind the camera" produce the same picture and are
+        // different bugs; this tells them apart from the log rather than from a guess.
+        if (drawnFrames % 120 == 0) {
+            log.info("Thermite: sky layer — sun {} moon {}, angle sun={} moon={}",
+                    box(vertices, 0, pitch, frame), moonTexture == null ? "none (no phase)"
+                            : box(vertices, 4 * pitch, pitch, frame), sky.sunAngle,
+                    sky.moonAngle);
+        }
         short[] indices = {0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4};
 
         SdlGpuBuffer vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, written);
@@ -262,9 +271,12 @@ final class SkyLayer implements AutoCloseable {
         float sinY = (float) Math.sin(Math.toRadians(-90.0));
         float cosX = (float) Math.cos(radians);
         float sinX = (float) Math.sin(radians);
-        // No view matrix: vanilla draws the sky in a pose that is already camera-relative,
-        // and compounding it with the world's view threw the quad out of the frame.
-        float[] m = WholeViewScene.IDENTITY;
+        // The sky is camera-relative in *position* and world-anchored in *direction*: the
+        // disc must not move with the player, but it must sit at a fixed place in the world,
+        // so the camera's rotation applies and its translation does not. Using the identity
+        // pinned the sun to the middle of the view no matter which way the camera turned;
+        // using the whole view matrix a second time threw it out of the frame.
+        float[] m = rotationOnly(frame);
         int pitch = LAYOUT.pitch();
         float[][] corners = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
         float[][] uv = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
@@ -295,6 +307,60 @@ final class SkyLayer implements AutoCloseable {
             vertices[at + 23] = (byte) 255;
         }
         return offset + 4 * pitch;
+    }
+
+    /** The frame's view matrix without its translation, so a direction stays a direction. */
+    private static float[] ROTATION_ONLY;
+
+    private static float[] rotationOnly(FrameState.Frame frame) {
+        float[] cached = ROTATION_ONLY;
+        float[] view = frame.view();
+        if (cached != null && cached[0] == view[0] && cached[5] == view[5]
+                && cached[10] == view[10] && cached[1] == view[1]) {
+            return cached;
+        }
+        float[] rotation = view.clone();
+        rotation[12] = 0f;
+        rotation[13] = 0f;
+        rotation[14] = 0f;
+        ROTATION_ONLY = rotation;
+        return rotation;
+    }
+
+    /** Screen bounding box of one quad, or why it is not on screen. */
+    private static String box(byte[] vertices, int base, int pitch, FrameState.Frame frame) {
+        float[] p = frame.projection();
+        float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE;
+        float maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+        int behind = 0;
+        for (int v = 0; v < 4; v++) {
+            int at = base + v * pitch;
+            float x = readFloat(vertices, at);
+            float y = readFloat(vertices, at + 4);
+            float z = readFloat(vertices, at + 8);
+            float w = p[3] * x + p[7] * y + p[11] * z + p[15];
+            if (w <= 0f) {
+                behind++;
+                continue;
+            }
+            float sx = (p[0] * x + p[4] * y + p[8] * z + p[12]) / w;
+            float sy = (p[1] * x + p[5] * y + p[9] * z + p[13]) / w;
+            minX = Math.min(minX, (sx * 0.5f + 0.5f) * frame.windowWidth());
+            maxX = Math.max(maxX, (sx * 0.5f + 0.5f) * frame.windowWidth());
+            minY = Math.min(minY, (1f - (sy * 0.5f + 0.5f)) * frame.windowHeight());
+            maxY = Math.max(maxY, (1f - (sy * 0.5f + 0.5f)) * frame.windowHeight());
+        }
+        if (behind == 4) {
+            return "all four vertices behind the camera";
+        }
+        return String.format("[%d, %d, %d, %d]%s", Math.round(minX), Math.round(minY),
+                Math.round(maxX), Math.round(maxY), behind == 0 ? "" : " (" + behind + " behind)");
+    }
+
+    private static float readFloat(byte[] data, int at) {
+        int bits = (data[at] & 0xFF) | (data[at + 1] & 0xFF) << 8
+                | (data[at + 2] & 0xFF) << 16 | (data[at + 3] & 0xFF) << 24;
+        return Float.intBitsToFloat(bits);
     }
 
     /** Writes the view-space position of a world-relative point. */
