@@ -227,6 +227,10 @@ final class WholeViewWindow {
      * list was reported as "not an entity render type" and dropped. This exists so the
      * fix is exercised in a run rather than described.
      */
+    /** Whether to draw the sun and the moon; see the note where the layer is created. */
+    private static final boolean SKY_LAYER =
+            Boolean.parseBoolean(System.getProperty("thermite.skyLayer", "false"));
+
     private static final boolean DEBUG_LAYERS =
             Boolean.parseBoolean(System.getProperty("thermite.debugLayers", "false"));
 
@@ -535,10 +539,15 @@ final class WholeViewWindow {
                 SDL_GPU_SAMPLERMIPMAPMODE_NEAREST, SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
                 SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
                 SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, false, false);
-        // After the sampler, which the sky layer needs: creating it before left the layer with
-        // a null sampler and the first sky bind threw a NullPointerException into the frame.
-        skyLayer = SkyLayer.create(log, device, compiler, sampler, swapFormat,
-                device.preferredDepthStencilFormat());
+        // The sun and moon are opt-in until their placement is verified: the quads are vanilla's
+        // geometry, but a wrong pose or a wrong index offset draws them as spikes across the
+        // frame rather than as a disc, and that is worse than no moon at all.
+        if (SKY_LAYER) {
+            // After the sampler, which the sky layer needs: creating it before left the layer
+            // with a null sampler and the first sky bind threw a NullPointerException.
+            skyLayer = SkyLayer.create(log, device, compiler, sampler, swapFormat,
+                    device.preferredDepthStencilFormat());
+        }
         SdlGpuUpload.rgba8Texture(device, atlasTexture, atlas.rgba(), atlas.width(),
                 atlas.height(), "sdl window atlas");
         mipmapsGenerated = generateAtlasMipmaps();

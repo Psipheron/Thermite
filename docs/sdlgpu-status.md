@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including forty-two conclusions that were wrong and are
+than re-deriving it — including forty-three conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1713,6 +1713,26 @@ rotated by `Y(-90)` and then `X(sunAngle * 360)`; the moon is the same shape at 
 with the phase selecting a cell of a 4x2 atlas. That is the whole job for the sun and moon - a
 quad, a texture and two rotations - which is why capturing the state was the part worth doing
 first.
+
+**40. The sun and moon quads drew spikes, so they are opt-in again.**
+
+The layer is written and compiles - vanilla's own numbers, `core/position_tex_color`, sprites out
+of the celestials directory - and it is now behind `-PthermiteSkyLayer`, off by default. The frame
+that made that decision showed *spastic polygons* across the window instead of a disc, which is
+what a quad looks like when its pose or its index range is wrong: the sun and moon were being
+drawn with indices that did not match the vertices uploaded for them, and the position through
+`frame.view()` compounds it because the sky is camera-relative and the world matrix is not the
+identity the entity pass bakes against.
+
+Two candidate faults, both cheap to test one at a time: the index/vertex offsets in `draw` (the
+moon is drawn with `firstIndex = 6, vertexOffset = 4` while the index buffer holds absolute
+indices `6, 7, 8, 8, 9, 6`), and the pose, where the sun's local vertex needs
+`X(angle * 360) * Y(-90) * (scale * v + (0, radius, 0))` and nothing else - no view matrix, since
+vanilla draws the sky in a pose that is already camera-relative.
+
+The lesson is the one this document keeps relearning: a layer that compiles and binds is not a
+layer that draws, and the first frame out of it is the only evidence that counts. The window is
+back to its previous state with the layer off.
 
 ## Things we got wrong
 

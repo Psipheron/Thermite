@@ -93,6 +93,10 @@ loom {
 			if (project.hasProperty('thermiteParticleLight')) {
 				property 'thermite.particleLight', 'true'
 			}
+			// The sun and moon, opt-in while their placement is unverified.
+			if (project.hasProperty('thermiteSkyLayer')) {
+				property 'thermite.skyLayer', 'true'
+			}
 			if (project.hasProperty('thermiteDebugLayers')) {
 				property 'thermite.debugLayers', 'true'
 			}
