@@ -769,7 +769,7 @@ public final class WholeViewWindow {
         try {
             int[] viewport = viewport(present.width(), present.height(), frame);
             pass.setViewport(viewport[0], viewport[1], viewport[2], viewport[3], 0f, 1f);
-            float[] skyColour = frame.skyColour();
+            float[] skyColour = skyFillColour(frame);
             if (skyColour != null) {
                 sky.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f);
             }
@@ -825,6 +825,24 @@ public final class WholeViewWindow {
      *
      * @return {@code {x, y, width, height}} in pixels
      */
+    /**
+     * The colour the sky is filled with.
+     *
+     * <p>Not the fog colour, which is what it used to be: the fog is what distant terrain
+     * fades into, and the sky colour is what the game extracts into {@code SkyRenderState} -
+     * a different colour, and the one vanilla's own sky pass paints. Filling with the fog
+     * colour is why the daytime sky read as a flat blue that was not quite right.
+     */
+    private static float[] skyFillColour(FrameState.Frame frame) {
+        var sky = SkyCapture.latest();
+        if (sky != null && sky.skyColor != 0) {
+            int rgb = sky.skyColor;
+            return new float[] {((rgb >> 16) & 0xFF) / 255f, ((rgb >> 8) & 0xFF) / 255f,
+                    (rgb & 0xFF) / 255f};
+        }
+        return frame.skyColour();
+    }
+
     private static int[] viewport(int width, int height, FrameState.Frame frame) {
         int innerWidth = Math.max(1, width);
         int innerHeight = Math.max(1, height);
@@ -945,7 +963,7 @@ public final class WholeViewWindow {
             throws Throwable {
         target.renderToRgba(CLEAR, (pass, w, h) -> {
             pass.setViewport(viewport[0], viewport[1], viewport[2], viewport[3], 0f, 1f);
-            float[] skyColour = frame.skyColour();
+            float[] skyColour = skyFillColour(frame);
             if (skyColour != null) {
                 referenceSky.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f);
             }
