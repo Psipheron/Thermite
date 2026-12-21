@@ -457,7 +457,12 @@ public final class WholeViewWindow {
             if (LOOK_UP) {
                 player.setXRot(-70.0f);
             }
-            var at = player.getEyePosition().add(player.getLookAngle().scale(3.0));
+            // Above the head, not along the look vector: a burst spawned three blocks ahead
+            // ends up inside the ground the moment the camera looks down more than a few
+            // degrees, and the depth test then hides it - correctly - which reads as
+            // "particles stop rendering below eight degrees of pitch". This point is always
+            // in open air, so the diagnostic measures the renderer and not the terrain.
+            var at = player.position().add(0.0, 2.6, 0.0);
             // Every frame, not once: flames live about a second, so a burst spawned at frame
             // 20 has burned out by the time frame 360 is photographed, and a picture of a
             // frame with no particles in it says nothing about whether particles draw.
@@ -1279,7 +1284,8 @@ public final class WholeViewWindow {
                         + "visible, {} drawn ({}; {} near plane, {} with no mesh), {} vertices, "
                         + "{} stored meshes ({} KiB), section buffers {} ({}, {} uploads), "
                         + "weather {} frames ({} vertices last), "
-                        + "entities {}/{} batches ({} vertices last), {} without a texture, "
+                        + "entities {}/{} batches ({} vertices last), particle facing min {}, "
+                        + "{} without a texture, "
                         + "{} stale ({} calls), lightmap {}, fog {}, {}, GUI {}, pushes {}, "
                         + "heap {}, swapchain {}x{}, {} fps, {} ms per frame, gates {}",
                 frames, presented, skipped, visible, scene.sections(), layers,
@@ -1291,7 +1297,8 @@ public final class WholeViewWindow {
                 sectionBuffers == null ? 0 : sectionBuffers.uploads(),
                 weather.drawnFrames(),
                 weather.lastVertices(), entities.lastBatches(), entities.lastCaptured(),
-                entities.lastVertices(), entities.lastSkippedTexture(), EntityCapture.stale(),
+                entities.lastVertices(), entities.facingReport(), entities.lastSkippedTexture(),
+                EntityCapture.stale(),
                 entities.callCounts(),
                 lightmapLayer.describe(), fogDescription(frame), SkyCapture.describe(), gui.describe(),
                 WholeViewScene.pushCounts(), heapDescription(),

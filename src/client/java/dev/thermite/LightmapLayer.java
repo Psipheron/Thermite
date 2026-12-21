@@ -236,8 +236,9 @@ final class LightmapLayer implements AutoCloseable {
                 // If that ramp is flat the table is not being lit by the sky, and the
                 // numbers in the progress line say why.
                 log.info("Thermite: lightmap — sky ramp (block 0) {}, torch corner {} {}, "
-                                + "written to {}",
-                        ramp(rgba, true), hex(rgba, 0, 15), hex(rgba, 15, 0), png);
+                                + "full-bright corner (15,15) {} (0,0) {}, written to {}",
+                        ramp(rgba, true), hex(rgba, 0, 15), hex(rgba, 15, 0),
+                        hex(rgba, 15, 15), hex(rgba, 0, 0), png);
             } finally {
                 download.unmap();
             }

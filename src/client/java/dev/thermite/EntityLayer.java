@@ -418,17 +418,13 @@ final class EntityLayer implements AutoCloseable {
             // had it applied is what threw the quads off screen while the box arithmetic -
             // which reads the baked positions - reported boxes four orders of magnitude too
             // wide.
-            float[] matrix = batch.modelView() != null ? batch.modelView()
-                    // Particles are already in view space: a captured position reads
-                    // (0.68, -0.21, -2.86) while the player stands at (-477.5, 112, -58.5),
-                    // which is a point 2.9 blocks in front of the eye, not a place in the
-                    // world. Vanilla's product for them is Projection alone. Any matrix here
-                    // is a second transform - the full view matrix flies them off screen, and
-                    // the rotation alone sweeps the whole batch out of the frustum as soon as
-                    // the camera pitches past a fixed angle, which is what "below eight degrees
-                    // nothing renders" was.
-                    : batch.kind() == EntityCapture.Kind.PARTICLE && PARTICLE_VIEW_SPACE
-                            ? WholeViewScene.IDENTITY : frame.view();
+            // Particles are baked in the frame they were harvested in, not this one: the
+            // harvest pass and the world pass do not share a matrix, and applying either one
+            // alone leaves the quads correctly shaped in the wrong place - which is the
+            // difference between them being visible at 8 degrees of pitch and at 23.
+            float[] matrix = batch.kind() == EntityCapture.Kind.PARTICLE
+                    ? WholeViewScene.IDENTITY
+                    : batch.modelView() != null ? batch.modelView() : frame.view();
             bake(vertexData, vertexOffset, batch.vertexCount(), matrix, batch.layout());
             if (batch.kind() == EntityCapture.Kind.PARTICLE && FORCE_PARTICLE_LIGHT) {
                 forceFullLight(vertexData, vertexOffset, batch);
@@ -640,11 +636,27 @@ final class EntityLayer implements AutoCloseable {
                     ? PACKED_LOGGED.add("box " + entry.byteBase() + " " + batch.vertexCount())
                     : reportedBoxes.add(key);
             if (first && reportedBoxes.size() < 64) {
+                if (particle) {
+                    try {
+                        float dot = facingValue(vertexData, entry);
+                        if (dot < minFacing) {
+                            minFacing = dot;
+                        }
+                    } catch (Throwable ignored) {
+                        // a facing that cannot be computed is not a frame to lose
+                    }
+                }
                 if (particle && PACKED_LOGGED.add("normal " + batch.vertexCount())) {
                     // Whether a quad faces the camera, as a number: the normal of its three
                     // baked positions against the view direction. Near zero means edge-on, and
                     // an edge-on quad is invisible however much geometry is in the buffer.
                     log.info("Thermite: particle facing — {}", facing(vertexData, entry));
+                }
+                if (particle) {
+                    var player = Minecraft.getInstance().player;
+                    log.info("Thermite: particle draw — {}, pitch {}, box {}", batch.vertexCount(),
+                            player == null ? "?" : player.getXRot(),
+                            box(vertexData, entry, frame));
                 }
                 if (particle && PACKED_LOGGED.add("space " + batch.vertexCount())) {
                     var player = Minecraft.getInstance().player;
@@ -670,6 +682,65 @@ final class EntityLayer implements AutoCloseable {
      * for, {@code Color} whether the vertex colour has been zeroed, and {@code UV2} whether
      * the lightmap is being asked for a texel that is black.
      */
+    /**
+     * The matrix that takes a particle vertex into this frame's view space.
+     *
+     * <p>The capture writes vertices in the frame of the pass that built them, and says which
+     * frame that was. When it is the same as the frame being drawn the answer is the identity -
+     * the two cancel - but when it is not, the quads land in the right shape at the wrong
+     * place, which is "the particles are drawn somewhere else than in OpenGL". So the bake is
+     * {@code frame * inverse(harvest)}, and the identity falls out of it when they agree.
+     */
+    private static float[] particleMatrix(EntityCapture.Batch batch, FrameState.Frame frame) {
+        float[] harvest = batch.modelView();
+        if (harvest == null) {
+            return WholeViewScene.IDENTITY;
+        }
+        float[] result = multiply(frame.view(), inverseRigid(harvest));
+        if (PACKED_LOGGED.add("harvest")) {
+            // How far the harvest frame is from the draw frame. All zeros off the identity
+            // means the two passes agree and this matrix cannot be the misplacement.
+            StringBuilder text = new StringBuilder();
+            float[] view = frame.view();
+            for (int i = 0; i < 16; i++) {
+                text.append(String.format("%.4f ", result[i] - (i % 5 == 0 ? 1f : 0f)));
+            }
+            org.slf4j.LoggerFactory.getLogger("thermite").info("Thermite: particle harvest vs draw — {} (harvest {})",
+                    text.toString().trim(), java.util.Arrays.toString(harvest));
+        }
+        return result;
+    }
+
+    /** Inverse of a view matrix: its rotation transposed and its translation rotated back. */
+    private static float[] inverseRigid(float[] m) {
+        float[] out = new float[16];
+        // Column-major: the rotation is the upper-left 3x3, and its inverse is its transpose.
+        out[0] = m[0];  out[1] = m[4];  out[2] = m[8];
+        out[4] = m[1];  out[5] = m[5];  out[6] = m[9];
+        out[8] = m[2];  out[9] = m[6];  out[10] = m[10];
+        float tx = m[12], ty = m[13], tz = m[14];
+        out[12] = -(out[0] * tx + out[4] * ty + out[8] * tz);
+        out[13] = -(out[1] * tx + out[5] * ty + out[9] * tz);
+        out[14] = -(out[2] * tx + out[6] * ty + out[10] * tz);
+        out[15] = 1f;
+        return out;
+    }
+
+    /** Column-major 4x4 product, {@code a * b}. */
+    private static float[] multiply(float[] a, float[] b) {
+        float[] out = new float[16];
+        for (int column = 0; column < 4; column++) {
+            for (int row = 0; row < 4; row++) {
+                float sum = 0f;
+                for (int k = 0; k < 4; k++) {
+                    sum += a[k * 4 + row] * b[column * 4 + k];
+                }
+                out[column * 4 + row] = sum;
+            }
+        }
+        return out;
+    }
+
     /** Points every vertex at the middle of a texture, so the sampled texel is known. */
     private static void forceWhiteUv(byte[] vertexData, int offset, EntityCapture.Batch batch) {
         var layout = batch.layout();
@@ -717,6 +788,38 @@ final class EntityLayer implements AutoCloseable {
             text.append(' ');
         }
         return text.toString().trim();
+    }
+
+    /** Smallest quad-to-camera dot product seen since the last progress line. */
+    private float minFacing = 1f;
+
+    /** The facing of the least square-on particle batch since the last progress line. */
+    String facingReport() {
+        float value = minFacing;
+        minFacing = 1f;
+        return String.format("%.3f", value);
+    }
+
+    /** {@link #facing} as a number, so a frame's worst quad can be tracked. */
+    private static float facingValue(byte[] vertexData, Packed entry) {
+        int pitch = entry.batch().layout().pitch();
+        float[] p = new float[9];
+        for (int v = 0; v < 3; v++) {
+            java.nio.FloatBuffer f = ByteBuffer.wrap(vertexData, entry.byteBase() + v * pitch, 12)
+                    .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+            for (int k = 0; k < 3; k++) {
+                p[v * 3 + k] = f.get(k);
+            }
+        }
+        float ax = p[3] - p[0], ay = p[4] - p[1], az = p[5] - p[2];
+        float bx = p[6] - p[0], by = p[7] - p[1], bz = p[8] - p[2];
+        float nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+        float len = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+        float vlen = (float) Math.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+        if (len == 0f || vlen == 0f) {
+            return 0f;
+        }
+        return Math.abs(nx * p[0] + ny * p[1] + nz * p[2]) / (len * vlen);
     }
 
     /** How square-on a quad is to the camera, from its own first three positions. */

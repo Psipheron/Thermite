@@ -262,13 +262,12 @@ public final class EntityCapture {
         if (PENDING.size() >= MAX_PENDING) {
             PENDING.clear();
         }
+        // The matrix the harvest ran under, kept so the draw can undo it. Particle vertices
+        // are written in the coordinate frame of whatever pass built them, and that frame is
+        // not necessarily the frame the window draws: the quads then land in the right shape
+        // and the wrong place. world = inverse(harvest) * p, view = frame * world.
         PENDING.add(new Batch(vertices, vertexCount, null, false, vertexCount / 4 * 6,
-                // The frame's view matrix, applied at draw time - see EntityLayer.draw.
-                // Particle vertices are built relative to the camera *position* but not
-                // rotated into view space, so identity leaves them unrotated and they land
-                // nowhere; the matrix current at the harvest is whatever pass happened to
-                // be running, not this one.
-                null, name, atlas, ParticleCapture.LAYOUT, Kind.PARTICLE,
+                ParticleCapture.modelView(), name, atlas, ParticleCapture.LAYOUT, Kind.PARTICLE,
                 System.nanoTime()));
     }
 
