@@ -2287,8 +2287,16 @@ sprite: `sun.png` and `moon/full_moon.png` are palette PNGs with no `tRNS` chunk
 moon is a disc on an *opaque black square*, and vanilla draws them with additive blending so
 that black contributes nothing. This backend blended them with `SRC_ALPHA,
 ONE_MINUS_SRC_ALPHA`, which turns "nothing" into a black square. The player's fault is
-still open, and it is not the upload: the skin this backend uploads is byte-identical to the
-64x64 PNG in the client jar (42481 bytes, `thermite-skin.png`).
+not the upload either - the skin this backend uploads is byte-identical to the 64x64 PNG in
+the client jar (42481 bytes, `thermite-skin.png`) - and the report of what was on screen
+named it before any log did: "the outer texture renders but the non-coloured pixels are
+black, so I cannot see the inner layer". The pipeline was chosen by program, not by batch,
+and every entity batch got the opaque pipeline, so the player's translucent outer layer
+drew opaque black over the inner one, which is the same fault as the moon's square in a
+second place. Pipelines are now keyed by layout *and* blend and the render type decides
+(`entity_translucent` blends). With that, the player is drawn in its skin's colours rather
+than black; whether those colours are the right ones is the next question, and the frame
+that showed it was looking at the sea, so the moon's additive blend is still unverified.
 
 **Particles were drawn, three blocks in front of the camera.** That claim came from a frame
 that had a flame in it, and it was wrong twice over. The burst was spawned once, at frame 20,

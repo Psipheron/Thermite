@@ -86,6 +86,14 @@ final class EntityLayer implements AutoCloseable {
         final SdlGpuShader vs;
         final SdlGpuShader fs;
         final SdlGpuShaderCompiler.Compiled[] compiled;
+        /**
+         * Pipelines by layout and blend. One per key, because blend state is part of the
+         * pipeline and a frame holds both kinds at once: the player's outer skin layer is
+         * drawn from the same texture and format as its inner one and differs only in being
+         * translucent, so a single pipeline per program drew the outer layer opaque - black
+         * where the layer is transparent, and over the layer underneath.
+         */
+        final Map<String, SdlGpuGraphicsPipeline> pipelines = new HashMap<>();
         SdlGpuGraphicsPipeline pipeline;
         String pipelineLayout;
 
@@ -99,9 +107,10 @@ final class EntityLayer implements AutoCloseable {
         }
 
         void close() {
-            if (pipeline != null) {
-                pipeline.close();
+            for (SdlGpuGraphicsPipeline each : pipelines.values()) {
+                each.close();
             }
+            pipelines.clear();
             vs.close();
             fs.close();
         }
@@ -222,19 +231,18 @@ final class EntityLayer implements AutoCloseable {
      * layout is Minecraft's own format description, so the pipeline matches the bytes
      * rather than a guessed pitch.
      */
-    private Program pipeline(EntityCapture.Kind kind, SdlGpuVertexFormat.Layout layout)
-            throws Throwable {
+    private Program pipeline(EntityCapture.Kind kind, SdlGpuVertexFormat.Layout layout,
+                             boolean blend) throws Throwable {
         Program program = programs.get(kind);
         if (program == null) {
             return null;
         }
-        String description = layout.describe();
-        if (program.pipeline != null && description.equals(program.pipelineLayout)) {
+        String description = layout.describe() + (blend ? " blended" : " opaque");
+        SdlGpuGraphicsPipeline existing = program.pipelines.get(description);
+        if (existing != null) {
+            program.pipeline = existing;
+            program.pipelineLayout = description;
             return program;
-        }
-        if (program.pipeline != null) {
-            program.pipeline.close();
-            program.pipeline = null;
         }
         SdlGpuGraphicsPipeline.VertexInputDescription input;
         try {
@@ -262,14 +270,29 @@ final class EntityLayer implements AutoCloseable {
         // triangle, so an F3+B box comes out as a web between entities.
         int topology = kind == EntityCapture.Kind.LINES
                 ? SDL_GPU_PRIMITIVETYPE_LINELIST : SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-        boolean translucent = kind == EntityCapture.Kind.ITEM
+        // Whether a batch blends is a property of its render type, not of its program: the
+        // item and particle programs are always translucent, the entity program is opaque for
+        // `entity_solid` and `entity_cutout_no_cull` and translucent for `entity_translucent`,
+        // which is the player, the sheep's wool and the horse's markings.
+        boolean translucent = blend || kind == EntityCapture.Kind.ITEM
                 || kind == EntityCapture.Kind.PARTICLE;
-        program.pipeline = device.createGraphicsPipeline(topology,
+        SdlGpuGraphicsPipeline created = device.createGraphicsPipeline(topology,
                 colourFormat, depthFormat, input,
                 program.vs, program.fs, SDL_GPU_CULLMODE_NONE,
                 /* blend= */ translucent, /* depthWrite= */ !translucent, /* depthTest= */ true);
+        program.pipelines.put(description, created);
+        program.pipeline = created;
         program.pipelineLayout = description;
         return program;
+    }
+
+    /**
+     * Whether a batch blends. The render type's name is the game's own answer — the entity
+     * program serves `entity_solid`, `entity_cutout_no_cull` and `entity_translucent`, and
+     * only the last one is blended in vanilla.
+     */
+    private static boolean blends(EntityCapture.Batch batch) {
+        return batch.renderType().contains("translucent");
     }
 
     /**
@@ -407,7 +430,8 @@ final class EntityLayer implements AutoCloseable {
                     noTexture++;
                     continue;
                 }
-                Program program = pipeline(entry.batch().kind(), entry.batch().layout());
+                Program program = pipeline(entry.batch().kind(), entry.batch().layout(),
+                        blends(entry.batch()));
                 if (program == null) {
                     continue;
                 }
