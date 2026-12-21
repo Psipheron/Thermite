@@ -280,10 +280,11 @@ final class EntityLayer implements AutoCloseable {
         // which is the player, the sheep's wool and the horse's markings.
         boolean translucent = blend || kind == EntityCapture.Kind.ITEM
                 || kind == EntityCapture.Kind.PARTICLE;
+        boolean depthTest = !(kind == EntityCapture.Kind.PARTICLE && !PARTICLE_DEPTH);
         SdlGpuGraphicsPipeline created = device.createGraphicsPipeline(topology,
                 colourFormat, depthFormat, input,
                 program.vs, program.fs, SDL_GPU_CULLMODE_NONE,
-                /* blend= */ translucent, /* depthWrite= */ !translucent, /* depthTest= */ true);
+                /* blend= */ translucent, /* depthWrite= */ !translucent, depthTest);
         program.pipelines.put(description, created);
         program.pipeline = created;
         program.pipelineLayout = description;
@@ -567,6 +568,18 @@ final class EntityLayer implements AutoCloseable {
      * the same quads with the identity instead, so "the quads are in the wrong place" and
      * "the quads are not drawn at all" can be told apart by looking at one frame.
      */
+    /**
+     * Whether particle quads are depth tested against the world.
+     *
+     * <p>They should be: a flame inside a block is hidden by that block. This exists because
+     * "they vanish when I look below the horizon" has two readings - the depth test doing its
+     * job, or the depth of a rotated quad being wrong - and turning the test off tells them
+     * apart in one frame. Nothing in the sky writes depth: the fill, the disc and the discs are
+     * all created with depthWrite and depthTest false.
+     */
+    private static final boolean PARTICLE_DEPTH =
+            Boolean.parseBoolean(System.getProperty("thermite.particleDepth", "true"));
+
     private static final boolean PARTICLE_VIEW_SPACE =
             Boolean.parseBoolean(System.getProperty("thermite.particleViewSpace", "true"));
 

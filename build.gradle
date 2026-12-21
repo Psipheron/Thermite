@@ -93,6 +93,11 @@ loom {
 			if (project.hasProperty('thermiteParticleLight')) {
 				property 'thermite.particleLight', 'true'
 			}
+			// Experiment: draw particles with no depth test, to tell "hidden by a block" from
+			// "depth computed wrong": -PthermiteParticleNoDepth=true
+			if (project.hasProperty('thermiteParticleNoDepth')) {
+				property 'thermite.particleDepth', 'false'
+			}
 			// Experiment: bake particle quads with the world view matrix again, to reproduce
 			// the "no particles" frame on demand.
 			if (project.hasProperty('thermiteParticleWorld')) {
