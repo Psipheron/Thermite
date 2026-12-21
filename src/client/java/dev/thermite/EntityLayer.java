@@ -419,13 +419,16 @@ final class EntityLayer implements AutoCloseable {
             // which reads the baked positions - reported boxes four orders of magnitude too
             // wide.
             float[] matrix = batch.modelView() != null ? batch.modelView()
-                    // Rotation without translation for particles: their positions are
-                    // already camera-relative, so the full view matrix would subtract the
-                    // camera twice and throw them off screen - but the identity leaves the
-                    // quads facing whichever way they were captured, which is edge-on as soon
-                    // as the view turns, and an edge-on quad is invisible.
+                    // Particles are already in view space: a captured position reads
+                    // (0.68, -0.21, -2.86) while the player stands at (-477.5, 112, -58.5),
+                    // which is a point 2.9 blocks in front of the eye, not a place in the
+                    // world. Vanilla's product for them is Projection alone. Any matrix here
+                    // is a second transform - the full view matrix flies them off screen, and
+                    // the rotation alone sweeps the whole batch out of the frustum as soon as
+                    // the camera pitches past a fixed angle, which is what "below eight degrees
+                    // nothing renders" was.
                     : batch.kind() == EntityCapture.Kind.PARTICLE && PARTICLE_VIEW_SPACE
-                            ? SkyLayer.rotationOnly(frame) : frame.view();
+                            ? WholeViewScene.IDENTITY : frame.view();
             bake(vertexData, vertexOffset, batch.vertexCount(), matrix, batch.layout());
             if (batch.kind() == EntityCapture.Kind.PARTICLE && FORCE_PARTICLE_LIGHT) {
                 forceFullLight(vertexData, vertexOffset, batch);
@@ -633,6 +636,19 @@ final class EntityLayer implements AutoCloseable {
                     ? PACKED_LOGGED.add("box " + entry.byteBase() + " " + batch.vertexCount())
                     : reportedBoxes.add(key);
             if (first && reportedBoxes.size() < 64) {
+                if (particle && PACKED_LOGGED.add("normal " + batch.vertexCount())) {
+                    // Whether a quad faces the camera, as a number: the normal of its three
+                    // baked positions against the view direction. Near zero means edge-on, and
+                    // an edge-on quad is invisible however much geometry is in the buffer.
+                    log.info("Thermite: particle facing — {}", facing(vertexData, entry));
+                }
+                if (particle && PACKED_LOGGED.add("space " + batch.vertexCount())) {
+                    var player = Minecraft.getInstance().player;
+                    log.info("Thermite: particle space — first position {}, player at {}",
+                            positions(vertexData, entry),
+                            player == null ? "no player"
+                                    : player.getX() + " " + player.getY() + " " + player.getZ());
+                }
                 log.info("Thermite: entity {} — {}, viewport box {} {} {}{}{}", batch.renderType(),
                         batch.texture(), box(vertexData, entry, frame),
                         "vertices " + batch.vertexCount(), "bytes " + entry.byteBase(),
@@ -677,6 +693,31 @@ final class EntityLayer implements AutoCloseable {
             text.append(' ');
         }
         return text.toString().trim();
+    }
+
+    /** How square-on a quad is to the camera, from its own first three positions. */
+    private static String facing(byte[] vertexData, Packed entry) {
+        int pitch = entry.batch().layout().pitch();
+        float[] p = new float[9];
+        for (int v = 0; v < 3; v++) {
+            java.nio.FloatBuffer f = ByteBuffer.wrap(vertexData, entry.byteBase() + v * pitch, 12)
+                    .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+            for (int k = 0; k < 3; k++) {
+                p[v * 3 + k] = f.get(k);
+            }
+        }
+        float ax = p[3] - p[0], ay = p[4] - p[1], az = p[5] - p[2];
+        float bx = p[6] - p[0], by = p[7] - p[1], bz = p[8] - p[2];
+        float nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+        float len = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+        if (len == 0f) {
+            return "degenerate";
+        }
+        // The view direction for a camera-space point is the point itself.
+        float vx = p[0], vy = p[1], vz = p[2];
+        float vlen = (float) Math.sqrt(vx * vx + vy * vy + vz * vz);
+        float dot = vlen == 0f ? 0f : Math.abs(nx * vx + ny * vy + nz * vz) / (len * vlen);
+        return String.format("%.3f (1.0 is square-on, 0.0 is edge-on)", dot);
     }
 
     /** The first few baked positions, so a degenerate box can be read as NaN or as a place. */
