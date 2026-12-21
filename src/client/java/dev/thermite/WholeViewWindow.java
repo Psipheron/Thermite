@@ -175,6 +175,8 @@ public final class WholeViewWindow {
     private EntityLayer entities;
     private LightmapLayer lightmapLayer;
     private GuiLayer gui;
+    private static final java.util.Set<Long> SKY_TIMED = new java.util.HashSet<>();
+
     private SolidFill sky;
     /** The graded sky disc, drawn over the flat fill so a failure leaves the fill standing. */
     private SkyDisc skyDisc;
@@ -773,6 +775,7 @@ public final class WholeViewWindow {
         try {
             int[] viewport = viewport(present.width(), present.height(), frame);
             pass.setViewport(viewport[0], viewport[1], viewport[2], viewport[3], 0f, 1f);
+            long skyStarted = System.nanoTime();
             float[] skyColour = skyFillColour(frame);
             if (skyColour != null) {
                 sky.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f);
@@ -786,6 +789,12 @@ public final class WholeViewWindow {
             // world with no moon in it. The world is drawn after both and covers them anyway.
             if (skyLayer != null) {
                 skyLayer.draw(pass, frame, atlas);
+            }
+            long skyTaken = (System.nanoTime() - skyStarted) / 1_000_000L;
+            if (skyTaken > 100 && SKY_TIMED.add(skyTaken / 500)) {
+                // A frame that freezes while the sun is in view has to be attributed: this
+                // is the part of the frame that only changes when the sun is on screen.
+                log.warn("Thermite: sky pass took {} ms (fill, disc, sun and moon)", skyTaken);
             }
             scene.pushUniforms(present.commandBuffer(), compiled, atlas, frame);
             pass.bindVertexSamplers(0, lightmap, sampler);
@@ -842,9 +851,17 @@ public final class WholeViewWindow {
      * colour is why the daytime sky read as a flat blue that was not quite right.
      */
     private static float[] skyFillColour(FrameState.Frame frame) {
-        // The fog colour, not the sky colour: the fill is what shows *below* the horizon -
-        // the disc only covers what is above it - and below the horizon the sky is the fog.
-        // Filling with the sky colour put a blue that belongs overhead underneath the world.
+        // The sky colour, and the disc grades it: filling with the fog colour instead made
+        // the whole sky the fog's pale grey-blue, because the disc does not cover every pixel
+        // that the fill does - the fill is what a frame falls back to everywhere the disc is
+        // clipped. Below the horizon is the fog colour, and that band is the disc's own lower
+        // edge, which is where vanilla puts it too.
+        var sky = SkyCapture.latest();
+        if (sky != null && sky.skyColor != 0) {
+            int rgb = sky.skyColor;
+            return new float[] {((rgb >> 16) & 0xFF) / 255f, ((rgb >> 8) & 0xFF) / 255f,
+                    (rgb & 0xFF) / 255f};
+        }
         return frame.skyColour();
     }
 
