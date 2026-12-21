@@ -102,6 +102,11 @@ loom {
 			if (project.hasProperty('thermiteLookUp')) {
 				property 'thermite.lookUp', 'true'
 			}
+			// Shrink the per-chunk vertex budget so the chunking path is exercised by a run
+			// that would otherwise fit in one buffer: -PthermiteEntityBudget=4096.
+			if (project.hasProperty('thermiteEntityBudget')) {
+				property 'thermite.entityVertexBudget', "${project.property('thermiteEntityBudget')}"
+			}
 			// The sun and moon, opt-in while their placement is unverified.
 			if (project.hasProperty('thermiteSkyLayer')) {
 				property 'thermite.skyLayer', 'true'

@@ -73,7 +73,8 @@ import static dev.thermite.sdl.SdlNative.*;
 final class EntityLayer implements AutoCloseable {
 
     /** 16-bit indices cap a frame at 65536 vertices; entity batches are far smaller. */
-    private static final int MAX_VERTICES = 65536;
+    private static final int MAX_VERTICES = Integer.getInteger(
+            "thermite.entityVertexBudget", 65536);
 
     /** The block atlas is already uploaded; this is its identifier. */
     private static final Identifier BLOCK_ATLAS =
@@ -316,23 +317,44 @@ final class EntityLayer implements AutoCloseable {
         if (batches.isEmpty()) {
             return;
         }
+        // One frame is not one buffer. A 16-bit index addresses 65536 vertices, and a frame
+        // with enough entities in view needs more than that: the run that measured this read
+        // "particle batch of 556 vertices dropped - 65504 of 65536 vertices already spent"
+        // five times, and every particle in the frame went with it. Batches are packed into
+        // as many chunks as the budget needs, in capture order, and each chunk is uploaded
+        // and drawn with the same per-batch state - so a chunk boundary costs a buffer bind,
+        // not a state flush.
+        int drawn = 0;
+        int noTexture = 0;
+        int totalVertices = 0;
+        Program bound = null;
+        // The pipeline, not the program, is what has to be rebound: the same program serves
+        // an opaque batch and a blended one.
+        java.lang.foreign.MemorySegment boundPipeline = null;
+        int cursor = 0;
+        while (cursor < batches.size()) {
         List<Packed> packed = new ArrayList<>(batches.size());
         int vertexBytes = 0;
         int indexCount = 0;
         int vertices = 0;
-        for (EntityCapture.Batch batch : batches) {
-            if (batch.vertexCount() <= 0 || vertices + batch.vertexCount() > MAX_VERTICES) {
+        int i = cursor;
+        for (; i < batches.size(); i++) {
+            EntityCapture.Batch batch = batches.get(i);
+            if (batch.vertexCount() <= 0) {
                 skipped++;
-                // The 16-bit index budget is spent in capture order, so a full frame drops
-                // whatever comes last - and "particles draw when I look at the sky" is what
-                // that looks like from the outside: fewer entity batches in front of them,
-                // budget left over, particles drawn. Named when it happens, because a batch
-                // that is silently not drawn is a picture with no explanation in it.
+                continue;
+            }
+            if (vertices + batch.vertexCount() > MAX_VERTICES) {
+                if (vertices > 0) {
+                    break;   // this batch starts the next chunk
+                }
+                // One batch larger than the budget cannot be chunked here; it is named
+                // rather than dropped in silence.
+                skipped++;
                 if (batch.kind() == EntityCapture.Kind.PARTICLE
                         && PACKED_LOGGED.add("budget " + batch.vertexCount())) {
-                    log.warn("Thermite: particle batch of {} vertices dropped — {} of {}"
-                                    + " vertices already spent", batch.vertexCount(), vertices,
-                            MAX_VERTICES);
+                    log.warn("Thermite: particle batch of {} vertices dropped - larger than"
+                            + " the {}-vertex index budget", batch.vertexCount(), MAX_VERTICES);
                 }
                 continue;
             }
@@ -347,8 +369,9 @@ final class EntityLayer implements AutoCloseable {
             indexCount += count;
             vertices += batch.vertexCount();
         }
+        cursor = i;
         if (packed.isEmpty()) {
-            return;
+            continue;   // nothing left that fits in a chunk
         }
 
         byte[] vertexData = new byte[vertexBytes];
@@ -387,19 +410,19 @@ final class EntityLayer implements AutoCloseable {
                 if (batch.indices32()) {
                     java.nio.IntBuffer source = ByteBuffer.wrap(batch.indices())
                             .order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
-                    for (int i = 0; i < entry.count(); i++) {
-                        indexData[indexOffset + i] = (short) (source.get(i) + base);
+                    for (int k = 0; k < entry.count(); k++) {
+                        indexData[indexOffset + k] = (short) (source.get(k) + base);
                     }
                 } else {
                     java.nio.ShortBuffer source = ByteBuffer.wrap(batch.indices())
                             .order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
-                    for (int i = 0; i < entry.count(); i++) {
-                        indexData[indexOffset + i] = (short) ((source.get(i) & 0xFFFF) + base);
+                    for (int k = 0; k < entry.count(); k++) {
+                        indexData[indexOffset + k] = (short) ((source.get(k) & 0xFFFF) + base);
                     }
                 }
             } else if (batch.kind() == EntityCapture.Kind.LINES) {
-                for (int i = 0; i < entry.count(); i++) {
-                    indexData[indexOffset + i] = (short) (base + i);
+                for (int k = 0; k < entry.count(); k++) {
+                    indexData[indexOffset + k] = (short) (base + k);
                 }
             } else {
                 // Vanilla leaves the index buffer null for quad batches and lets the
@@ -431,14 +454,6 @@ final class EntityLayer implements AutoCloseable {
             pass.bindVertexBuffers(0, vertexBuffer);
             pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
 
-            int drawn = 0;
-            int noTexture = 0;
-            Program bound = null;
-            // The pipeline, not the program, is what has to be rebound: the same program
-            // serves an opaque batch and a blended one, and binding on program identity
-            // left the second kind drawn with the first one's pipeline - the player's outer
-            // skin layer opaque black over the layer it should be transparent over.
-            java.lang.foreign.MemorySegment boundPipeline = null;
             for (Packed entry : packed) {
                 boolean textured = entry.batch().texture() != null;
                 SdlGpuTexture texture = textured ? texture(entry.batch().texture()) : null;
@@ -469,17 +484,19 @@ final class EntityLayer implements AutoCloseable {
                 pass.drawIndexedPrimitives(entry.count(), 1, entry.firstIndex(), 0, 0);
                 drawn++;
             }
-            lastBatches = drawn;
-            lastSkippedTexture = noTexture;
-            lastVertices = vertices;
-            if (drawn > 0) {
-                drawnFrames++;
-            }
         } finally {
             vertexBuffer.close();
             if (indexBuffer != null) {
                 indexBuffer.close();
             }
+        }
+        totalVertices += vertices;
+        }   // one chunk per iteration
+        lastBatches = drawn;
+        lastSkippedTexture = noTexture;
+        lastVertices = totalVertices;
+        if (drawn > 0) {
+            drawnFrames++;
         }
     }
 
