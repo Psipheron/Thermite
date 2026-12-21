@@ -39,7 +39,7 @@ import static dev.thermite.sdl.SdlNative.*;
  * <p>The geometry is vanilla's, read out of the class rather than guessed: {@code renderSun}
  * translates to {@code (0, 100, 0)}, scales by {@code (30, 1, 30)} and draws a four-vertex,
  * six-index quad, inside a pose that has already been rotated by {@code Y(-90)} and then
- * {@code X(sunAngle * 360)}. The moon is the same shape at {@code (20, 1, 20)}, and its texture is
+ * {@code X(sunAngle)} (radians). The moon is the same shape at {@code (20, 1, 20)}, and its texture is
  * chosen by the phase.
  *
  * <p>Both are drawn before the world, with the depth test and the depth write off: they are the
@@ -282,13 +282,19 @@ final class SkyLayer implements AutoCloseable {
     /**
      * One quad, at {@code radius} in y and {@code halfSize} across, rotated by vanilla's sky pose.
      *
-     * <p>The pose is {@code X(angle * 360) * Y(-90)} applied to a quad that has been scaled and
+     * <p>The pose is {@code X(angle) * Y(-90)}, the angle in radians, applied to a quad that has been scaled and
      * translated to {@code (0, radius, 0)} - and then the frame's view matrix, because the sky is
      * camera-relative like everything else this renderer draws.
      */
     private static int quad(byte[] vertices, int offset, FrameState.Frame frame, float angle,
                             float halfSize, float radius) {
-        float radians = (float) Math.toRadians(angle * 360.0);
+        // `SkyRenderState.sunAngle` and `moonAngle` are radians, not revolutions: the log
+        // reads sun=0.068 moon=3.210, a difference of pi, and a difference of pi is the half
+        // turn that puts the two bodies opposite each other - which is how vanilla draws
+        // them. Read as revolutions the pair came out 51 degrees apart, so both discs were
+        // drawn in the same part of the sky and the moon, at full vertex colour, read as a
+        // second sun.
+        float radians = angle;
         float cosY = (float) Math.cos(Math.toRadians(-90.0));
         float sinY = (float) Math.sin(Math.toRadians(-90.0));
         float cosX = (float) Math.cos(radians);
@@ -306,15 +312,18 @@ final class SkyLayer implements AutoCloseable {
             float x = corners[i][0] * halfSize;
             float y = radius;
             float z = corners[i][1] * halfSize;
+            // X(angle) first, then Y(-90), because that is the order vanilla multiplies the
+            // pose in: `mulPose(Y, -90)` then `mulPose(X, angle)` composes as Y*X*v, not
+            // X*Y*v. The order decides the arc's plane - with X applied last the radius term
+            // stays on z and the sun travels north to south, which is what was drawn;
+            // applying Y last puts it on x, which is east to west.
+            float x1 = x;
+            float y1 = y * cosX - z * sinX;
+            float z1 = y * sinX + z * cosX;
             // Y(-90): x' = x cos + z sin, z' = -x sin + z cos
-            float rx = x * cosY + z * sinY;
-            float rz = -x * sinY + z * cosY;
-            // X(angle * 360), with the sign that puts the body in front of the camera.
-            // In vanilla's convention the camera looks down -z; rotated the other way the
-            // disc spends most of its arc behind the camera, which draws nothing at all and
-            // looks exactly like a sky layer that never ran.
-            float ry = y * cosX + rz * sinX;
-            float rz2 = -y * sinX + rz * cosX;
+            float rx = x1 * cosY + z1 * sinY;
+            float ry = y1;
+            float rz2 = -x1 * sinY + z1 * cosY;
             int at = offset + i * pitch;
             put(vertices, at, m, rx, ry, rz2);
             putFloat(vertices, at + 12, uv[i][0]);
