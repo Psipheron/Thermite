@@ -222,7 +222,10 @@ final class SkyLayer implements AutoCloseable {
             pass.drawIndexedPrimitives(6, 1, 0, 0, 0);
             if (count == 8) {
                 pass.bindFragmentSamplers(0, moonTexture, sampler);
-                pass.drawIndexedPrimitives(6, 1, 6, 4, 0);
+                // The indices are absolute already (4, 5, 6, 6, 7, 4 for the second quad), so
+                // the draw must not add a vertex offset on top: doing both read past the end
+                // of the buffer and drew whatever was behind it, which is what the spikes were.
+                pass.drawIndexedPrimitives(6, 1, 6, 0, 0);
             }
             drawnFrames++;
         } finally {

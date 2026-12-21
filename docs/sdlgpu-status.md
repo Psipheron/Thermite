@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including forty-three conclusions that were wrong and are
+than re-deriving it — including forty-four conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -1733,6 +1733,23 @@ vanilla draws the sky in a pose that is already camera-relative.
 The lesson is the one this document keeps relearning: a layer that compiles and binds is not a
 layer that draws, and the first frame out of it is the only evidence that counts. The window is
 back to its previous state with the layer off.
+
+**41. The window is driven by the world render, not by the HUD.**
+
+It updated only in one camera mode, and the reason was structural: the frame was produced from a
+HUD element (`HudElementRegistry.addLast(...)`), so the SDL window inherited every condition on
+the HUD - an open screen, F1, and the third-person camera's own HUD differences. A viewer that
+pauses when a menu opens is not a renderer.
+
+The frame now runs from the tail of `LevelRenderer.renderLevel`, which is the one point that
+happens exactly once per frame whatever the HUD is doing. Verified by the same frame the rest of
+this file is verified with: the reference frame is still written, at frame 360, from the new hook.
+
+What that frame showed is the night sky looking up - black, because the sky colour at night is
+nearly black - and no moon, so the sun and moon layer's placement is still open: the quad is
+drawn (the layer binds and the frame is not damaged by it any more) but it is not where the
+camera is looking. The two suspects recorded in claim 40 stand: the pose, and now possibly the
+sprite's alpha.
 
 ## Things we got wrong
 

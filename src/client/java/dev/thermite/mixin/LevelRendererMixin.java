@@ -56,6 +56,22 @@ abstract class LevelRendererMixin {
         FrameState.captureVisible(origins);
     }
 
+    /**
+     * One world frame for the SDL window, at the tail of the world render.
+     *
+     * <p>Once per frame, whatever the HUD is doing: an open screen, F1 and the camera mode all
+     * change whether the HUD draws, and the window must none of them.
+     */
+    @Inject(method = "renderLevel", at = @At("RETURN"))
+    private void thermite$presentWindow(GraphicsResourceAllocator allocator,
+                                        DeltaTracker tracker, boolean renderBlockOutline,
+                                        Camera camera, Matrix4f first, Matrix4f second,
+                                        Matrix4f third, GpuBufferSlice fogBuffer,
+                                        Vector4f fogColour, boolean shouldRenderSky,
+                                        CallbackInfo ci) {
+        dev.thermite.WholeViewWindow.onWorldFrame();
+    }
+
     @Inject(method = "renderLevel", at = @At("HEAD"))
     private void thermite$captureFrame(GraphicsResourceAllocator allocator,
                                        DeltaTracker tracker, boolean renderBlockOutline,

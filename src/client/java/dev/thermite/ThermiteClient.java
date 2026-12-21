@@ -138,9 +138,6 @@ public class ThermiteClient implements ClientModInitializer {
         // GL context to put Metal's pixels on screen.
         if (WholeViewWindow.enabled()) {
             WholeViewWindow renderer = WholeViewWindow.arm(LOGGER);
-            HudElementRegistry.addLast(
-                    Identifier.fromNamespaceAndPath(MOD_ID, "sdl_window_world"),
-                    (graphics, tickCounter) -> renderer.renderHud());
             ClientTickEvents.END_CLIENT_TICK.register(client -> renderer.onClientTick());
         } else {
             LOGGER.debug("Thermite: SDL window view disabled (pass -D{}=true to run it)",

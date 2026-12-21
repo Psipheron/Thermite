@@ -73,7 +73,7 @@ import static dev.thermite.sdl.SdlNative.*;
  * to run anywhere but the disposable save named by
  * {@code -Dthermite.testWorld}.
  */
-final class WholeViewWindow {
+public final class WholeViewWindow {
 
     static final String ENABLE_PROPERTY = "thermite.wholeViewWindow";
 
@@ -248,15 +248,35 @@ final class WholeViewWindow {
         return Boolean.parseBoolean(System.getProperty(ENABLE_PROPERTY, "false"));
     }
 
+    /** The armed renderer, so the world-render hook can find it. */
+    private static volatile WholeViewWindow current;
+
+    /**
+     * One world frame, called from the tail of {@code LevelRenderer.renderLevel}.
+     *
+     * <p>The window used to be driven from a HUD element, which meant it inherited every
+     * condition on the HUD: an open screen, F1, and - visibly - the camera mode, so the window
+     * only updated in one of the three views. The end of the world render is the one point that
+     * runs exactly once per frame whatever the HUD is doing.
+     */
+    public static void onWorldFrame() {
+        WholeViewWindow renderer = current;
+        if (renderer != null) {
+            renderer.renderHud();
+        }
+    }
+
     static WholeViewWindow arm(Logger log) {
         log.info("Thermite: SDL window view armed — {}x{} points SDL-owned window, {} px magenta "
                         + "marker in the corner, reference frame at {} (or later, while a "
                         + "texture is still loading), dual window {}", WIDTH, HEIGHT, MARKER,
                 REFERENCE_FRAME, DUAL_WINDOW ? "on" : "off");
-        return new WholeViewWindow(log);
+        WholeViewWindow renderer = new WholeViewWindow(log);
+        current = renderer;
+        return renderer;
     }
 
-    /** One HUD frame: build this frame's scene and present it in the SDL window. */
+    /** One world frame: build this frame's scene and present it in the SDL window. */
     void renderHud() {
         if (finished) {
             return;
@@ -386,6 +406,9 @@ final class WholeViewWindow {
             // at the player and left to drift is somewhere else by the time a frame is
             // measured, which is exactly how "the particles are drawn" and "the particles are
             // on screen" came apart. This puts them where the camera is looking.
+            // Look up: the sun and the moon are in the sky, and a diagnostic frame taken
+            // staring at a cave wall says nothing about either.
+            player.setXRot(-70.0f);
             var at = player.getEyePosition().add(player.getLookAngle().scale(3.0));
             for (int i = 0; i < 8; i++) {
                 minecraft.level.addParticle(net.minecraft.core.particles.ParticleTypes.FLAME,
