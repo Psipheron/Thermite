@@ -173,6 +173,18 @@ final class SkyLayer implements AutoCloseable {
             return null;
         }
         try (InputStream in = resource.get().open(); NativeImage image = NativeImage.read(in)) {
+            // What was read, on disk, so it can be compared with the client jar's own copy
+            // rather than inferred from a picture of it.
+            try {
+                java.nio.file.Path copy = net.minecraft.client.Minecraft.getInstance().gameDirectory.toPath()
+                        .resolve("thermite-celestial-" + path.substring(path.lastIndexOf('/') + 1))
+                        .toAbsolutePath();
+                image.writeToFile(copy.toFile());
+                log.info("Thermite: sky sprite {} read at {}x{} ({} kinds of pixel), written to {}",
+                        path, image.getWidth(), image.getHeight(), image.format(), copy);
+            } catch (Throwable t) {
+                log.warn("Thermite: sky sprite dump failed ({})", String.valueOf(t));
+            }
             try (var arena = java.lang.foreign.Arena.ofConfined()) {
                 SdlGpuTexture texture = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
                         SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER,
