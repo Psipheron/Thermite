@@ -141,10 +141,26 @@ public final class ParticleCapture {
         }
     }
 
-    /** The model-view the particles are about to be drawn with, so the bake matches vanilla. */
-    static float[] modelView() {
+    /**
+     * The camera's rotation at the moment the quads were built, as a 4x4 matrix.
+     *
+     * <p>Not the pass's model-view: during the particle pass that is the pass's own identity,
+     * which says nothing about where the camera was pointing. The captured quads are written
+     * in the camera frame of the moment they were built, so the draw has to undo exactly that
+     * rotation and apply the current one - otherwise the particles behave as if they were
+     * painted on the window and rotate twice as far as the world.
+     */
+    static float[] harvestRotation() {
         float[] matrix = new float[16];
-        RenderSystem.getModelViewMatrix().get(matrix);
+        try {
+            var camera = net.minecraft.client.Minecraft.getInstance().gameRenderer
+                    .getMainCamera();
+            var rotation = camera.rotation();
+            var m = new org.joml.Matrix4f().rotation(rotation);
+            m.get(matrix);
+        } catch (Throwable t) {
+            return null;
+        }
         return matrix;
     }
 }

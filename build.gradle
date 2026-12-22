@@ -93,6 +93,11 @@ loom {
 			if (project.hasProperty('thermiteParticleLight')) {
 				property 'thermite.particleLight', 'true'
 			}
+			// Probe: spawn one particle three blocks east of the eye and log where the capture
+			// puts it: -PthermiteParticleProbe
+			if (project.hasProperty('thermiteParticleProbe')) {
+				property 'thermite.particleProbe', 'true'
+			}
 			// Scaffold: draw particles from an opaque white texture with every vertex pointed
 			// at its middle. Quads appear = the geometry is fine and UV0 or the atlas is not.
 			if (project.hasProperty('thermiteParticleSolid')) {

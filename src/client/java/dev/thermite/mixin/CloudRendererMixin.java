@@ -32,6 +32,7 @@ public class CloudRendererMixin {
     @Inject(method = "render", at = @At("HEAD"))
     private void thermite$reportClouds(CallbackInfo ci) {
         try {
+            dev.thermite.CloudCapture.begin();
             String key = "quads " + (quadCount / 500);
             if (REPORTED.add(key)) {
                 org.slf4j.LoggerFactory.getLogger("thermite").info(
@@ -40,5 +41,25 @@ public class CloudRendererMixin {
         } catch (Throwable ignored) {
             // The capture must never break the frame it is observing.
         }
+    }
+
+    @Inject(method = "render", at = @At("RETURN"))
+    private void thermite$endClouds(CallbackInfo ci) {
+        dev.thermite.CloudCapture.end();
+    }
+
+    /**
+     * The cells, as the mesh builder leaves them.
+     *
+     * <p>{@code buildMesh} fills a {@link java.nio.ByteBuffer} with three ints per quad and the
+     * renderer then copies that straight into a GPU buffer, so this is the only moment the data
+     * exists somewhere readable.
+     */
+    @Inject(method = "buildMesh", at = @At("RETURN"))
+    private void thermite$captureCells(
+            @org.spongepowered.asm.mixin.injection.Coerce Object position,
+                                       java.nio.ByteBuffer buffer, int originX, int originZ,
+                                       boolean maybe, int something, CallbackInfo ci) {
+        dev.thermite.CloudCapture.cells(buffer, quadCount);
     }
 }

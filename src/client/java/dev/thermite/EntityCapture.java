@@ -267,7 +267,7 @@ public final class EntityCapture {
         // not necessarily the frame the window draws: the quads then land in the right shape
         // and the wrong place. world = inverse(harvest) * p, view = frame * world.
         PENDING.add(new Batch(vertices, vertexCount, null, false, vertexCount / 4 * 6,
-                ParticleCapture.modelView(), name, atlas, ParticleCapture.LAYOUT, Kind.PARTICLE,
+                ParticleCapture.harvestRotation(), name, atlas, ParticleCapture.LAYOUT, Kind.PARTICLE,
                 System.nanoTime()));
     }
 

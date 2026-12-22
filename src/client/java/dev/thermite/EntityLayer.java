@@ -423,7 +423,7 @@ final class EntityLayer implements AutoCloseable {
             // alone leaves the quads correctly shaped in the wrong place - which is the
             // difference between them being visible at 8 degrees of pitch and at 23.
             float[] matrix = batch.kind() == EntityCapture.Kind.PARTICLE
-                    ? PARTICLE_TO_VIEW
+                    ? particleMatrix(batch, frame)
                     : batch.modelView() != null ? batch.modelView() : frame.view();
             bake(vertexData, vertexOffset, batch.vertexCount(), matrix, batch.layout());
             if (batch.kind() == EntityCapture.Kind.PARTICLE && FORCE_PARTICLE_LIGHT) {
@@ -590,7 +590,7 @@ final class EntityLayer implements AutoCloseable {
      * correction, and culling is off for particles, so the mirror costs no faces.
      */
     private static final float[] PARTICLE_TO_VIEW = {
-            1f, 0f, 0f, 0f,
+            -1f, 0f, 0f, 0f,
             0f, 1f, 0f, 0f,
             0f, 0f, -1f, 0f,
             0f, 0f, 0f, 1f};
@@ -712,17 +712,27 @@ final class EntityLayer implements AutoCloseable {
         if (harvest == null) {
             return WholeViewScene.IDENTITY;
         }
-        float[] result = multiply(frame.view(), inverseRigid(harvest));
+        // The quads are written in the camera frame of the moment they were built, so the
+        // draw undoes that rotation and applies the camera's current one. Without it they
+        // behave like a decal on the window and turn twice as far as the world.
+        float[] current = new float[16];
+        try {
+            var camera = net.minecraft.client.Minecraft.getInstance().gameRenderer
+                    .getMainCamera();
+            new org.joml.Matrix4f().rotation(camera.rotation()).get(current);
+        } catch (Throwable t) {
+            return PARTICLE_TO_VIEW;
+        }
+        float[] result = multiply(multiply(current, inverseRigid(harvest)), PARTICLE_TO_VIEW);
         if (PACKED_LOGGED.add("harvest")) {
-            // How far the harvest frame is from the draw frame. All zeros off the identity
-            // means the two passes agree and this matrix cannot be the misplacement.
+            // How far the harvest rotation is from the draw rotation. Close to the identity
+            // means the two agree and this matrix cannot be what misplaces them.
             StringBuilder text = new StringBuilder();
-            float[] view = frame.view();
             for (int i = 0; i < 16; i++) {
-                text.append(String.format("%.4f ", result[i] - (i % 5 == 0 ? 1f : 0f)));
+                text.append(String.format("%.3f ", result[i] - (i % 5 == 0 ? 1f : 0f)));
             }
-            org.slf4j.LoggerFactory.getLogger("thermite").info("Thermite: particle harvest vs draw — {} (harvest {})",
-                    text.toString().trim(), java.util.Arrays.toString(harvest));
+            org.slf4j.LoggerFactory.getLogger("thermite").info(
+                    "Thermite: particle rotation delta — {}", text.toString().trim());
         }
         return result;
     }

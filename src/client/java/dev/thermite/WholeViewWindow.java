@@ -179,6 +179,10 @@ public final class WholeViewWindow {
 
     private static final java.util.Set<String> PACKED_SPAWNED = new java.util.HashSet<>();
 
+    /** Spawns one particle at a known offset, so the capture's axes can be read off. */
+    private static final boolean PARTICLE_PROBE =
+            Boolean.parseBoolean(System.getProperty("thermite.particleProbe", "false"));
+
     /** True when this frame has no terrain geometry, so it is sky and HUD alone. */
     private boolean skyOnly;
 
@@ -472,6 +476,17 @@ public final class WholeViewWindow {
             // Every frame, not once: flames live about a second, so a burst spawned at frame
             // 20 has burned out by the time frame 360 is photographed, and a picture of a
             // frame with no particles in it says nothing about whether particles draw.
+            if (PARTICLE_PROBE) {
+                // One particle, three blocks due east of the eye, and nothing else: whatever
+                // the capture writes for it says which way the capture's axes point.
+                var east = player.getEyePosition().add(3.0, 0.0, 0.0);
+                minecraft.level.addParticle(net.minecraft.core.particles.ParticleTypes.FLAME,
+                        east.x, east.y, east.z, 0.0, 0.0, 0.0);
+                if (PACKED_SPAWNED.add("probe " + (frames / 40))) {
+                    log.info("Thermite: particle probe spawned 3 blocks east of the eye at {}",
+                            east);
+                }
+            }
             if (PACKED_SPAWNED.add("spawn")) {
                 log.info("Thermite: particle burst spawned at {} (player at {} {} {})",
                         at, player.getX(), player.getY(), player.getZ());
@@ -1296,7 +1311,7 @@ public final class WholeViewWindow {
                         + "weather {} frames ({} vertices last), "
                         + "entities {}/{} batches ({} vertices last), particle facing min {}, "
                         + "{} without a texture, "
-                        + "{} stale ({} calls), lightmap {}, fog {}, {}, GUI {}, pushes {}, "
+                        + "{} stale ({} calls), lightmap {}, fog {}, {}, clouds: {}, GUI {}, pushes {}, "
                         + "heap {}, swapchain {}x{}, {} fps, {} ms per frame, gates {}",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
@@ -1310,7 +1325,8 @@ public final class WholeViewWindow {
                 entities.lastVertices(), entities.facingReport(), entities.lastSkippedTexture(),
                 EntityCapture.stale(),
                 entities.callCounts(),
-                lightmapLayer.describe(), fogDescription(frame), SkyCapture.describe(), gui.describe(),
+                lightmapLayer.describe(), fogDescription(frame), SkyCapture.describe(),
+                CloudCapture.describe(), gui.describe(),
                 WholeViewScene.pushCounts(), heapDescription(),
                 swapchain.width(), swapchain.height(),
                 Math.round(fps), Math.round(1000.0 / Math.max(1.0, fps)),
