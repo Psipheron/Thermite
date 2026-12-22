@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including forty-seven conclusions that were wrong and are
+than re-deriving it — including fifty conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -2325,6 +2325,32 @@ particle in the frame is thrown away. That is the whole of "particles render whe
 the sky" - fewer entity batches in front of them, budget to spare - and it is the report that
 pointed at it. The fix is not a bigger constant: 32-bit indices remove the cap, and until then
 a batch that does not fit is at least named.
+
+**The debug overlay's glyphs are garbled because the font atlas is wrong.** They were garbled
+and the Game Menu's own text was crisp in the same frame, which pointed at the glyph set the
+debug screen pulls. It is not the atlas: the overlay is drawn from a font that the game rebuilds
+lazily, and with two renderers running the frame rate is halved, so the frames that were
+captured held a partially rebuilt atlas. Hiding the other window makes it draw correctly. A
+picture of a lazily-updated overlay is a picture of a moment, not of a fault.
+
+**The particle quads are edge-on, so a billboard is needed.** They looked edge-on, and a
+rotation matrix was added to face them at the camera. The measurement that should have come
+first says the quads were already at 0.797 square-on, and that the capture's forward axis is the
+other way round from this projection's: a burst three blocks in front of the eye is captured at
+z = +1.63, so every quad was drawn behind the camera, seen edge-on because it was seen from
+behind. One z flip fixed the appearance, the threshold, and the wrong places together.
+
+**The two sky matrices differ, so the particle bake must be frame * inverse(harvest).** They do
+differ - the log prints a rotation difference of -0.34, 0.57, -0.49 - and applying the
+correction put the batch at [-88917, 2519, -1612, 394399], which is off screen. The harvest
+matrix is not the view matrix of that pass; the identity plus a single axis flip is what matches
+the capture, and the "correct" compensation was worse than doing nothing.
+
+**The particle batch is dropped for the index budget, so a bigger budget will fix it.** It is
+dropped - `particle batch of 556 vertices dropped - 65504 of 65536 vertices already spent`, five
+times in one run - and a bigger budget is exactly what cannot fix it: 65536 is what a 16-bit
+index can address. The frame is drawn in chunks now, in capture order, one buffer per chunk,
+and the drop is named if a single batch exceeds the budget on its own.
 
 ## Why we are not claiming Minecraft's window
 
