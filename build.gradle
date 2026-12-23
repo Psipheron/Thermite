@@ -98,6 +98,10 @@ loom {
 			if (project.hasProperty('thermiteParticleProbe')) {
 				property 'thermite.particleProbe', 'true'
 			}
+			// Scaffold: draw the particle batch with the entity program instead of core/particle.
+			if (project.hasProperty('thermiteParticleEntity')) {
+				property 'thermite.particleEntityProgram', 'true'
+			}
 			// Scaffold: draw particles from an opaque white texture with every vertex pointed
 			// at its middle. Quads appear = the geometry is fine and UV0 or the atlas is not.
 			if (project.hasProperty('thermiteParticleSolid')) {

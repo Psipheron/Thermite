@@ -436,16 +436,7 @@ final class EntityLayer implements AutoCloseable {
             float[] matrix = batch.kind() == EntityCapture.Kind.PARTICLE
                     ? particleMatrix(batch, frame)
                     : batch.modelView() != null ? batch.modelView() : frame.view();
-            if (batch.kind() == EntityCapture.Kind.PARTICLE) {
-                // About each quad's own centre: a billboard turns the quad where it stands.
-                // Applying the matrix to the positions as well swings the whole batch out of
-                // the frustum, and a pitch threshold ("only visible above 37 degrees") is what
-                // that looks like from the outside.
-                bakeBillboard(vertexData, vertexOffset, batch.vertexCount(),
-                        particlePositions(frame), matrix, batch.layout());
-            } else {
-                bake(vertexData, vertexOffset, batch.vertexCount(), matrix, batch.layout());
-            }
+            bake(vertexData, vertexOffset, batch.vertexCount(), matrix, batch.layout());
             if (batch.kind() == EntityCapture.Kind.PARTICLE && FORCE_PARTICLE_LIGHT) {
                 forceFullLight(vertexData, vertexOffset, batch);
             }
@@ -750,11 +741,6 @@ final class EntityLayer implements AutoCloseable {
         float[] current = new float[16];
         try {
             var camera = Minecraft.getInstance().gameRenderer.getMainCamera();
-            // Transpose of the camera rotation: the best of the transforms measured here. A
-            // quad facing +Z in its capture frame needs -R^T * (0,0,1) to face the camera, and
-            // this scores 0.644-0.650 against 0.006 for the identity and 0.025 for the rotation
-            // itself. A -90 degree X rotation on top of it scores 0.202-0.462, so it is not the
-            // missing piece.
             new org.joml.Matrix4f().rotation(camera.rotation().conjugate()).get(current);
         } catch (Throwable t) {
             return WholeViewScene.IDENTITY;
@@ -1039,62 +1025,6 @@ final class EntityLayer implements AutoCloseable {
      * transforms them with the pose stack — which is also why the light directions are
      * constants rather than something that rotates with the camera.
      */
-    /**
-     * The matrix for where a particle quad's centre goes, as distinct from how it is turned.
-     *
-     * <p>The two are not the same matrix: a pitch threshold of 37 degrees says the centres need a
-     * rotation to reach view space, and a facing of 0.65 says the quads need a different one to
-     * face the camera. One matrix for both is what every previous attempt did.
-     */
-    private static float[] particlePositions(FrameState.Frame frame) {
-        try {
-            var camera = Minecraft.getInstance().gameRenderer.getMainCamera();
-            float[] matrix = new float[16];
-            new org.joml.Matrix4f().rotation(camera.rotation()).get(matrix);
-            return matrix;
-        } catch (Throwable t) {
-            return WholeViewScene.IDENTITY;
-        }
-    }
-
-    /**
-     * Turns each quad about its own centre, and moves that centre by {@code position}.
-     *
-     * <p>Four vertices per quad, so the centre is their mean and the rotation is applied to
-     * {@code p - centre}. This is what a billboard is: the quad turns to face the camera without
-     * travelling anywhere.
-     */
-    private static void bakeBillboard(byte[] vertices, int offset, int count, float[] position,
-                                      float[] orientation, SdlGpuVertexFormat.Layout layout) {
-        int pitch = layout.pitch();
-        java.nio.FloatBuffer floats = ByteBuffer.wrap(vertices, offset, count * pitch)
-                .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
-        int stride = pitch / Float.BYTES;
-        for (int quad = 0; quad + 4 <= count; quad += 4) {
-            float cx = 0f, cy = 0f, cz = 0f;
-            for (int v = 0; v < 4; v++) {
-                int base = (quad + v) * stride;
-                cx += floats.get(base) * 0.25f;
-                cy += floats.get(base + 1) * 0.25f;
-                cz += floats.get(base + 2) * 0.25f;
-            }
-            float px = position[0] * cx + position[4] * cy + position[8] * cz + position[12];
-            float py = position[1] * cx + position[5] * cy + position[9] * cz + position[13];
-            float pz = position[2] * cx + position[6] * cy + position[10] * cz + position[14];
-            for (int v = 0; v < 4; v++) {
-                int base = (quad + v) * stride;
-                float x = floats.get(base) - cx;
-                float y = floats.get(base + 1) - cy;
-                float z = floats.get(base + 2) - cz;
-                floats.put(base, orientation[0] * x + orientation[4] * y + orientation[8] * z + px);
-                floats.put(base + 1, orientation[1] * x + orientation[5] * y
-                        + orientation[9] * z + py);
-                floats.put(base + 2, orientation[2] * x + orientation[6] * y
-                        + orientation[10] * z + pz);
-            }
-        }
-    }
-
     private static void bake(byte[] vertices, int offset, int count, float[] m,
                              SdlGpuVertexFormat.Layout layout) {
         int pitch = layout.pitch();
