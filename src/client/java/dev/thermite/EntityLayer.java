@@ -310,6 +310,18 @@ final class EntityLayer implements AutoCloseable {
         return text;
     }
 
+    /** The distinct atlases this frame's particle batches sample. */
+    private List<Identifier> particleTextures() {
+        java.util.LinkedHashMap<Identifier, Boolean> found = new java.util.LinkedHashMap<>();
+        for (EntityCapture.Batch batch : frameBatches) {
+            if (batch.kind() == EntityCapture.Kind.PARTICLE && batch.texture() != null
+                    && batch.vertexCount() > 0) {
+                found.put(batch.texture(), Boolean.TRUE);
+            }
+        }
+        return new ArrayList<>(found.keySet());
+    }
+
     /** The batches that are not particles. */
     private static List<EntityCapture.Batch> withoutParticles(List<EntityCapture.Batch> all) {
         List<EntityCapture.Batch> rest = new ArrayList<>(all.size());
@@ -323,12 +335,15 @@ final class EntityLayer implements AutoCloseable {
 
     /** Draws only the particle batches, baked with {@code matrix}, into one half of the viewport. */
     private void drawParticlesWith(SdlGpuRenderPass pass, FrameState.Frame frame,
-                                   BlockAtlas.Snapshot atlas, float[] matrix, int half)
-            throws Throwable {
+                                   BlockAtlas.Snapshot atlas, float[] matrix, int half,
+                                   Identifier onlyTexture) throws Throwable {
         List<EntityCapture.Batch> particles = new ArrayList<>();
         int vertexBytes = 0;
         for (EntityCapture.Batch batch : frameBatches) {
             if (batch.kind() != EntityCapture.Kind.PARTICLE || batch.vertexCount() <= 0) {
+                continue;
+            }
+            if (onlyTexture != null && !onlyTexture.equals(batch.texture())) {
                 continue;
             }
             particles.add(batch);
@@ -372,8 +387,9 @@ final class EntityLayer implements AutoCloseable {
             } else {
                 pass.setViewport(half == 0 ? width * 0.5f : 0f, 0f, width * 0.5f, height, 0f, 1f);
             }
-            SdlGpuTexture texture = texture(
-                    Identifier.withDefaultNamespace("textures/atlas/particles.png"));
+            Identifier wanted = onlyTexture != null ? onlyTexture
+                    : Identifier.withDefaultNamespace("textures/atlas/particles.png");
+            SdlGpuTexture texture = texture(wanted);
             if (texture != null) {
                 pass.bindFragmentSamplers(0, texture, sampler);
             }
@@ -422,7 +438,20 @@ final class EntityLayer implements AutoCloseable {
         // vertex count. The side-by-side comparison showed those quads drawing correctly - the
         // same texture, pipeline and uniforms - while the shared packed path drew none of them,
         // so the fault is in the packing (the per-batch index base), not in the transform.
-        drawParticlesWith(pass, frame, atlas, particleTranspose(frame), -1);
+        // One draw per atlas: the particle layers do not share a texture. Flames sample
+        // `particles.png`; block-break and dust sample `blocks.png` at block coordinates, and a
+        // pass that binds one atlas for all of them paints those quads from the wrong image,
+        // which is why broken dirt came out grey.
+        for (Identifier particleAtlas : particleTextures()) {
+            // Per layer, because the layers are not in the same frame. The flame layer's first
+            // vertex sits around z = +2.5 - a point in front of the eye - and the block layer's
+            // sits at z = -0.065, on the camera plane itself. Rotating the second one swings it
+            // across the camera, which is the wrong-side shift that shows on broken dirt and not
+            // on flames.
+            float[] matrix = particleAtlas.getPath().contains("blocks")
+                    ? WholeViewScene.IDENTITY : particleTranspose(frame);
+            drawParticlesWith(pass, frame, atlas, matrix, -1, particleAtlas);
+        }
         batches = withoutParticles(batches);
         if (batches.isEmpty()) {
             lastBatches = 0;
@@ -432,8 +461,8 @@ final class EntityLayer implements AutoCloseable {
             // The experiment that should have come first: the same particle quads drawn twice in
             // one frame, identity on the left and the transposed rotation on the right. One image
             // says which transform agrees with the world, with no second run.
-            drawParticlesWith(pass, frame, atlas, WholeViewScene.IDENTITY, 0);
-            drawParticlesWith(pass, frame, atlas, particleTranspose(frame), 1);
+            drawParticlesWith(pass, frame, atlas, WholeViewScene.IDENTITY, 0, null);
+            drawParticlesWith(pass, frame, atlas, particleTranspose(frame), 1, null);
             return;
         }
         // One frame is not one buffer. A 16-bit index addresses 65536 vertices, and a frame

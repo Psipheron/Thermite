@@ -158,6 +158,14 @@ public final class ParticleCapture {
             var rotation = camera.rotation();
             var m = new org.joml.Matrix4f().rotation(rotation);
             m.get(matrix);
+            // The camera's position rides in the translation slot: the rotation is what a
+            // billboard needs, and the position is what says whether two layers were harvested
+            // from the same place. Flames and block-break dust are both captured by this hook and
+            // behave differently, so the difference has to be measured per layer.
+            var at = camera.position();
+            matrix[12] = (float) at.x;
+            matrix[13] = (float) at.y;
+            matrix[14] = (float) at.z;
         } catch (Throwable t) {
             return null;
         }
