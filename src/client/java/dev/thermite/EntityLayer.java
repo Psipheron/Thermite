@@ -456,26 +456,13 @@ final class EntityLayer implements AutoCloseable {
         if (batches.isEmpty()) {
             return;
         }
-        // Particles are drawn in a pass of their own, with indices generated from their own
-        // vertex count. The side-by-side comparison showed those quads drawing correctly - the
-        // same texture, pipeline and uniforms - while the shared packed path drew none of them,
-        // so the fault is in the packing (the per-batch index base), not in the transform.
-        // One draw per atlas: the particle layers do not share a texture. Flames sample
-        // `particles.png`; block-break and dust sample `blocks.png` at block coordinates, and a
-        // pass that binds one atlas for all of them paints those quads from the wrong image,
-        // which is why broken dirt came out grey.
-        for (Identifier particleAtlas : particleTextures()) {
-            // Per layer, because the layers are not in the same frame. The flame layer's first
-            // vertex sits around z = +2.5 - a point in front of the eye - and the block layer's
-            // sits at z = -0.065, on the camera plane itself. Rotating the second one swings it
-            // across the camera, which is the wrong-side shift that shows on broken dirt and not
-            // on flames.
-            float[] matrix = particleAtlas.getPath().contains("blocks")
-                    ? WholeViewScene.IDENTITY : particleTranspose(frame);
-            drawParticlesWith(pass, frame, atlas, matrix, -1, particleAtlas);
-        }
         batches = withoutParticles(batches);
         if (batches.isEmpty()) {
+            for (Identifier particleAtlas : particleTextures()) {
+                float[] onlyMatrix = particleAtlas.getPath().contains("blocks")
+                        ? WholeViewScene.IDENTITY : particleTranspose(frame);
+                drawParticlesWith(pass, frame, atlas, onlyMatrix, -1, particleAtlas);
+            }
             lastBatches = 0;
             return;
         }
@@ -677,6 +664,28 @@ final class EntityLayer implements AutoCloseable {
         }
         totalVertices += vertices;
         }   // one chunk per iteration
+        // Particles last, in the order vanilla draws them: terrain, entities, then particles.
+        // Drawing them before the entities is why a particle never hid a cow and always covered
+        // the ground.
+        // Particles are drawn in a pass of their own, with indices generated from their own
+        // vertex count. The side-by-side comparison showed those quads drawing correctly - the
+        // same texture, pipeline and uniforms - while the shared packed path drew none of them,
+        // so the fault is in the packing (the per-batch index base), not in the transform.
+        // One draw per atlas: the particle layers do not share a texture. Flames sample
+        // `particles.png`; block-break and dust sample `blocks.png` at block coordinates, and a
+        // pass that binds one atlas for all of them paints those quads from the wrong image,
+        // which is why broken dirt came out grey.
+        for (Identifier particleAtlas : particleTextures()) {
+            // Per layer, because the layers are not in the same frame. The flame layer's first
+            // vertex sits around z = +2.5 - a point in front of the eye - and the block layer's
+            // sits at z = -0.065, on the camera plane itself. Rotating the second one swings it
+            // across the camera, which is the wrong-side shift that shows on broken dirt and not
+            // on flames.
+            float[] matrix = particleAtlas.getPath().contains("blocks")
+                    ? WholeViewScene.IDENTITY : particleTranspose(frame);
+            drawParticlesWith(pass, frame, atlas, matrix, -1, particleAtlas);
+        }
+
         lastBatches = drawn;
         lastSkippedTexture = noTexture;
         lastVertices = totalVertices;
