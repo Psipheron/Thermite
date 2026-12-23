@@ -9,10 +9,12 @@ for what is in there and how to reuse it.
 
 ## Status
 
-**v9 SDL_GPU scaffolding.** The renderer plan is the SDL_GPU build below. What
-is wired is enough of the FFM surface to render an indexed, depth-tested,
-textured, rotating cube on macOS via JDK 25's final `java.lang.foreign`, and to
-prove that path works *inside* the running game.
+**v9 SDL_GPU — a whole Minecraft frame through Metal, in a window SDL owns.**
+The renderer plan is the SDL_GPU build below. What is wired is enough of the FFM
+surface to render an indexed, depth-tested, textured, rotating cube on macOS via
+JDK 25's final `java.lang.foreign`, to prove that path works *inside* the running
+game, and now to draw a complete frame — terrain, sky, sun and moon, weather,
+entities, particles, clouds, HUD — from the game's own data, without GL.
 
 What works today:
 
@@ -70,32 +72,52 @@ What works today:
   offscreen with Metal, downloads the pixels, and composites them into
   Minecraft's own GL frame as a GUI overlay, then verifies the result by
   grabbing the game's framebuffer and checking the overlay's rectangle.
-- `./gradlew runClient -PthermiteWholeViewWindow` — opt-in, needs the disposable
-  save: draws the whole world — every visible section, all three vanilla layers,
-  sky and fog — into a window SDL creates and claims, and presents it through that
-  window's swapchain. 51 fps at a still view, 20 ms per frame. Verified by
-  rendering the identical scene offscreen and measuring a magenta corner marker,
-  and by writing the game's own frame beside it.
+- `./gradlew runClient -PthermiteWholeViewWindow` — opt-in, needs the world named
+  by `-PthermiteTestWorld`: draws a whole frame — every visible section in all
+  three vanilla layers, the sky fill and graded disc, the sun and moon, the
+  weather, entities and block entities, particles, the clouds, and the game's HUD
+  and screens — into a window SDL creates and claims, and presents it through that
+  window's swapchain. Verified by rendering the identical scene offscreen and
+  measuring a magenta corner marker, and by writing the game's own frame beside it
+  (`run/thermite-sdl-window-frame.png` and `run/thermite-gl-frame.png`) so the two
+  can be compared.
+  - `-PthermiteClouds` — the clouds, decoded from the cells and `CloudInfo` block
+    the game's own `CloudRenderer` builds (`CloudLayer`, `CloudCapture`), drawn
+    after the terrain and before the weather, with vanilla's `TRANSLUCENT` blend.
+    `-PthermiteCloudsMagenta` draws them magenta at full alpha, which is how "the
+    pass draws at all" was told apart from "a white cloud on a blue sky is hard to
+    see in a downscaled frame".
+  - `-PthermiteSkyLayer` — the sun and moon, drawn after the clouds with the depth
+    test on so a cloud does not paint them out and a hill still hides them.
+  - `-PthermiteDebugLayers`, `-PthermiteLookUp`, `-PthermiteOpenInventory`,
+    `-PthermiteReferenceFrame=N`, `-PthermiteEntityBudget=N`,
+    `-PthermiteParticleSolid`, `-PthermiteParticleNoDepth` — the diagnostic
+    switches the frame checks use.
 
-The whole world now also renders into a window SDL owns and presents it there —
-claims 17 to 19 in the status doc — but the game still runs its own GL path in
-its own window, and the SDL window is a viewer: no HUD, clouds, sun, entities or
-input. Two windows, one world drawn twice.
+The game still runs its own GL path in its own window: two windows, one world
+drawn twice.
 
-What does not work yet: **replacing the game's rendering.** The composite above
-is a diagnostic overlay, and the SDL window is a second view; the game keeps
-drawing its own world with OpenGL, HUD and all, in its own window. Vanilla's own shaders do
-now compile through the pipeline (`runVanillaShaderCensus`), three of them draw
-standalone (`runVanillaProgram`, `runVanillaTexturedProgram`,
-`runVanillaBlockMesh`), and in-game a real chunk-section mesh is drawn with
-`core/terrain` using the game's own block atlas — quad expansion, atlas upload and
-all four `terrain` uniform blocks included. What is missing is the game's camera
-and render-type state, and the frame structure: this draws one section with fitted
-matrices, not a world. Claiming Minecraft's
-window directly is deliberately still not done: it would attach a
-`CAMetalLayer` to the view Minecraft draws into with an `NSOpenGLContext`,
-which would likely break the game's rendering for the rest of the session. The
-composite sidesteps that entirely.
+What does not work yet: **replacing the game's rendering.** The renderer draws a
+frame of its own, but the game keeps drawing with OpenGL, in its own window, and
+nothing routes its draws into the SDL pass yet. Two things stand between the
+window and being *the* renderer:
+
+- *Hands.* The arm arrives as a batch inside the window `renderHandsWithItems`
+  opens, with its vertices in camera space and a pose that puts them behind the
+  near plane (the z is flipped to compensate). The held item's geometry does not
+  arrive at all: in 1.21.11 it is submitted to a `SubmitNodeCollection` and drawn
+  later by `ItemFeatureRenderer`, outside that window. Neither has been seen
+  correctly in a captured frame yet — the frames captured so far happened to have
+  a screen open, and vanilla draws no hand behind one. Both are traced in
+  `docs/next-hitboxes-and-clouds.md`; the fix is a hook on that executor, keyed on
+  the submit's `ItemDisplayContext`.
+- *Hitboxes.* Their geometry arrives through a render type the window does not
+  yet expand.
+
+Claiming Minecraft's window directly is deliberately still not done: it would
+attach a `CAMetalLayer` to the view Minecraft draws into with an
+`NSOpenGLContext`, which would likely break the game's rendering for the rest of
+the session.
 
 The measurement that matters for what comes next: on unified memory the GPU →
 CPU → GPU round trip costs about a third of a millisecond per frame at 1080p,
@@ -103,9 +125,10 @@ because the frames are pipelined. SDL 3.4.14 has no API to hand a Metal texture
 to another API, so there is no cheaper handoff available — and none is needed to
 keep going. The transport is not the bottleneck; the missing renderer is.
 
-See `docs/sdlgpu-status.md` for what is proven and how, the ten conclusions that
-turned out to be wrong, and what is next (the game's camera and per-draw state,
-then whole views, and deciding where SDL_GPU output belongs in a frame).
+See `docs/sdlgpu-status.md` for what is proven and how, the fifty-six conclusions
+that turned out to be wrong (they are worth reading — most were "this must be how
+vanilla does it" guesses that the game's own numbers contradicted), and what is
+next.
 
 ## Plan
 
@@ -178,12 +201,28 @@ SPIRV-Cross and parts of Iris we modify are LGPL).
   `SdlGpuWindowDemo` (opt-in in-game render + pixel readback),
   `SdlGpuCompositeDemo` (opt-in Metal → GL composite with a framebuffer
   check), `MinecraftVertexFormats` (the game's vertex formats → backend
-  layouts, self-checked at startup), `SectionMeshCapture` + the
-  `RenderSection` mixin (reads real section meshes and their origins),
-  `FrameState` + `LevelRenderer` mixin (the camera, view matrix and projection of
-  the last world frame), `BlockAtlas` (the game's block atlas as RGBA bytes) and
-  `SectionDrawTest` (opt-in: draws that mesh with that atlas and the game's own
-  camera, refusing any save other than the disposable `Thermite Test`).
+  layouts, self-checked at startup).
+  - The whole-view path: `WholeViewWindow` (the frame: lightmap, sky, terrain,
+    clouds, sun and moon, weather, entities, hand, GUI, present),
+    `WholeViewRenderer`/`WholeViewScene` (the offscreen version the pixel checks
+    use), `SectionMeshCapture` + `SectionBuffers` + `TerrainPipelines` (real
+    section meshes, their origins and their three layers), `BlockAtlas` (the
+    game's block atlas as RGBA bytes), `FrameState` (the camera, view matrix and
+    projection of the last world frame).
+  - One capture per part of the frame, each a record of the game's own numbers
+    plus the mixin that reads them: `SkyCapture`/`SkyDisc` and
+    `SkyRendererMixin` (the sky colour and its graded disc), `LightmapCapture`
+    and `LightTextureMixin` (the lightmap texture), `FogCapture` and
+    `FogRendererMixin`, `WeatherCapture`/`WeatherLayer`, `EntityCapture`/
+    `EntityLayer` (batches, their render type and pose), `ParticleCapture`/
+    `ParticleQuads`/`ParticleStorage` and the two particle mixins,
+    `CloudCapture`/`CloudLayer` and `CloudRendererMixin` (the cloud cells, the
+    `CloudInfo` block, and the geometry rebuilt from them), `GuiCapture`/
+    `GuiLayer`/`GuiCensus` and `GuiRendererMixin`, `HandCapture`/
+    `ItemInHandRendererMixin` and `RenderTypeCensus`/`RenderTypeMixin` (what a
+    render type is made of, so a batch can be expanded).
+  - `SectionDrawTest` — opt-in: draws one section with the game's atlas and
+    camera, refusing any save other than `-Dthermite.testWorld`.
 - `tools/` — the FFI layout audit (`check-ffi.sh`, `probe.c`, `ffiprobe.py`,
   which also covers SDL_shadercross's structs when it is built) and
   `build-shadercross.sh`, which builds that library into `vendor/`.
@@ -216,9 +255,14 @@ tools/build-shadercross.sh               # build SDL_shadercross (once, vendored
 ./gradlew runClient -PthermiteDemoWindow # opt-in: SDL-owned window + pixel readback
 ./gradlew runClient -PthermiteComposite  # opt-in: composite Metal output into the
                                          # game's GL frame (load a world)
-./gradlew runClient -PthermiteWholeViewWindow \
-    --args='--quickPlaySingleplayer "Thermite Test"'
-                                         # opt-in: the world in a window SDL owns
+./gradlew runClient -PthermiteWholeViewWindow -PthermiteSkyLayer -PthermiteClouds \
+    -PthermiteTestWorld="New World (1)" \
+    --args='--quickPlaySingleplayer "New World (1)"'
+                                         # opt-in: the whole frame in a window SDL
+                                         # owns — terrain, sky, sun and moon,
+                                         # weather, entities, particles, clouds,
+                                         # HUD; writes run/thermite-sdl-window-frame.png
+                                         # and the game's own run/thermite-gl-frame.png
 /usr/bin/python3 tools/window-list.py    # what the window server has on screen
 tools/check-ffi.sh                       # verify struct layouts vs SDL3 headers
 ```
