@@ -169,6 +169,8 @@ public final class WholeViewWindow {
     private dev.thermite.sdl.SdlGpuInput input;
     /** The held keys as the last line reported them, so a line means a change. */
     private String inputHeld = "";
+    /** Whether the window has asked for the keyboard yet; it has to ask, not just be shown. */
+    private boolean raised;
     private SdlGpuSwapchain swapchain;
     private SdlGpuShaderCompiler compiler;
     private SdlGpuShaderCompiler.Compiled[] compiled;
@@ -691,6 +693,7 @@ public final class WholeViewWindow {
             // own window loses focus - "pause on lost focus" is on by default - which shows
             // the pause menu and stops the world.
             input = dev.thermite.sdl.SdlGpuInput.create(window);
+            SdlInputBridge.windowSize(WIDTH, HEIGHT);
             SdlInputBridge.install(input);
             Minecraft.getInstance().options.pauseOnLostFocus = false;
             log.info("Thermite: SDL window view — the game's key polls are answered from this "
@@ -1536,7 +1539,19 @@ public final class WholeViewWindow {
             return;
         }
         try {
+            if (SDL_INPUT && !raised) {
+                // Showing a window does not decide who holds the keyboard: the game's own
+                // window is created and focused afterwards and takes it back. SDL reports no
+                // keys and no pointer motion for a window without focus, so ask once, on the
+                // first frame the window draws, and say whether the ask worked.
+                raised = true;
+                boolean asked = input.raise();
+                input.poll();
+                log.info("Thermite: window input — asked for the keyboard ({}), the window is {}",
+                        asked, input.focused() ? "focused" : "NOT focused yet");
+            }
             input.poll();
+            SdlInputBridge.forwardMouse(Minecraft.getInstance());
             String held = input.describeHeld();
             if (!held.equals(inputHeld)) {
                 log.info("Thermite: window input — {} ({} polls, buttons {}, window {})",

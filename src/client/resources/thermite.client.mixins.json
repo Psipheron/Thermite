@@ -13,6 +13,7 @@
     "ItemFeatureRendererMixin",
     "ItemInHandRendererMixin",
     "LevelRendererMixin",
+    "MouseHandlerAccessor",
     "ParticleFeatureRendererMixin",
     "QuadParticleRenderStateMixin",
     "QuadParticleStorageMixin",

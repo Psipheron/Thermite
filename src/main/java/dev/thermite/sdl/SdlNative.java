@@ -369,6 +369,17 @@ public final class SdlNative {
                     ValueLayout.ADDRESS), SDL);
 
     /**
+     * {@code bool SDL_RaiseWindow(SDL_Window*)}. Asks the window server to bring the window to
+     * the front and give it the keyboard.
+     *
+     * <p>Needed because showing a window does not settle who holds focus: a host process that
+     * creates its own window afterwards takes it back, and SDL reports no keys and no pointer
+     * motion for a window that does not have it.
+     */
+    public static final MethodHandle SDL_RaiseWindow = downcall("SDL_RaiseWindow",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS), SDL);
+
+    /**
      * {@code SDL_Window* SDL_GetKeyboardFocus(void)}. The SDL window that has the keyboard,
      * or NULL when none does.
      *

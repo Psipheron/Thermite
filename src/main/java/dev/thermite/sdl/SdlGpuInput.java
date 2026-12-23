@@ -35,11 +35,15 @@ public final class SdlGpuInput implements AutoCloseable {
     private final MemorySegment count;
     private final MemorySegment mouseX;
     private final MemorySegment mouseY;
+    private final MemorySegment positionX;
+    private final MemorySegment positionY;
 
     private boolean[] held = new boolean[SCANCODE_COUNT];
     private int buttons;
     private float deltaX;
     private float deltaY;
+    private float positionXValue;
+    private float positionYValue;
     private int pumps;
     private boolean closed;
 
@@ -50,6 +54,8 @@ public final class SdlGpuInput implements AutoCloseable {
         this.count = arena.allocate(ValueLayout.JAVA_INT);
         this.mouseX = arena.allocate(ValueLayout.JAVA_FLOAT);
         this.mouseY = arena.allocate(ValueLayout.JAVA_FLOAT);
+        this.positionX = arena.allocate(ValueLayout.JAVA_FLOAT);
+        this.positionY = arena.allocate(ValueLayout.JAVA_FLOAT);
     }
 
     /**
@@ -89,9 +95,15 @@ public final class SdlGpuInput implements AutoCloseable {
             }
         }
 
-        buttons = (int) SDL_GetRelativeMouseState.invokeExact(mouseX, mouseY);
+        int mask = (int) SDL_GetMouseState.invokeExact(positionX, positionY);
+        positionXValue = positionX.get(ValueLayout.JAVA_FLOAT, 0);
+        positionYValue = positionY.get(ValueLayout.JAVA_FLOAT, 0);
+        // The same read again, as a delta: SDL clears the relative position when it is read, so
+        // the two calls are not the same question asked twice.
+        mask |= (int) SDL_GetRelativeMouseState.invokeExact(mouseX, mouseY);
         deltaX = mouseX.get(ValueLayout.JAVA_FLOAT, 0);
         deltaY = mouseY.get(ValueLayout.JAVA_FLOAT, 0);
+        buttons = mask;
         pumps++;
     }
 
@@ -111,6 +123,23 @@ public final class SdlGpuInput implements AutoCloseable {
         }
     }
 
+    /**
+     * Asks for this window to be raised and given the keyboard.
+     *
+     * <p>Only the window server can decide that, so the return value is the request rather than
+     * the outcome: {@link #focused()} is the outcome, asked afterwards.
+     */
+    public boolean raise() {
+        if (closed) {
+            return false;
+        }
+        try {
+            return (boolean) SDL_RaiseWindow.invokeExact(window);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     /** Whether an SDL scancode is held as of the last {@link #poll()}. */
     public boolean held(int scancode) {
         return scancode >= 0 && scancode < held.length && held[scancode];
@@ -124,6 +153,21 @@ public final class SdlGpuInput implements AutoCloseable {
     /** Whether a {@code SDL_BUTTON_*} is down. */
     public boolean button(int button) {
         return (buttons & (1 << (button - 1))) != 0;
+    }
+
+    /**
+     * The pointer's position in window points as of the last poll.
+     *
+     * <p>What a menu needs: a click is a button edge *at* a position, and vanilla turns a
+     * click into {@code Screen.mouseClicked(x, y, button)} from the position it was last told
+     * about. Without this the menu would receive clicks at the middle of the screen.
+     */
+    public float mouseX() {
+        return positionXValue;
+    }
+
+    public float mouseY() {
+        return positionYValue;
     }
 
     /** The pointer motion since the previous poll, in window points. */

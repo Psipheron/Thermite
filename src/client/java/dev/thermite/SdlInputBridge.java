@@ -67,13 +67,119 @@ public final class SdlInputBridge {
     }
 
     /**
-     * How many polls the bridge answered and how many of them were "held", for the progress
-     * line. A run where the count of held answers stays at zero is a run where the keys are
-     * not arriving, which is a different fault from a mapping that is wrong.
+     * How many polls the bridge answered, how many of them were "held", and how many pointer
+     * callbacks it delivered, for the progress line. A run where the held count stays at zero
+     * is a run where the keys are not arriving, which is a different fault from a mapping that
+     * is wrong; a run where the callback count stays at zero says the same about the mouse.
      */
     public static String describe() {
-        return answered + " key polls answered, " + hits + " held";
+        return answered + " key polls answered, " + hits + " held, " + mouseDelivered
+                + " pointer callbacks";
     }
+
+    /**
+     * Feeds this frame's pointer to the game's own mouse handlers, as GLFW would.
+     *
+     * <p>Two different questions, decided by whether vanilla has grabbed the pointer. With a
+     * screen open it has not, and the game wants an absolute position - which is what a menu
+     * turns into {@code mouseClicked(x, y, button)} - plus a button edge at that position. In
+     * the world it has grabbed the pointer, the position means nothing, and the aim comes from
+     * the delta; that half is not written yet, so this leaves the grabbed case alone rather
+     * than feeding it positions it would mistake for motion.
+     *
+     * <p>The position is scaled from this window's points to the game window's screen
+     * coordinates: the two windows are the same size today, and a click would be wrong at the
+     * edge of the picture if they ever were not.
+     *
+     * @return how many callbacks were delivered, for the progress line
+     */
+    public static int forwardMouse(net.minecraft.client.Minecraft minecraft) {
+        SdlGpuInput source = input;
+        if (source == null || minecraft == null) {
+            return 0;
+        }
+        net.minecraft.client.MouseHandler handler = minecraft.mouseHandler;
+        if (handler == null) {
+            return 0;
+        }
+        // A grabbed pointer with no screen open is the in-world case, which this does not
+        // handle yet. A screen open decides it on its own: that is when the game released the
+        // pointer and wants positions, whatever the grab flag has been left saying.
+        if (handler.isMouseGrabbed() && minecraft.screen == null) {
+            return 0;
+        }
+        long window = minecraft.getWindow().handle();
+        int delivered = 0;
+        float width = minecraft.getWindow().getScreenWidth();
+        float height = minecraft.getWindow().getScreenHeight();
+        double x = source.mouseX() * width / Math.max(1f, windowWidth);
+        double y = source.mouseY() * height / Math.max(1f, windowHeight);
+        if (Math.abs(x - lastX) >= 1e-3 || Math.abs(y - lastY) >= 1e-3) {
+            ((dev.thermite.mixin.MouseHandlerAccessor) handler).thermite$onMove(window, x, y);
+            lastX = x;
+            lastY = y;
+            delivered++;
+        }
+        int buttons = source.buttons();
+        for (int button = 1; button <= 3; button++) {
+            boolean down = (buttons & (1 << (button - 1))) != 0;
+            boolean was = (lastButtons & (1 << (button - 1))) != 0;
+            if (down == was) {
+                continue;
+            }
+            // GLFW's numbering: 0 left, 1 right, 2 middle. SDL's: 1 left, 2 middle, 3 right.
+            int glfwButton = switch (button) {
+                case SdlGpuInput.BUTTON_LEFT -> 0;
+                case SdlGpuInput.BUTTON_RIGHT -> 1;
+                default -> 2;
+            };
+            ((dev.thermite.mixin.MouseHandlerAccessor) handler).thermite$onButton(window,
+                    new net.minecraft.client.input.MouseButtonInfo(glfwButton, modifiers()),
+                    down ? GLFW_PRESS : GLFW_RELEASE);
+            delivered++;
+        }
+        lastButtons = buttons;
+        mouseDelivered += delivered;
+        return delivered;
+    }
+
+    /** GLFW modifier bits for the keys held now: shift 1, control 2, alt 4, super 8. */
+    private static int modifiers() {
+        SdlGpuInput source = input;
+        if (source == null) {
+            return 0;
+        }
+        int bits = 0;
+        if (source.held(225) || source.held(229)) {   // LEFT_SHIFT, RIGHT_SHIFT
+            bits |= 1;
+        }
+        if (source.held(224) || source.held(228)) {   // LEFT_CONTROL, RIGHT_CONTROL
+            bits |= 2;
+        }
+        if (source.held(226) || source.held(230)) {   // LEFT_ALT, RIGHT_ALT
+            bits |= 4;
+        }
+        if (source.held(227) || source.held(231)) {   // LEFT_SUPER, RIGHT_SUPER
+            bits |= 8;
+        }
+        return bits;
+    }
+
+    /** The size of this window in points, so the game's coordinates can be scaled to it. */
+    public static void windowSize(int width, int height) {
+        windowWidth = width;
+        windowHeight = height;
+    }
+
+    private static final int GLFW_PRESS = 1;
+    private static final int GLFW_RELEASE = 0;
+
+    private static int windowWidth = 854;
+    private static int windowHeight = 480;
+    private static double lastX = Double.NaN;
+    private static double lastY = Double.NaN;
+    private static int lastButtons;
+    private static int mouseDelivered;
 
     /**
      * Whether the game's own poll really comes here, asked of the game rather than assumed.
