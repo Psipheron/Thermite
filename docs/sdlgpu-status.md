@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including fifty-six conclusions that were wrong and are
+than re-deriving it — including sixty-one conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -2387,6 +2387,38 @@ not a mix of it", which is true of the colour and false of the alpha.
 **A quad drawn as a triangle list over four vertices is a quad.** It is one triangle; the fourth
 vertex is unused and the next triangle borrows two vertices from the next quad. The cloud mesh is
 drawn with the same `SdlGpuQuadIndex.expand` index pattern the particle path uses.
+
+**The held item is submitted outside `renderHandsWithItems`, so its geometry never reaches the
+capture.** It does reach it, and always did: every hand window creates `item_entity_translucent_cull`
+batches of 536 vertices, four times per presented frame. What never reached the *queue* was the
+batch, because `MinecraftVertexFormats.layoutIgnoring` appended an offset for the element it was
+told to skip, `Layout` refused the description, and `EntityCapture.observe` swallowed the
+exception without a word. The window flag was right, the timing was right, and the batches were
+dropped one layer further down - which the "hand 2655 calls / 0 in frame" line was reporting
+truthfully and nobody could see, because the line printed a count that nothing else joined up.
+
+**The hand window is entered once per presented frame.** It is entered about four times, and 48
+of the frames in one run held the arm's batch while the queue read 0: the take happens once per
+presented frame, and a queue that several entries fill and one takes from is not a queue that
+loses things. With the layout fixed, the take reads 1 every frame.
+
+**The picture the run writes is the frame the window presented.** It was the offscreen twin, and
+the twin drew the sky fill, the terrain, the weather, the entities and the GUI and nothing else -
+no sky disc, no sun, no moon, no clouds, no hand. Four commits of "the hand does not render" were
+judged from a picture that never asked for one; the twin now goes through the same
+`recordFrame` as the window, in the swapchain's own format, and the difference is visible in one
+frame.
+
+**The item and line programs drop `Normal`, so their layouts must drop it too.** Backwards: the
+define that disables cardinal lighting makes the shader stop *using* the normal, and the
+reflection still declares it, so a layout without it fails to build a pipeline - "shader input
+Normal has no vertex element", four times in one run, and `entities 0/14 batches` drawn. Three
+bytes are now bound as four, which the vertex already had room for.
+
+**A silent catch in the capture is safe because the capture must never break a frame.** It broke
+the frame's *contents* instead, and silently: a batch counted as captured, never queued, and the
+only trace of it was a number in a log line that read 0. The catch names the throwable once now,
+and that is what found the layout fault within one run.
 
 ## Why we are not claiming Minecraft's window
 

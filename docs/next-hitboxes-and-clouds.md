@@ -1,10 +1,11 @@
 # Hitboxes and clouds: what to build next
 
 Two pieces of the SDL_GPU backend were left after the particle work, and a third has been added
-since: the in-hand item, which draws and is then covered by the terrain because it is drawn in the
-wrong place and against the wrong depth buffer. Clouds are implemented and being verified; the
-other two are not started. Each section has the evidence that already exists and the pass criterion
-that would tell success from a plausible-looking picture.
+since: the in-hand item. It is now drawn — last in the frame, with the depth test off — and comes
+out at the wrong place and size, because the placement vanilla applies is not in the matrix the
+capture reads. Clouds are implemented and being verified; the gizmo lines that carry hitboxes now
+reach the frame. Each section has the evidence that already exists and the pass criterion that
+would tell success from a plausible-looking picture.
 
 ---
 
@@ -121,11 +122,12 @@ the same cloud sheet the game's own window shows in the corresponding frame
 
 ### What we know
 
-- The held block renders; the held *item* does not. Its batch is
-  `entity batch item_entity_translucent_cull — texture minecraft:textures/atlas/items.png`, so the
-  capture and the texture are both there and the failure is downstream: the shader warns
-  `Output of vertex shader 'texCoord1' not read by fragment shader`, which points at the item
-  program's UVs or at the model transform, not at the batch being dropped.
+- What a hand batch is made of is settled. The held item arrives as
+  `item_entity_translucent_cull` at pitch 36 (`Position/FLOAT3, Color/UBYTE4, UV0/FLOAT2,
+  UV1/SHORT2, UV2/SHORT2, Normal/BYTE3`), `items.png` for its texture and `Sampler2` (the lightmap)
+  for its light, 536 vertices per batch; the arm arrives as `entity_translucent`, 48 vertices. The
+  shader still warns `Output of vertex shader 'texCoord1' not read by fragment shader`, which is a
+  property of vanilla's own item shader rather than a fault here.
 - Draw order is wrong independently of that. Vanilla renders the hand *last*, in
   `GameRenderer.render`, and immediately before it clears the main render target's **depth**
   texture to 1.0 (`CommandEncoder.clearDepthTexture(depth, 1.0)` at `GameRenderer.render`, four
@@ -136,13 +138,12 @@ the same cloud sheet the game's own window shows in the corresponding frame
 
 ### The work, in order
 
-1. **Fix the item's appearance** on its own, with the hand where it is now: get a sword in hand and
-   compare against the game's window. A wrong `texCoord1` is a wrong texture coordinate, so the
-   expected failure is a solid or smeared rectangle rather than nothing.
-2. **Draw the hand after the particles**, as the last thing in the frame before the HUD.
-3. **Give it vanilla's depth buffer.** Either end the world pass and begin a second one that loads
+1. **Draw the hand after everything else**, as the last thing in the frame before the HUD. Done.
+2. **Give it vanilla's depth buffer.** Either end the world pass and begin a second one that loads
    colour and clears depth, or draw the hand with the depth test off - the second is cheaper and
-   is only wrong for the hand's own self-occlusion, which a block in hand does show.
+   is only wrong for the hand's own self-occlusion, which a block in hand does show. Done, with
+   the second.
+3. **Put it where vanilla puts it.** The remaining fault, described below.
 
 ### What is done, and what is not
 
@@ -150,41 +151,44 @@ the same cloud sheet the game's own window shows in the corresponding frame
 hand flag, and `EntityLayer.drawHand` draws them after everything else with the depth test off (a
 render pass here cannot re-clear the depth buffer mid-frame). That is the ordering half.
 
-The appearance is still wrong, and so is the delivery:
+The delivery half is done too, and the earlier reading of it was wrong:
 
-- With the identity model-view, the hand draws - over the terrain, which is the point - but as
-  black polygons at the frame's edges rather than a model in the corner.
-- With the batch's own pose, it draws nothing at all.
-- The trace is done, and it says the batches **do** arrive: `take #4 saw 3 batches, 1 hand`, and the
-  same for every take after it once the hand is being drawn. The runs that read `hand 0 batches`
-  were runs in which the game was not drawing the hand at all (third person, or a screen), so the
-  flag was never set - a different measurement, not a delivery bug.
-- The held **item** is not drawn inside the window at all in 1.21.11. `renderHandsWithItems` calls
-  `SubmitNodeCollector.submitItem(...)`, which stores a `SubmitNodeStorage.ItemSubmit` (pose,
-  `ItemDisplayContext`, light/overlay, tint layers, quads, render type, foil) in a
-  `SubmitNodeCollection`; `ItemFeatureRenderer` builds and draws that geometry later, through
-  `RenderType.draw`, with the window already closed. That is why the arm is captured inside the
-  window and the item is not, and it is why a flag set around `renderHandsWithItems` can never tag
-  a held item. The correct discriminator is the `ItemSubmit`'s `ItemDisplayContext`
-  (`FIRST_PERSON_*`), read in the executor; until that hook exists, `EntityCapture` tags an item
-  batch as the hand's when every sampled vertex is within four blocks of the camera, which is
-  where a held item is built and where no world geometry sits.
-- The hand's window itself is now dumped once: `hand window — 0 queued at entry, render types:
-  1x kind ENTITY entity_translucent; 1x captured entity_translucent`. So the render type *is*
-  understood (`Kind.ENTITY`, not rejected, not dropped for a texture) and it *is* captured - the
-  fault is the lifecycle, not the classification, and it is not the item program at all: in these
-  runs the held item never reaches the hand window, only the arm does.
-- With one arriving, the dump reads: `48 vertices of entity_translucent`, pitch 36,
-  `Position/FLOAT 3, Color/UBYTE 4, UV0/FLOAT 2, UV1/SHORT 2, UV2/SHORT 2, Normal/BYTE 3`, pose the
-  camera's rotation with no translation, and first vertex `(-0.627, -1.523, 0.124)`. The hand's
-  vertices are camera-relative like the world's, and its **z is positive where this projection
-  needs it negative** - the same side flip the particle capture needed - which is why the arm
-  drew as black polygons half-clipped at the frame's edges. `EntityLayer.flipZ` now negates it for
-  hand batches.
+- The held item **does** reach the hand window. Every hand render creates
+  `item_entity_translucent_cull` batches of 536 vertices — four per presented frame — and the arm
+  arrives as 48 vertices of `entity_translucent`. `SubmitNodeCollector.submitItem` is what vanilla
+  does, but the executor that builds the geometry runs while the capture's flag is still set.
+  What was missing was never the batch; it was the queue.
+- Two faults kept the batches out of the queue, and both were silent: `layoutIgnoring` appended an
+  offset for the element it dropped, so `Layout` refused the description; and the catch in
+  `EntityCapture.observe` swallowed the exception. The batch was counted as captured, never
+  queued, and the progress line read `hand 2655 calls / 0 in frame` honestly and uselessly.
+- With the layout fixed, the item and line programs still could not build a pipeline, because both
+  declare `Normal` and the layout dropped it. Three bytes are bound as four now. The frame shows
+  the result: `hand 1107 calls / 1 in frame`, `entities 1/15 batches`, and the written frame
+  contains the arm and the item — dark, and far too large, but present. The F3+B gizmo lines draw
+  too, for the first time.
 
-`Thermite: hand batch — ...` (once, in `EntityLayer.draw`) prints the first hand batch's vertex,
-layout and pose when one does arrive; it has not printed yet, which is the same evidence from the
-other side.
+The remaining fault is the **pose**, and the numbers say what it is:
+
+- The first hand vertex reads `(-0.877, -1.543, 0.192)`, and the batch's own model-view is the
+  camera's rotation with **no translation**: `[-0.326, 0.069, 0.943; 0, 0.997, -0.073; -0.945,
+  -0.024, -0.325]`. Baking it puts the first vertex at NDC `(0.10, -2.60)` — off the bottom of the
+  frame — while the rest of the model stretches across it, because a model built for a scale of
+  0.4 and a corner placement is being drawn at unit scale at the origin.
+- So the placement vanilla applies to a first-person item — `translate(±0.56, -0.52, -0.72)` then
+  `rotateY(-45°)` and `scale(0.4)` in `ItemInHandRenderer`, plus the equip/bob/swing swings — is
+  not in the matrix this capture reads. It is in the submit's own `pose`, which
+  `SubmitNodeStorage.ItemSubmit` carries and `ItemFeatureRenderer` applies when it draws.
+
+### The next step
+
+Read the transform from where vanilla puts it instead of from `RenderSystem.getModelViewMatrix()`:
+hook `ItemFeatureRenderer` (the executor that consumes `ItemSubmit`), take `displayContext()` to
+say "this is the hand" — `FIRST_PERSON_RIGHT_HAND` / `FIRST_PERSON_LEFT_HAND` — and take the submit's
+pose as the model-view. That both fixes the placement and replaces the `nearOrigin` proximity
+heuristic with the game's own statement about what it is drawing. Then the arm's own matrix needs
+the same question asked: it arrives as `entity_translucent` inside the window, and its captured
+pose has no translation either.
 
 ### Pass criterion
 

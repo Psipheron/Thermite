@@ -99,20 +99,22 @@ drawn twice.
 
 What does not work yet: **replacing the game's rendering.** The renderer draws a
 frame of its own, but the game keeps drawing with OpenGL, in its own window, and
-nothing routes its draws into the SDL pass yet. Two things stand between the
-window and being *the* renderer:
+nothing routes its draws into the SDL pass yet. One thing stands between the window
+and being *the* renderer:
 
-- *Hands.* The arm arrives as a batch inside the window `renderHandsWithItems`
-  opens, with its vertices in camera space and a pose that puts them behind the
-  near plane (the z is flipped to compensate). The held item's geometry does not
-  arrive at all: in 1.21.11 it is submitted to a `SubmitNodeCollection` and drawn
-  later by `ItemFeatureRenderer`, outside that window. Neither has been seen
-  correctly in a captured frame yet — the frames captured so far happened to have
-  a screen open, and vanilla draws no hand behind one. Both are traced in
-  `docs/next-hitboxes-and-clouds.md`; the fix is a hook on that executor, keyed on
-  the submit's `ItemDisplayContext`.
-- *Hitboxes.* Their geometry arrives through a render type the window does not
-  yet expand.
+- *The hand's placement.* The arm and the held item both reach the frame now — the
+  arm as 48 vertices of `entity_translucent`, the item as 536 of
+  `item_entity_translucent_cull`, drawn last with the depth test off as vanilla draws
+  them — but they come out oversized and off the corner. The transform vanilla applies
+  to a first-person item is not in the `ModelViewMat` the capture reads; it is in the
+  `SubmitNodeStorage.ItemSubmit`'s own pose, which `ItemFeatureRenderer` consumes. The
+  fix is a hook there, keyed on the submit's `ItemDisplayContext`; see
+  `docs/next-hitboxes-and-clouds.md`.
+
+What does work, and did not until recently: the frame a run writes is the frame the
+window presented — the same `recordFrame` records both, in the swapchain's own format —
+so a layer that is missing from the picture is missing from the window. The gizmo lines
+that carry F3+B hitboxes reach the frame too.
 
 Claiming Minecraft's window directly is deliberately still not done: it would
 attach a `CAMetalLayer` to the view Minecraft draws into with an
@@ -125,7 +127,7 @@ because the frames are pipelined. SDL 3.4.14 has no API to hand a Metal texture
 to another API, so there is no cheaper handoff available — and none is needed to
 keep going. The transport is not the bottleneck; the missing renderer is.
 
-See `docs/sdlgpu-status.md` for what is proven and how, the fifty-six conclusions
+See `docs/sdlgpu-status.md` for what is proven and how, the sixty-one conclusions
 that turned out to be wrong (they are worth reading — most were "this must be how
 vanilla does it" guesses that the game's own numbers contradicted), and what is
 next.
