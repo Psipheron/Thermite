@@ -22,6 +22,15 @@ public final class HandCapture {
     private static volatile boolean dumped;
     private static volatile int pendingAtBegin;
 
+    /** Whether the executor is drawing a submitted item, and which one. */
+    private static volatile boolean inItem;
+    private static volatile String itemContext = "";
+    private static volatile float[] itemPose = new float[16];
+    private static final float[] itemModelView = new float[16];
+    private static volatile boolean ITEM_DUMPED;
+    private static volatile boolean ITEM_LOGGED;
+    private static volatile int itemSubmits;
+
     private HandCapture() {}
 
     private static final org.slf4j.Logger LOG =
@@ -67,6 +76,87 @@ public final class HandCapture {
 
     public static boolean inHand() {
         return inHand;
+    }
+
+    /**
+     * The window in which {@code ItemFeatureRenderer} draws one submitted item.
+     *
+     * <p>The arm reaches the capture inside {@code renderHandsWithItems}, but the held item does
+     * not: {@code submitItem} stores a {@code SubmitNodeStorage.ItemSubmit} and the executor
+     * builds and draws the geometry later, with the hand window already closed. The submit says
+     * what it is - {@code displayContext()} is {@code FIRST_PERSON_LEFT_HAND} or
+     * {@code FIRST_PERSON_RIGHT_HAND} for a held item - and it carries the pose vanilla places it
+     * with. Both are read here, around the executor's own {@code ItemRenderer.renderItem} call,
+     * so the batches created in between are known to be the held item's and can be given the
+     * transform the game meant them to have.
+     */
+    public static void beginItem(net.minecraft.world.item.ItemDisplayContext context,
+                                 com.mojang.blaze3d.vertex.PoseStack poseStack) {
+        inItem = context == net.minecraft.world.item.ItemDisplayContext.FIRST_PERSON_LEFT_HAND
+                || context == net.minecraft.world.item.ItemDisplayContext.FIRST_PERSON_RIGHT_HAND;
+        if (!inItem) {
+            return;
+        }
+        itemContext = context.name();
+        itemPose = matrix(poseStack.last().pose());
+        com.mojang.blaze3d.systems.RenderSystem.getModelViewMatrix().get(itemModelView);
+        itemSubmits++;
+        describeSubmit();
+    }
+
+    public static void endItem() {
+        inItem = false;
+    }
+
+    public static boolean inItem() {
+        return inItem;
+    }
+
+    /** The display context of the item being drawn, e.g. {@code FIRST_PERSON_RIGHT_HAND}. */
+    public static String itemContext() {
+        return itemContext;
+    }
+
+    /** The submit's own pose, column-major: the placement vanilla gives the held item. */
+    public static float[] itemPose() {
+        return itemPose;
+    }
+
+    /** {@code ModelViewMat} as it stands while the submit is being drawn, column-major. */
+    public static float[] itemModelView() {
+        return itemModelView;
+    }
+
+    /** Column-major copy of a JOML matrix. */
+    private static float[] matrix(org.joml.Matrix4f m) {
+        float[] out = new float[16];
+        m.get(out);
+        return out;
+    }
+
+    /** Logs the first held-item submit, once: its pose and the model view beside it. */
+    private static void describeSubmit() {
+        if (ITEM_LOGGED) {
+            return;
+        }
+        ITEM_LOGGED = true;
+        LOG.info("Thermite: held item submit — {} #{}, pose {}, model view at the submit {}",
+                itemContext, itemSubmits, java.util.Arrays.toString(itemPose),
+                java.util.Arrays.toString(itemModelView));
+    }
+
+    /** Logs the first batch that looks like the held item, once, with both matrices. */
+    public static void describeItem(String renderType, float[] drawModelView,
+                                    float[] firstVertex) {
+        if (ITEM_DUMPED) {
+            return;
+        }
+        ITEM_DUMPED = true;
+        LOG.info("Thermite: held item batch — {} of {}, last submit {}, model view at the draw {}, "
+                        + "first vertex {}",
+                itemContext, renderType, java.util.Arrays.toString(itemPose),
+                java.util.Arrays.toString(drawModelView),
+                java.util.Arrays.toString(firstVertex));
     }
 
     /** Counts batches taken while the hand was drawing, for the progress line. */

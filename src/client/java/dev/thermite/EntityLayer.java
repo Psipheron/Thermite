@@ -643,8 +643,6 @@ final class EntityLayer implements AutoCloseable {
             }
             int count = batch.indexCount() > 0 ? batch.indexCount()
                     : batch.kind() == EntityCapture.Kind.LINES
-                            // A line list with no indices is 0,1, 2,3, ... — one index per
-                            // vertex, two per line.
                             ? batch.vertexCount()
                             : (batch.vertexCount() / 4) * 6;
             packed.add(new Packed(batch, vertices, vertexBytes, indexCount, count));
@@ -665,12 +663,16 @@ final class EntityLayer implements AutoCloseable {
             EntityCapture.Batch batch = entry.batch();
             System.arraycopy(batch.vertices(), 0, vertexData, vertexOffset, batch.vertices().length);
             if (batch.hand()) {
-                // The hand's vertices are camera-relative like the world's, but its z runs the
-                // other way round: the dump reads the first vertex as (-0.627, -1.523, 0.124),
-                // and z = +0.124 is behind the near plane of this projection - which is why the
-                // arm was drawn as black polygons at the frame's edges, half-clipped. The same
-                // flip was needed for the particle capture.
-                flipZ(vertexData, vertexOffset, batch.vertexCount(), batch.layout());
+                // The hand's vertices are camera-relative like the world's, and the two hand
+                // paths do not agree on which way z runs: the arm arrives through the model
+                // submitter with z positive towards the viewer (the dump reads (-0.627, -1.523,
+                // 0.124), which the projection rejects as behind the near plane), while the held
+                // item arrives through the item submitter already in view space with z negative
+                // away from it. Flipping both put the item behind the camera - drawn, depth
+                // rejected, invisible - and flipping neither put the arm there. The batch's own
+                // vertices say which it is.
+                orientHand(vertexData, vertexOffset, batch, name -> log.info(
+                        "Thermite: hand orientation — {}", name));
             }
             if (batch.kind() == EntityCapture.Kind.PARTICLE
                     && PACKED_LOGGED.add("packed " + batch.renderType())) {
@@ -704,9 +706,17 @@ final class EntityLayer implements AutoCloseable {
                         rawPosition(vertexData, vertexOffset, batch),
                         expectedBurst(frame));
             }
+            // The hand's vertices already carry the transform that places them. `ItemRenderer`
+            // multiplies the submit's pose into every vertex it writes, so a held spear arrives
+            // at the camera-relative position vanilla gives it - and baking the model view the
+            // capture recorded on top of that rotates a correct model by the camera's own
+            // rotation. That is what put the spear on the wrong side and swung it the wrong way
+            // when the camera turned. Vanilla draws the hand with an identity model view; so
+            // does this.
             float[] matrix = batch.kind() == EntityCapture.Kind.PARTICLE
                     ? particleMatrix(batch, frame)
-                    : batch.modelView() != null ? batch.modelView() : frame.view();
+                    : batch.hand() ? WholeViewScene.IDENTITY
+                            : batch.modelView() != null ? batch.modelView() : frame.view();
             bake(vertexData, vertexOffset, batch.vertexCount(), matrix, batch.layout());
             if (batch.kind() == EntityCapture.Kind.PARTICLE && FORCE_PARTICLE_LIGHT) {
                 forceFullLight(vertexData, vertexOffset, batch);
@@ -918,6 +928,10 @@ final class EntityLayer implements AutoCloseable {
 
     private static final java.util.Set<String> PACKED_LOGGED = new java.util.HashSet<>();
 
+    /** Hand orientation decisions already reported, so each render type says its piece once. */
+    private static final java.util.Set<String> HAND_ORIENTED =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
     /** Writes {@code UV2 = (240, 240)} into every vertex of a particle batch. */
     private static void forceFullLight(byte[] vertexData, int offset, EntityCapture.Batch batch) {
         int pitch = batch.layout().pitch();
@@ -949,6 +963,36 @@ final class EntityLayer implements AutoCloseable {
             return "w=0";
         }
         return String.format("%.2f, %.2f, %.2f (w %.2f)", x / w, y / w, z / w, w);
+    }
+
+    /**
+     * Points a hand batch's z the way this projection expects, decided by the batch's own mean z.
+     *
+     * <p>See the call site: the model-submitted arm and the item-submitted held item arrive with
+     * opposite z conventions, and no single assumption covers both. The mean is the honest
+     * measurement available at draw time, and it is reported once per render type so that the
+     * next surprise is a line in the log rather than a shape that is not there.
+     */
+    private void orientHand(byte[] data, int offset, EntityCapture.Batch batch,
+                            java.util.function.Consumer<String> report) {
+        int pitch = batch.layout().pitch();
+        int stride = pitch / Float.BYTES;
+        java.nio.FloatBuffer floats = ByteBuffer.wrap(data, offset, batch.vertexCount() * pitch)
+                .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+        double sum = 0;
+        int sampled = Math.min(batch.vertexCount(), 256);
+        for (int v = 0; v < sampled; v++) {
+            sum += floats.get(v * stride + 2);
+        }
+        double mean = sampled == 0 ? 0 : sum / sampled;
+        String key = batch.renderType() + (mean > 0 ? " flipped" : " kept");
+        if (HAND_ORIENTED.add(key)) {
+            report.accept(String.format("%s — mean z %.3f, so %s", batch.renderType(), mean,
+                    mean > 0 ? "flipped to -z forward" : "kept as -z forward"));
+        }
+        if (mean > 0) {
+            flipZ(data, offset, batch.vertexCount(), batch.layout());
+        }
     }
 
     private static void flipZ(byte[] data, int offset, int vertices,

@@ -255,10 +255,25 @@ public final class EntityCapture {
             // drawn later, outside renderHandsWithItems, so the flag is already off. What is left
             // is where the geometry is: a held item is drawn at the camera, within a block or two
             // of the origin, and a dropped item on the ground is not.
-            boolean hand = dev.thermite.HandCapture.inHand()
+            // Three answers, best first: the executor says this is a first-person item; the
+            // hand window is open; or the vertices sit where a held item is built. The first
+            // is the game's own statement, and it is what replaced the third.
+            boolean submittedItem = dev.thermite.HandCapture.inItem();
+            boolean hand = submittedItem
+                    || dev.thermite.HandCapture.inHand()
                     || (kind == Kind.ITEM
                             && nearOrigin(vertices, mesh.drawState().vertexCount(),
                                     layout(mesh.drawState().format(), kind).pitch()));
+            if (!submittedItem && kind == Kind.ITEM && nearOrigin(vertices,
+                    mesh.drawState().vertexCount(),
+                    layout(mesh.drawState().format(), kind).pitch())) {
+                // The two matrices that could place this batch, and the vertex they would move:
+                // written once so the choice between them is arithmetic rather than a guess.
+                java.nio.FloatBuffer first = java.nio.ByteBuffer.wrap(vertices)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+                dev.thermite.HandCapture.describeItem(name, modelView,
+                        new float[] {first.get(0), first.get(1), first.get(2)});
+            }
             if (hand) {
                 dev.thermite.HandCapture.tookBatch();
                 // The trace: a hand batch is created here and has to still be in PENDING when the
