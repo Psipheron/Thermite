@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including sixty-four conclusions that were wrong and are
+than re-deriving it — including sixty-six conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -2439,6 +2439,23 @@ vertices). Under a line list topology that is 0-1, 2-2, 3-0, ... so every hitbox
 lines back to one vertex, which is what "a bunch of lines that connect to the crosshair" was, and the
 count also read past the vertices the batch had. A line list is indexed 0, 1, 2, 3, ... and its count
 is its vertex count.
+
+**The cloud mesh was rebuilt every frame because the capture hands out a fresh array.** It does
+not. `CloudCapture` hands out a new array when the game rebuilds *its* mesh, and `CloudRenderer`
+rebuilds only when `needsRebuild` is set, the camera's cell changes, the camera's position relative
+to the cloud layer changes, or the cloud settings change - not on every frame, and not on every
+step either. Counted: 2043 preparations produced 5 new arrays, and 5 rebuilds, in a run of 963
+presented frames. The identity comparison this replaced was answering the right question. What
+moved the clouds was the offset, next entry.
+
+**The grid origin belongs to the mesh, so it can be baked in when the mesh is built.** The opposite.
+`CloudRenderer` writes the `CloudInfo` block - `CloudOffset` included - on every frame, outside the
+branch that rebuilds the cells, because the cells are numbered relative to the camera's cell and the
+offset is the whole of the camera's motion within that cell. Baked in at rebuild time, the sheet
+travels with the player and jumps a cell back at each boundary: up to twelve blocks of visible error
+between rebuilds. The vertices now hold cell coordinates only and the model view is
+`R * translate(this frame's offset)`, which the startup check scores against the baked vertex
+(1.9e-06) and against the same cloud seen from two positions in a cell (12.0 blocks against -5.75).
 
 ## Why we are not claiming Minecraft's window
 

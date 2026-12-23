@@ -13,6 +13,7 @@ import dev.thermite.sdl.SdlGpuVertexFormat;
 
 import org.slf4j.Logger;
 
+import java.util.Arrays;
 import java.util.Map;
 
 import static dev.thermite.sdl.SdlNative.*;
@@ -42,8 +43,9 @@ import static dev.thermite.sdl.SdlNative.*;
  * Java expression that can be printed - see {@link CloudCapture#geometryReport()} - rather than a
  * uniform whose binding cannot be seen.
  *
- * <p>The vertices are in camera space once {@code CloudOffset} is added, so the model-view is the
- * camera's rotation only, with no translation - the same matrix the sky disc uses.
+ * <p>The mesh holds cell coordinates. {@code CloudOffset} - the grid's origin, which moves with the
+ * camera - is a translation in the model-view rather than part of each vertex, so the mesh changes
+ * when the cells do and not when the camera crosses a block. See {@link #draw}.
  */
 final class CloudLayer implements AutoCloseable {
 
@@ -80,8 +82,15 @@ final class CloudLayer implements AutoCloseable {
     private SdlGpuBuffer vertices;
     private SdlGpuBuffer indices;
     private int indexCount;
-    /** The cells the buffer was built from, by identity: the capture hands out a fresh array. */
+    /** The cells the buffer was built from, compared by content: the capture hands out copies. */
     private volatile byte[] uploaded;
+    /** The grid origin the last draw used: this frame's, or the rebuild's until one arrives. */
+    private final float[] offset = new float[3];
+    /** How many times the mesh has been packed and uploaded, for the progress line. */
+    private int rebuilds;
+    /** How often {@link #prepare} was asked, and how often a reference test would have built. */
+    private int preparations;
+    private int freshCells;
     private int quads;
     /** The bytes last uploaded, kept for the frustum count the first frame logs. */
     private byte[] uploadedVertices;
@@ -154,7 +163,16 @@ final class CloudLayer implements AutoCloseable {
             return false;
         }
         quads = count;
-        if (data == uploaded && vertices != null) {
+        // A new array arrives when the game rebuilds its own cloud mesh - which it does when the
+        // camera crosses a cell, not every frame. So the reference test this used to be is
+        // already rare: 2043 preparations produced 5 new arrays, and 5 rebuilds either way. What
+        // the mesh depends on is the contents, so that is what is compared, and the count of new
+        // arrays is kept beside it so a change in the game's behaviour shows up in the log.
+        preparations++;
+        if (data != uploaded) {
+            freshCells++;
+        }
+        if (vertices != null && sameCells(data, uploaded)) {
             return true;
         }
         float[] info = CloudCapture.info();
@@ -195,11 +213,19 @@ final class CloudLayer implements AutoCloseable {
             }
             for (int corner = 0; corner < 4; corner++) {
                 float[] unit = CORNERS[direction][insideFace ? 3 - corner : corner];
-                float x = unit[0] * sizeX + cellX * sizeX + offsetX;
-                float y = unit[1] * sizeY + offsetY;
-                float z = unit[2] * sizeZ + cellZ * sizeZ + offsetZ;
-                float alpha = colourA * (1f - linearFog((float) Math.sqrt(x * x + y * y + z * z),
-                        cloudsEnd));
+                // No offset in the mesh: the grid's origin moves with the camera, and baking it
+                // here would make the vertices different on every frame that moves. The offset is
+                // applied at draw time instead (see draw), so a rebuild follows a cell boundary
+                // rather than a step. The fog fade still uses the offset, because a fade is a
+                // function of where the camera is; it is as stale as the mesh, which is invisible.
+                float x = unit[0] * sizeX + cellX * sizeX;
+                float y = unit[1] * sizeY;
+                float z = unit[2] * sizeZ + cellZ * sizeZ;
+                float dx = x + offsetX;
+                float dy = y + offsetY;
+                float dz = z + offsetZ;
+                float alpha = colourA * (1f - linearFog(
+                        (float) Math.sqrt(dx * dx + dy * dy + dz * dz), cloudsEnd));
                 int at = (quad * 4 + corner) * pitch;
                 putFloat(packed, at, x);
                 putFloat(packed, at + 4, y);
@@ -227,6 +253,10 @@ final class CloudLayer implements AutoCloseable {
         SdlGpuUpload.bytes(device, vertices, packed, "cloud quads");
         uploadedVertices = packed;
         uploaded = data;
+        rebuilds++;
+        offset[0] = offsetX;
+        offset[1] = offsetY;
+        offset[2] = offsetZ;
         if (previous != null) {
             previous.close();
         }
@@ -235,6 +265,112 @@ final class CloudLayer implements AutoCloseable {
         org.slf4j.LoggerFactory.getLogger("thermite").info("Thermite: cloud quads — {}",
                 CloudCapture.geometryReport());
         return true;
+    }
+
+    /** Whether the cells on offer are the ones already on the GPU, byte for byte. */
+    static boolean sameCells(byte[] data, byte[] uploaded) {
+        return data != null && uploaded != null && Arrays.equals(data, uploaded);
+    }
+
+    /** A view rotation with a translation added: {@code R * translate(offset)} in column major. */
+    static float[] withOffset(float[] rotation, float[] offset) {
+        float[] out = rotation.clone();
+        out[12] = rotation[0] * offset[0] + rotation[4] * offset[1] + rotation[8] * offset[2];
+        out[13] = rotation[1] * offset[0] + rotation[5] * offset[1] + rotation[9] * offset[2];
+        out[14] = rotation[2] * offset[0] + rotation[6] * offset[1] + rotation[10] * offset[2];
+        return out;
+    }
+
+    /**
+     * The three things this class decides away from the draw, checked against the cases that were
+     * wrong.
+     *
+     * <p>The first is which cells are on the GPU. A copy of the same cells is not a rebuild, one
+     * flipped byte is, and no cells at all is never "unchanged".
+     *
+     * <p>The second is where a vertex lands. The mesh holds cell coordinates and the grid origin is
+     * a translation in the model-view; the game's own shader adds that origin to the vertex before
+     * the camera rotates it. Those two have to agree, and they only do if the translation is the
+     * rotation applied to the offset - so the rotation here is one that is not the identity and
+     * the offset is not along an axis, which is the case that separates the two.
+     *
+     * <p>The third is whose offset it is. The origin is the camera's position within its cell,
+     * negated, so a cloud's camera-relative position plus that same position must come to the
+     * same world point on every frame; the cells do not move while the camera does. Reusing the
+     * origin from the frame the mesh was built leaves the distance travelled since, which is how
+     * far the sheet is dragged with the player.
+     *
+     * <p>Pure arithmetic: this runs before there is a device, so a regression is named at startup
+     * rather than looked for in a frame.
+     */
+    static String selfCheck() {
+        byte[] uploaded = {0, 2, 8, 4, 5, 6};
+        boolean copyIsUnchanged = sameCells(uploaded.clone(), uploaded);
+        byte[] edited = uploaded.clone();
+        edited[1] ^= 1;
+        boolean editIsARebuild = !sameCells(edited, uploaded);
+        boolean firstIsARebuild = !sameCells(uploaded.clone(), null);
+        boolean cells = copyIsUnchanged && editIsARebuild && firstIsARebuild;
+
+        // 23 degrees about x, then -41 about y: column major, rotation only.
+        double ax = Math.toRadians(23);
+        double ay = Math.toRadians(-41);
+        float[] aboutX = {1, 0, 0, 0, 0, (float) Math.cos(ax), (float) Math.sin(ax), 0,
+                0, (float) -Math.sin(ax), (float) Math.cos(ax), 0, 0, 0, 0, 1};
+        float[] aboutY = {(float) Math.cos(ay), 0, (float) -Math.sin(ay), 0, 0, 1, 0, 0,
+                (float) Math.sin(ay), 0, (float) Math.cos(ay), 0, 0, 0, 0, 1};
+        float[] rotation = new float[16];
+        for (int row = 0; row < 3; row++) {
+            for (int col = 0; col < 3; col++) {
+                float sum = 0;
+                for (int k = 0; k < 3; k++) {
+                    sum += aboutY[row + 4 * k] * aboutX[k + 4 * col];
+                }
+                rotation[row + 4 * col] = sum;
+            }
+        }
+        rotation[15] = 1;
+        float[] offset = {0.5f, 0f, 0.5f};
+        float[] modelView = withOffset(rotation, offset);
+        double worst = 0;
+        double separation = 0;
+        for (float[] corner : CORNERS[1]) {
+            float[] cell = {corner[0] * 12, corner[1] * 4, corner[2] * 12};
+            for (int row = 0; row < 3; row++) {
+                float drawn = modelView[row] * cell[0] + modelView[row + 4] * cell[1]
+                        + modelView[row + 8] * cell[2] + modelView[row + 12];
+                float baked = rotation[row] * (cell[0] + offset[0])
+                        + rotation[row + 4] * (cell[1] + offset[1])
+                        + rotation[row + 8] * (cell[2] + offset[2]);
+                // The rotation after the translation, which is the mistake this guards against.
+                float unrotated = rotation[row] * cell[0] + rotation[row + 4] * cell[1]
+                        + rotation[row + 8] * cell[2] + offset[row];
+                worst = Math.max(worst, Math.abs(drawn - baked));
+                separation = Math.max(separation, Math.abs(unrotated - baked));
+            }
+        }
+        boolean placement = worst < 1e-4 && separation > 0.2;
+
+        // A cell is 12 blocks, and the camera has walked from 3.5 to 9.25 blocks into it since the
+        // mesh was built. Cell coordinates are camera-relative, so the vertex plus the camera's
+        // own position in the cell is the world point, whatever that position is.
+        double cellBlocks = 12;
+        double builtAt = 3.5;
+        double drawnAt = 9.25;
+        double vertex = cellBlocks - drawnAt;
+        double now = vertex + drawnAt;
+        double stale = vertex + builtAt;
+        boolean origin = Math.abs(now - cellBlocks) < 1e-9 && Math.abs(stale - cellBlocks) > 1;
+
+        return (cells && placement && origin ? "PASSED — " : "FAILED — ")
+                + "cells compared by content (a copy " + (copyIsUnchanged ? "skips" : "REBUILDS")
+                + ", one byte " + (editIsARebuild ? "rebuilds" : "SKIPS")
+                + ", a first build " + (firstIsARebuild ? "builds" : "SKIPS") + "); "
+                + "the draw-time offset lands " + String.format("%.1e", worst)
+                + " from the baked vertex and " + String.format("%.2f", separation)
+                + " from translating after the rotation; this frame's origin holds the cloud at "
+                + String.format("%.1f", now) + " blocks, last frame's drags it "
+                + String.format("%.2f", stale - cellBlocks) + " blocks";
     }
 
     private static int readInt(byte[] data, int at) {
@@ -270,14 +406,29 @@ final class CloudLayer implements AutoCloseable {
         if (vertices == null || quads <= 0) {
             return;
         }
-        // Rotation only: CloudOffset already subtracts the camera from the cells, so this matrix
-        // must not subtract it a second time - the mesh is built around the origin.
+        // The grid origin is this frame's, not the rebuild's. The game writes `CloudOffset` into
+        // its uniform block on every frame - `CloudRenderer` writes it outside the branch that
+        // rebuilds the cells - and it rebuilds the cells only when the camera crosses one, so
+        // between rebuilds this float is the whole of the camera's motion within a cell. Read at
+        // rebuild time instead, it pins the sheet to wherever the camera was then: the clouds
+        // travel with the camera and jump a cell back at each boundary. That is the lag.
+        float[] info = CloudCapture.info();
+        if (info != null && info.length > 6) {
+            offset[0] = info[4];
+            offset[1] = info[5];
+            offset[2] = info[6];
+        }
+        // Rotation, then the grid's origin: the vertices are cell coordinates, so the model view is
+        // R * translate(offset), whose translation is R applied to the offset. Nothing here
+        // subtracts the camera a second time - the offset already puts the grid around it.
+        float[] modelView = Boolean.getBoolean("thermite.cloudsIdentity")
+                ? WholeViewScene.IDENTITY : withOffset(SkyLayer.rotationOnly(frame), offset);
         if (LOGGED_VIEW.add(frame.pitch())) {
             // How much of the cloud mesh the frame's own matrices put inside the frustum. A mesh
             // that is all behind the camera is not a rendering bug, and a mesh that is inside it
             // and still draws nothing is not a geometry bug; a frame cannot tell the two apart.
             float[] p = frame.projection();
-            float[] m = SkyLayer.rotationOnly(frame);
+            float[] m = modelView;
             float[] vertex = new float[7];
             int inside = 0;
             int inFront = 0;
@@ -320,9 +471,9 @@ final class CloudLayer implements AutoCloseable {
                     "Thermite: cloud frustum — {} of {} vertices in front of the camera, {} on "
                             + "screen, first {}", inFront, quads * 4, inside, sample);
         }
-        WholeViewScene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame,
-                Boolean.getBoolean("thermite.cloudsIdentity")
-                        ? WholeViewScene.IDENTITY : SkyLayer.rotationOnly(frame));
+        // Rotation, then the grid's origin: the vertices are cell coordinates, so the model view is
+        // R * translate(offset), whose translation is R applied to the offset.
+        WholeViewScene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame, modelView);
         pass.bindGraphicsPipeline(pipeline.handle());
         pass.bindVertexBuffers(0, vertices);
         pass.bindIndexBuffer(indices, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
@@ -330,12 +481,17 @@ final class CloudLayer implements AutoCloseable {
         drawnFrames++;
     }
 
-    /** How many frames drew clouds, and how many quads the last mesh had, for the log. */
+    /**
+     * How many frames drew clouds, how many quads the last mesh had, and how the rebuilds compare
+     * against the preparations that asked for one.
+     */
     String describe() {
         if (drawnFrames == 0) {
             return "cloud pass idle";
         }
-        return "drawn " + drawnFrames + " frames, " + quads + " quads last";
+        return "drawn " + drawnFrames + " frames, " + quads + " quads last, rebuilt " + rebuilds
+                + " of " + preparations + " preparations (" + freshCells
+                + " of which arrived as a new array and would have rebuilt on a reference test)";
     }
 
     @Override

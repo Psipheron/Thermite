@@ -88,6 +88,11 @@ public class ThermiteClient implements ClientModInitializer {
             // the one the textured-program test draws with.
             LOGGER.info("Thermite: vertex format bridge {}", MinecraftVertexFormats.selfCheck());
 
+            // The two decisions the cloud pass makes away from the frame: what counts as a
+            // rebuild, and where a cell coordinate lands once the grid origin is a
+            // translation in the model-view rather than part of the vertex.
+            LOGGER.info("Thermite: cloud mesh {}", CloudLayer.selfCheck());
+
             // Opt-in, off by default: proves the full claim→render→present path
             // in this process, using a window SDL owns rather than the game's.
             if (SdlGpuWindowDemo.enabled()) {

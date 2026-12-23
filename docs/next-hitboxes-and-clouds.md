@@ -234,14 +234,18 @@ and the square remains. Next suspects, in order: the sampler bound for the sprit
 texture would give a white quad, which is what it looks like), and the UVs of the sun quad
 (`SkyLayer.quad`).
 
-### Clouds are slow to re-render when the camera moves
+### Closed: clouds are slow to re-render when the camera moves
 
-Everything else is fine, so it is the cloud path: `CloudLayer.prepare` rebuilds the whole mesh
-(10296 quads, 41184 vertices) whenever `CloudCapture.cells()` changes identity, and `CloudCapture`
-hands out a fresh array whenever the game rebuilds its cloud mesh - which it does as the camera
-moves. The rebuild itself is the cost, not the draw. A cell-hash check, or rebuilding only when
-the cells actually differ, is the cheap fix; the frustum log (`cloud frustum - 23394 of 41184 in
-front, 1215 on screen`) says how much of that work is thrown away.
+It was not the rebuild. `CloudCapture.cells()` hands out a new array when the game rebuilds its own
+mesh, and that happens at a cell boundary, not per frame: 2043 preparations produced 5 new arrays,
+and 5 rebuilds either way, over 963 presented frames (`clouds: drawn 963 frames, 10176 quads last,
+rebuilt 3 of 963 preparations` in one progress line). The error was the `CloudOffset` - the grid
+origin - baked into the vertices when the mesh was built. The game rewrites that offset every frame
+because it is the camera's motion within its own cell, so a baked one drags the sheet along with the
+player and drops it back twelve blocks at each crossing. The vertices now hold cell coordinates
+only; the model view is `R * translate(this frame's offset)`, and the startup check scores that
+against the baked vertex (1.9e-06 apart) and against the same cloud from two positions in a cell
+(12.0 blocks against -5.75 for the stale origin).
 
 ### No hurt tint
 

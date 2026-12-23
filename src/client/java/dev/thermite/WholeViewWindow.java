@@ -1495,8 +1495,13 @@ public final class WholeViewWindow {
             // The first progress line arrives before the world's first scene exists; the full
             // report needs it, and a NullPointerException there ended the whole run (the frame
             // loop catches Throwable, and a failed report is indistinguishable from a failed
-            // frame). A line that says so is enough at this point.
-            log.info("Thermite: SDL window view — {} frames, no scene yet", frames);
+            // frame). A line that says so is enough for the scene - but the clouds keep their own
+            // counts whether a world frame arrived or not, and a screen left open is exactly when
+            // the window sits in this state for minutes, so those counts are worth printing.
+            long idleNanos = System.nanoTime() - startNanos;
+            log.info("Thermite: SDL window view — {} frames, {} fps, no scene yet, clouds: {}",
+                    frames, Math.round(idleNanos == 0 ? 0 : frames * 1e9 / idleNanos),
+                    clouds == null ? "no cloud pass" : clouds.describe());
             return;
         }
         long elapsedNanos = System.nanoTime() - startNanos;
