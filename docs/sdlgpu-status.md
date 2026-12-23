@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including sixty-eight conclusions that were wrong and are
+than re-deriving it — including sixty-nine conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -2474,6 +2474,14 @@ black: the black spider, the black wind charge in hand. The count is asked of th
 now, because the source contains the word either way: `OpKill`/`OpTerminateInvocation` read 1 for
 `core/entity`, 1 for the item program, 1 for the particle program, and 0 for `core/rendertype_lines`,
 which never discards.
+
+**Vanilla tints the whole screen red when the player is hurt, and the window is missing that layer.**
+It does not, in 1.21.11. `hurtTime` is read by `GameRenderer.bobHurt` (a camera tilt) and by
+`LivingEntityRenderer` (a tint on the entity's own texture), and by nothing else that draws; `Gui`
+has no reference to it at all. The only damage option in the language file is
+`options.damageTiltStrength`, "the amount of camera shake caused by being hurt". The red screen was
+remembered from an older version and recorded as a missing layer without being checked against this
+one.
 
 ## Why we are not claiming Minecraft's window
 

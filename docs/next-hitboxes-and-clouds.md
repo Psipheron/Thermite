@@ -258,11 +258,17 @@ with flag 16 for the 3x3 cells around the camera. Those flag-16 faces are the "i
 shader reverses the winding of, and they are the first thing to count: the capture already logs a
 histogram of `flags & 7` and could log `flags & 16` beside it.
 
-### No hurt tint
+### Closed: there is no hurt tint to draw
 
-Vanilla tints the whole screen red with `renderVignette`/`hurt` overlay in the GUI pass. That is a
-screen-space quad in `GameRenderer`, and the GUI layer draws the HUD but not the overlay. It is a
-missing layer, not a wrong colour.
+Vanilla 1.21.11 has no full-screen damage flash. Asked of the client jar rather than of memory:
+`hurtTime`, `hurtDuration` and `hurtDir` are read in exactly two places that draw anything -
+`GameRenderer.bobHurt`, which tilts the camera, and `LivingEntityRenderer`, which tints the entity's
+own texture - and `Gui` contains no reference to any of them. What `Gui.renderCameraOverlays` draws
+is the vignette (`misc/vignette.png`, from `vignetteBrightness`), the portal, the nausea swirl, the
+powder-snow outline and a piece of equipment's camera overlay. The language file's only
+damage-related option is `options.damageTiltStrength`, "the amount of camera shake caused by being
+hurt". The tilt is in the frame's own view matrix, which the window draws from, so the feedback the
+game gives is already there; adding a red quad would be a difference from vanilla, not a fix.
 
 ### Closed: some entities were black - a spider, the wind charge in hand
 
