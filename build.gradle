@@ -98,6 +98,11 @@ loom {
 			if (project.hasProperty('thermiteParticleProbe')) {
 				property 'thermite.particleProbe', 'true'
 			}
+			// Scaffold: the same particle quads twice in one frame, identity on the left half of
+			// the viewport and the transposed rotation on the right: -PthermiteParticleSideBySide
+			if (project.hasProperty('thermiteParticleSideBySide')) {
+				property 'thermite.particleSideBySide', 'true'
+			}
 			// Scaffold: draw the particle batch with the entity program instead of core/particle.
 			if (project.hasProperty('thermiteParticleEntity')) {
 				property 'thermite.particleEntityProgram', 'true'

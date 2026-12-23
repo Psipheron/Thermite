@@ -310,6 +310,87 @@ final class EntityLayer implements AutoCloseable {
         return text;
     }
 
+    /** The batches that are not particles. */
+    private static List<EntityCapture.Batch> withoutParticles(List<EntityCapture.Batch> all) {
+        List<EntityCapture.Batch> rest = new ArrayList<>(all.size());
+        for (EntityCapture.Batch batch : all) {
+            if (batch.kind() != EntityCapture.Kind.PARTICLE) {
+                rest.add(batch);
+            }
+        }
+        return rest;
+    }
+
+    /** Draws only the particle batches, baked with {@code matrix}, into one half of the viewport. */
+    private void drawParticlesWith(SdlGpuRenderPass pass, FrameState.Frame frame,
+                                   BlockAtlas.Snapshot atlas, float[] matrix, int half)
+            throws Throwable {
+        List<EntityCapture.Batch> particles = new ArrayList<>();
+        int vertexBytes = 0;
+        for (EntityCapture.Batch batch : frameBatches) {
+            if (batch.kind() != EntityCapture.Kind.PARTICLE || batch.vertexCount() <= 0) {
+                continue;
+            }
+            particles.add(batch);
+            vertexBytes += batch.vertices().length;
+        }
+        if (particles.isEmpty()) {
+            return;
+        }
+        byte[] data = new byte[vertexBytes];
+        int vertices = 0;
+        int offset = 0;
+        for (EntityCapture.Batch batch : particles) {
+            System.arraycopy(batch.vertices(), 0, data, offset, batch.vertices().length);
+            bake(data, offset, batch.vertexCount(), matrix, batch.layout());
+            if (FORCE_PARTICLE_LIGHT) {
+                forceFullLight(data, offset, batch);
+            }
+            offset += batch.vertices().length;
+            vertices += batch.vertexCount();
+        }
+        SdlGpuBuffer vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, data.length);
+        SdlGpuBuffer indexBuffer = null;
+        try {
+            SdlGpuUpload.bytes(device, vertexBuffer, data, "particle comparison vertices");
+            short[] indices = dev.thermite.sdl.SdlGpuQuadIndex.expand(vertices);
+            indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX,
+                    indices.length * Short.BYTES);
+            SdlGpuUpload.shorts(device, indexBuffer, indices, "particle comparison indices");
+            Program program = pipeline(EntityCapture.Kind.PARTICLE, ParticleCapture.LAYOUT, true);
+            if (program == null) {
+                return;
+            }
+            WholeViewScene.pushUniforms(pass.commandBuffer(), program.compiled, atlas, frame,
+                    WholeViewScene.IDENTITY);
+            pass.bindGraphicsPipeline(program.pipeline.handle());
+            bindVertexSamplers(pass, program);
+            float width = frame.windowWidth();
+            float height = frame.windowHeight();
+            if (half < 0) {
+                pass.setViewport(0f, 0f, width, height, 0f, 1f);
+            } else {
+                pass.setViewport(half == 0 ? width * 0.5f : 0f, 0f, width * 0.5f, height, 0f, 1f);
+            }
+            SdlGpuTexture texture = texture(
+                    Identifier.withDefaultNamespace("textures/atlas/particles.png"));
+            if (texture != null) {
+                pass.bindFragmentSamplers(0, texture, sampler);
+            }
+            pass.bindVertexBuffers(0, vertexBuffer);
+            pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+            pass.drawIndexedPrimitives(indices.length, 1, 0, 0, 0);
+            if (half >= 0) {
+                pass.setViewport(0f, 0f, width, height, 0f, 1f);
+            }
+        } finally {
+            vertexBuffer.close();
+            if (indexBuffer != null) {
+                indexBuffer.close();
+            }
+        }
+    }
+
     private static boolean blends(EntityCapture.Batch batch) {
         return batch.renderType().contains("translucent");
     }
@@ -335,6 +416,24 @@ final class EntityLayer implements AutoCloseable {
         drawCalls++;
         List<EntityCapture.Batch> batches = frameBatches;
         if (batches.isEmpty()) {
+            return;
+        }
+        // Particles are drawn in a pass of their own, with indices generated from their own
+        // vertex count. The side-by-side comparison showed those quads drawing correctly - the
+        // same texture, pipeline and uniforms - while the shared packed path drew none of them,
+        // so the fault is in the packing (the per-batch index base), not in the transform.
+        drawParticlesWith(pass, frame, atlas, particleTranspose(frame), -1);
+        batches = withoutParticles(batches);
+        if (batches.isEmpty()) {
+            lastBatches = 0;
+            return;
+        }
+        if (PARTICLE_SBS) {
+            // The experiment that should have come first: the same particle quads drawn twice in
+            // one frame, identity on the left and the transposed rotation on the right. One image
+            // says which transform agrees with the world, with no second run.
+            drawParticlesWith(pass, frame, atlas, WholeViewScene.IDENTITY, 0);
+            drawParticlesWith(pass, frame, atlas, particleTranspose(frame), 1);
             return;
         }
         // One frame is not one buffer. A 16-bit index addresses 65536 vertices, and a frame
@@ -607,6 +706,10 @@ final class EntityLayer implements AutoCloseable {
             0f, 0f, 0f, 1f};
 
     /** The scaffold for "is it UV0 or is it the geometry": one texel of an opaque texture. */
+    /** Side-by-side comparison: identity on the left half of the viewport, transpose on the right. */
+    private static final boolean PARTICLE_SBS =
+            Boolean.parseBoolean(System.getProperty("thermite.particleSideBySide", "false"));
+
     private static final boolean PARTICLE_SOLID =
             Boolean.parseBoolean(System.getProperty("thermite.particleSolid", "false"));
 
@@ -718,6 +821,18 @@ final class EntityLayer implements AutoCloseable {
      * place, which is "the particles are drawn somewhere else than in OpenGL". So the bake is
      * {@code frame * inverse(harvest)}, and the identity falls out of it when they agree.
      */
+    /** The transposed camera rotation on its own, for the comparison's right half. */
+    private static float[] particleTranspose(FrameState.Frame frame) {
+        try {
+            var camera = Minecraft.getInstance().gameRenderer.getMainCamera();
+            float[] matrix = new float[16];
+            new org.joml.Matrix4f().rotation(camera.rotation().conjugate()).get(matrix);
+            return matrix;
+        } catch (Throwable t) {
+            return WholeViewScene.IDENTITY;
+        }
+    }
+
     private static float[] particleMatrix(EntityCapture.Batch batch, FrameState.Frame frame) {
         float[] harvest = batch.modelView();
         if (harvest == null) {
