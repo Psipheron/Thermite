@@ -122,6 +122,11 @@ loom {
 			if (project.hasProperty('thermiteParticleWorld')) {
 				property 'thermite.particleViewSpace', 'false'
 			}
+			// Block-break particles alongside the flame burst, for the particle path that
+			// samples the block atlas.
+			if (project.hasProperty('thermiteBlockParticles')) {
+				property 'thermite.blockParticles', 'true'
+			}
 			// The F3+B hitbox overlay, toggled the way the keypress toggles it.
 			if (project.hasProperty('thermiteHitboxes')) {
 				property 'thermite.hitboxes', 'true'

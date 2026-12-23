@@ -291,6 +291,10 @@ public final class WholeViewWindow {
      * gizmos. Toggling that entry is the same state the keypress writes, so the lines drawn are
      * the ones a human would see rather than a lookalike.
      */
+    /** Spawns block-break particles too, the kind that samples the block atlas. */
+    private static final boolean BLOCK_PARTICLES =
+            Boolean.parseBoolean(System.getProperty("thermite.blockParticles", "false"));
+
     private static final boolean HITBOXES =
             Boolean.parseBoolean(System.getProperty("thermite.hitboxes", "false"));
 
@@ -537,6 +541,20 @@ public final class WholeViewWindow {
                 minecraft.level.addParticle(net.minecraft.core.particles.ParticleTypes.FLAME,
                         at.x + (i - 4) * 0.15, at.y + (i % 3) * 0.15, at.z,
                         0.0, 0.01, 0.0);
+            }
+            // Block-break particles as well, because they are not the flames' route: they sample
+            // the *block* atlas at block coordinates, they are harvested from a different layer,
+            // and the run that fixed the flames' double draw still showed this kind twice. A
+            // burst of the same shape, so one picture says whether the two kinds behave alike.
+            if (BLOCK_PARTICLES) {
+                var option = new net.minecraft.core.particles.BlockParticleOption(
+                        net.minecraft.core.particles.ParticleTypes.BLOCK,
+                        net.minecraft.world.level.block.Blocks.DIRT.defaultBlockState());
+                for (int i = 0; i < 6; i++) {
+                    minecraft.level.addParticle(option,
+                            at.x + (i - 3) * 0.2, at.y + 0.2, at.z,
+                            0.0, 0.0, 0.0);
+                }
             }
             // A thrown item, because that is the shape the packed normal broke: the ender
             // pearl, snowball and potion all draw as core/rendertype_item_entity_translucent_cull

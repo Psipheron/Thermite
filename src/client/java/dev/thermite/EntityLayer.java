@@ -380,6 +380,26 @@ final class EntityLayer implements AutoCloseable {
             offset += batch.vertices().length;
             vertices += batch.vertexCount();
         }
+        // A duplicate is a batch whose first vertex matches another batch's: same geometry, drawn
+        // twice, once with each transform. Counting them is how "two particles for every one" is
+        // told apart from "one particle drawn in two places".
+        int duplicates = 0;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (EntityCapture.Batch batch : particles) {
+            String key = rawPosition(batch.vertices(), 0, batch) + " " + batch.vertexCount();
+            if (!seen.add(key)) {
+                duplicates++;
+            }
+        }
+        if (PARTICLE_COUNT_LOG.add(String.valueOf(onlyTexture))) {
+            EntityCapture.Batch firstParticle = particles.get(0);
+            log.info("Thermite: particle draw — {} batch(es) for atlas {}, {} vertices, {} with the "
+                            + "same first vertex as another; first batch pitch {} starts at {} "
+                            + "(the burst should be at {})",
+                    particles.size(), onlyTexture, vertices, duplicates,
+                    firstParticle.layout().pitch(), rawPosition(firstParticle.vertices(), 0, firstParticle),
+                    expectedBurst(frame));
+        }
         if (PARTICLE_CLIP_LOG.add(String.valueOf(onlyTexture))) {
             // Clip coordinates of the first vertex, so the depth the rasteriser sees is a number:
             // z/w near 1 means the quad is against the near plane and will cover whatever is
@@ -840,6 +860,17 @@ final class EntityLayer implements AutoCloseable {
         }
         totalVertices += vertices;
         }   // one chunk per iteration
+        if (handPass) {
+            // The hand pass draws the hand and nothing else. It used to fall through to the
+            // particle loop below, so every particle was drawn twice - once by the world pass and
+            // once here, with the hand's uniforms - which looked like a second copy of each
+            // particle moving against the camera. It stayed hidden while the hand had no batches,
+            // because the pass returned early.
+            lastBatches = drawn;
+            lastSkippedTexture = noTexture;
+            lastVertices = totalVertices;
+            return;
+        }
         // Particles last, in the order vanilla draws them: terrain, entities, then particles.
         // Drawing them before the entities is why a particle never hid a cow and always covered
         // the ground.
@@ -851,9 +882,15 @@ final class EntityLayer implements AutoCloseable {
         // `particles.png`; block-break and dust sample `blocks.png` at block coordinates, and a
         // pass that binds one atlas for all of them paints those quads from the wrong image,
         // which is why broken dirt came out grey.
+        // Every layer takes the same transform. The block atlas used to get the identity on the
+        // strength of its first vertex sitting on the camera plane - but both kinds are captured
+        // through the same route, in the camera frame of the moment they were built (pitch 28,
+        // three blocks in front of the eye: the block batch's first vertex reads (-2.760, 0.643,
+        // -2.025)), so both need that frame undone and the current one applied. With the identity
+        // the block quads behaved like a decal on the window and swung the wrong way as the
+        // camera turned, which is exactly the difference between the flames and the broken dirt.
+        float[] matrix = particleTranspose(frame);
         for (Identifier particleAtlas : particleTextures()) {
-            float[] matrix = particleAtlas.getPath().contains("blocks")
-                    ? WholeViewScene.IDENTITY : particleTranspose(frame);
             drawParticlesWith(pass, frame, atlas, matrix, -1, particleAtlas);
         }
 
@@ -948,6 +985,9 @@ final class EntityLayer implements AutoCloseable {
             Boolean.parseBoolean(System.getProperty("thermite.particleViewSpace", "true"));
 
     private static final java.util.Set<String> PACKED_LOGGED = new java.util.HashSet<>();
+
+    /** Particle atlases whose batch count has been reported. */
+    private static final java.util.Set<String> PARTICLE_COUNT_LOG = new java.util.HashSet<>();
 
     /** Hand orientation decisions already reported, so each render type says its piece once. */
     private static final java.util.Set<String> HAND_ORIENTED =
