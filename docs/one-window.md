@@ -58,6 +58,45 @@ Pass: the player plays with one visible window and no mouse cursor escaping.
 captures keep running. Pass: the game's frame time collapses while our window's picture does not
 change, and the process' GPU time falls with it - measured, not assumed.
 
+## What stage 1 found: two event loops, one queue
+
+The probe answers were unambiguous, and they are not the answers the plan expected. With the
+window focused, the game polling (`polls 393`), a world on screen and no menu open:
+
+```
+input state — window focused, keys held 0, pointer 0, grabbed true, screen none, relative false, polls 393
+input state — window NOT focused, keys held 0, pointer 0, grabbed true, screen none, relative false, polls 446
+```
+
+`SDL_GetKeyboardState` reports nothing held however hard a key is pressed, and SDL never reports
+the pointer either, while SDL's *window* calls - show, raise, geometry, focus - all work and its
+clicks were being seen. The likeliest cause is that there are two consumers of one queue: on macOS
+a window's events are drained from the application's `NSEvent` queue, Minecraft's loop calls
+`glfwPollEvents` every frame, and GLFW's pump takes the events before SDL's does. SDL sees the
+window because it created it, and loses the events because it does not own the pump.
+
+If that is right, no amount of forwarding fixes it: the game's own window is the only one whose
+keyboard reaches the game, because GLFW is the only thing reading that queue.
+
+**So the next attempt should go the other way round**: take the game's own `NSWindow` and draw into
+it (`SdlGpuDevice.claimWindow(nswindow)`, which exists and is unused), keeping GLFW's input exactly
+as it is - one window, native input, native cursor, native resize - and then stop the GL draws
+(stage 4) so the GL context has nothing left to present. That is both "one window" and "no OpenGL
+behind it", and it does not need a scancode table, an event bridge or an accessor mixin. The risks
+are on the rendering side and are worth writing down before starting:
+
+1. `SDL_ClaimWindowForGPUDevice` attaches a `CAMetalLayer` to the adopted window's content view. If
+   that replaces the view's layer rather than adding a sublayer, the GL context cannot present. That
+   may be fine (stage 4 stops GL presenting anyway) or it may abort the game's frame - one run says
+   which.
+2. The window's drawable size is the game's, including its retina scale and its resize behaviour;
+   the swapchain has to follow it rather than the fixed 854x480 this window uses.
+3. Until stage 4, both renderers draw into the same window and whichever presents last wins. That
+   is a flicker to expect, not a fault, while the GL draws are still there.
+
+The stage 1 code (poll, `InputConstants` mixin, key edges, pointer forwarding, relative mode) stays
+in the tree behind `-PthermiteInput` as the record of what was tried and what it measured.
+
 ## Risks
 
 - Hiding the GLFW window before input works leaves a process nobody can drive. Stage 3 is last for
