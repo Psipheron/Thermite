@@ -630,6 +630,14 @@ final class EntityLayer implements AutoCloseable {
         for (Packed entry : packed) {
             EntityCapture.Batch batch = entry.batch();
             System.arraycopy(batch.vertices(), 0, vertexData, vertexOffset, batch.vertices().length);
+            if (batch.hand()) {
+                // The hand's vertices are camera-relative like the world's, but its z runs the
+                // other way round: the dump reads the first vertex as (-0.627, -1.523, 0.124),
+                // and z = +0.124 is behind the near plane of this projection - which is why the
+                // arm was drawn as black polygons at the frame's edges, half-clipped. The same
+                // flip was needed for the particle capture.
+                flipZ(vertexData, vertexOffset, batch.vertexCount(), batch.layout());
+            }
             if (batch.kind() == EntityCapture.Kind.PARTICLE
                     && PACKED_LOGGED.add("packed " + batch.renderType())) {
                 // The three places one vertex exists: the batch the capture built, the packed
@@ -889,6 +897,33 @@ final class EntityLayer implements AutoCloseable {
     }
 
     /** The first {@code length} bytes of {@code data} as hex, so a shift is visible. */
+    /**
+     * Negates every vertex's z - the third float of the {@code Position} element.
+     *
+     * <p>The hand's vertices are camera-relative like the world's, but its z runs the other way
+     * round: the dump reads the first vertex of the arm as {@code (-0.627, -1.523, 0.124)}, and a
+     * z of +0.124 in this projection puts the vertex behind the near plane, which is why the arm
+     * was drawn as black polygons at the frame's edges, half clipped. The particle capture needed
+     * the same flip for the same reason.
+     */
+    private static void flipZ(byte[] data, int offset, int vertices,
+                              SdlGpuVertexFormat.Layout layout) {
+        int pitch = layout.pitch();
+        for (int i = 0; i < vertices; i++) {
+            int at = offset + i * pitch + 8;
+            if (at + 4 > data.length) {
+                return;
+            }
+            int bits = (data[at] & 0xff) | (data[at + 1] & 0xff) << 8
+                    | (data[at + 2] & 0xff) << 16 | (data[at + 3] & 0xff) << 24;
+            int flipped = Float.floatToRawIntBits(-Float.intBitsToFloat(bits));
+            data[at] = (byte) flipped;
+            data[at + 1] = (byte) (flipped >> 8);
+            data[at + 2] = (byte) (flipped >> 16);
+            data[at + 3] = (byte) (flipped >> 24);
+        }
+    }
+
     private static String hex(byte[] data, int offset, int length) {
         StringBuilder text = new StringBuilder();
         for (int i = 0; i < length; i++) {

@@ -57,6 +57,10 @@ public final class EntityCapture {
      */
     private static final int MAX_PENDING = 512;
 
+    /** Trace keys already logged, so the hand's capture and take are each reported once. */
+    private static final java.util.Set<Integer> HAND_TRACE = new java.util.HashSet<>();
+    private static final java.util.Set<Integer> TAKE_TRACE = new java.util.HashSet<>();
+
     /** Every {@code minecraft:textures/….png} a render setup names. */
     private static final Pattern TEXTURE =
             Pattern.compile("(minecraft:textures/[A-Za-z0-9_./-]+\\.png)");
@@ -225,6 +229,14 @@ public final class EntityCapture {
             boolean hand = dev.thermite.HandCapture.inHand();
             if (hand) {
                 dev.thermite.HandCapture.tookBatch();
+                // The trace: a hand batch is created here and has to still be in PENDING when the
+                // frame takes it. Both ends say how many they saw, so a batch that is created and
+                // never taken is a line that is missing, not a theory.
+                if (HAND_TRACE.add(dev.thermite.HandCapture.handBatches() / 50)) {
+                    LOG.info("Thermite: hand trace — batch #{} created ({} vertices, {}), "
+                                    + "PENDING now {}", dev.thermite.HandCapture.handBatches(),
+                            mesh.drawState().vertexCount(), name, PENDING.size() + 1);
+                }
             }
             PENDING.add(new Batch(vertices, mesh.drawState().vertexCount(), indices, indices32,
                     mesh.drawState().indexCount(), modelView, name, texture,
@@ -284,6 +296,16 @@ public final class EntityCapture {
         synchronized (PENDING) {
             batches = List.copyOf(PENDING);
             PENDING.clear();
+        }
+        int hand = 0;
+        for (Batch batch : batches) {
+            if (batch.hand()) {
+                hand++;
+            }
+        }
+        if (hand > 0 && TAKE_TRACE.add(batches.size() + hand * 1000)) {
+            LOG.info("Thermite: hand trace — take saw {} batches, {} of them hand", batches.size(),
+                    hand);
         }
         long now = System.nanoTime();
         List<Batch> fresh = new ArrayList<>(batches.size());

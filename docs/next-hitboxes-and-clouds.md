@@ -155,10 +155,17 @@ The appearance is still wrong, and so is the delivery:
 - With the identity model-view, the hand draws - over the terrain, which is the point - but as
   black polygons at the frame's edges rather than a model in the corner.
 - With the batch's own pose, it draws nothing at all.
-- In the last run the progress line read `hand 0 batches` for every frame while the capture
-  counter said 879 hand batches had been taken: the tagged batches are created and then are not in
-  the frame's batch list when it is drawn. That is the first thing to chase, before the pose: a
-  batch that never arrives cannot be drawn in the wrong place.
+- The trace is done, and it says the batches **do** arrive: `take #4 saw 3 batches, 1 hand`, and the
+  same for every take after it once the hand is being drawn. The runs that read `hand 0 batches`
+  were runs in which the game was not drawing the hand at all (third person, or a screen), so the
+  flag was never set - a different measurement, not a delivery bug.
+- With one arriving, the dump reads: `48 vertices of entity_translucent`, pitch 36,
+  `Position/FLOAT 3, Color/UBYTE 4, UV0/FLOAT 2, UV1/SHORT 2, UV2/SHORT 2, Normal/BYTE 3`, pose the
+  camera's rotation with no translation, and first vertex `(-0.627, -1.523, 0.124)`. The hand's
+  vertices are camera-relative like the world's, and its **z is positive where this projection
+  needs it negative** - the same side flip the particle capture needed - which is why the arm
+  drew as black polygons half-clipped at the frame's edges. `EntityLayer.flipZ` now negates it for
+  hand batches.
 
 `Thermite: hand batch — ...` (once, in `EntityLayer.draw`) prints the first hand batch's vertex,
 layout and pose when one does arrive; it has not printed yet, which is the same evidence from the
