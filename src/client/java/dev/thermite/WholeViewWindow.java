@@ -303,6 +303,17 @@ public final class WholeViewWindow {
     private static final boolean DEBUG_LAYERS =
             Boolean.parseBoolean(System.getProperty("thermite.debugLayers", "false"));
 
+    /**
+     * Takes the game's keyboard polls away from GLFW and answers them from this window.
+     *
+     * <p>Off by default and opt-in per run, because it is the first half of "one window" and
+     * the second half does not exist yet: with this on, the game keeps running while this
+     * window has the keyboard, and the mouse is untouched - the player can walk, and cannot
+     * turn. See docs/one-window.md.
+     */
+    private static final boolean SDL_INPUT =
+            Boolean.parseBoolean(System.getProperty("thermite.sdlInput", "false"));
+
     private static final boolean DUAL_WINDOW =
             Boolean.parseBoolean(System.getProperty("thermite.dualWindow", "true"));
 
@@ -657,7 +668,9 @@ public final class WholeViewWindow {
         device = SdlGpuDevice.create();
         sectionBuffers = new SectionBuffers(device);
         window = device.createWindow("Thermite — Minecraft on SDL_GPU", WIDTH, HEIGHT);
-        input = dev.thermite.sdl.SdlGpuInput.create(window);
+        if (!SDL_INPUT) {
+            input = dev.thermite.sdl.SdlGpuInput.create(window);
+        }
 
         if (!(boolean) SDL_SetWindowPosition.invokeExact(window.handle(), WINDOW_X, WINDOW_Y)) {
             log.warn("Thermite: SDL window view — SDL_SetWindowPosition failed: {}",
@@ -672,12 +685,24 @@ public final class WholeViewWindow {
         if (!(boolean) SDL_SyncWindow.invokeExact(window.handle())) {
             log.debug("Thermite: SDL window view — SDL_SyncWindow reported false");
         }
-        // Showing the window makes it key, which takes the keyboard, the mouse and
-        // the game's mouse capture with it: the game's own window is where GLFW
-        // handles input, so hand focus straight back. Without this the player has to
-        // click back into the game window before any key or mouse movement does
-        // anything, which looks like "the SDL window has no controls".
-        org.lwjgl.glfw.GLFW.glfwFocusWindow(Minecraft.getInstance().getWindow().handle());
+        if (SDL_INPUT) {
+            // The window keeps the keyboard and the game is answered from it instead of from
+            // GLFW (see InputConstantsMixin). The game would otherwise pause the moment its
+            // own window loses focus - "pause on lost focus" is on by default - which shows
+            // the pause menu and stops the world.
+            input = dev.thermite.sdl.SdlGpuInput.create(window);
+            SdlInputBridge.install(input);
+            Minecraft.getInstance().options.pauseOnLostFocus = false;
+            log.info("Thermite: SDL window view — the game's key polls are answered from this "
+                    + "window; pause on lost focus is off for this run");
+        } else {
+            // Showing the window makes it key, which takes the keyboard, the mouse and
+            // the game's mouse capture with it: the game's own window is where GLFW
+            // handles input, so hand focus straight back. Without this the player has to
+            // click back into the game window before any key or mouse movement does
+            // anything, which looks like "the SDL window has no controls".
+            org.lwjgl.glfw.GLFW.glfwFocusWindow(Minecraft.getInstance().getWindow().handle());
+        }
         int[] drawable = windowSizeInPixels(window);
         // Not guaranteed to be RGBA8, and a pipeline built for the wrong format
         // silently discards every fragment, so this is queried, not assumed.
@@ -1555,7 +1580,7 @@ public final class WholeViewWindow {
                         + "weather {} frames ({} vertices last), "
                         + "entities {}/{} batches ({} vertices last), hand {} calls / {} in frame, particle facing min {}, delta {}, view {}, "
                         + "{} without a texture, "
-                        + "{} stale ({} calls), lightmap {}, fog {}, sky {}, clouds: {}, {}, "
+                        + "{} stale ({} calls), lightmap {}, fog {}, sky {}, clouds: {}, {}, input {}, "
                         + "GUI {}, gizmos {} {} , pushes {}, "
                         + "heap {}, swapchain {}x{}, {} fps, {} ms per frame, gates {}",
                 frames, presented, skipped, visible, scene.sections(), layers,
@@ -1576,6 +1601,7 @@ public final class WholeViewWindow {
                 entities.callCounts(),
                 lightmapLayer.describe(), fogDescription(frame), SkyCapture.describe(),
                 clouds == null ? "no cloud pass" : clouds.describe(), CloudCapture.describe(),
+                SdlInputBridge.active() ? SdlInputBridge.describe() : "input from GLFW",
                 gui.describe(),
                 gizmos.describe(), GizmoCapture.describe(),
                 WholeViewScene.pushCounts(), heapDescription(),
@@ -1653,6 +1679,7 @@ public final class WholeViewWindow {
         closeQuietly(fsCutout);
         closeQuietly(sampler);
         closeQuietly(atlasTexture);
+        SdlInputBridge.uninstall();
         closeQuietly(input);
         input = null;
         closeQuietly(window);

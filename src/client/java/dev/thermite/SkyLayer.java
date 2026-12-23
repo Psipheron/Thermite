@@ -313,20 +313,39 @@ final class SkyLayer implements AutoCloseable {
 
         int pitch = LAYOUT.pitch();
         byte[] vertices = new byte[2 * 4 * pitch];
-        int written = quad(vertices, 0, frame, sky.sunAngle, 30f, 100f);
-        int count = 4;
+        // `quad` writes nothing and returns the offset it was given when the body is behind the
+        // eye, so the count of quads actually written is not the count of bodies asked for. It
+        // used to be assumed: with the sun behind the camera and the moon up, the first quad
+        // wrote nothing, the buffer length was 0, and `createBuffer` refused it - which threw out
+        // of the frame loop and stopped the window for the rest of that run.
+        int written = 0;
+        int quads = 0;
+        int afterSun = quad(vertices, written, frame, sky.sunAngle, 30f, 100f);
+        if (afterSun > written) {
+            written = afterSun;
+            quads++;
+        }
         if (moonTexture != null) {
-            written = quad(vertices, written, frame, sky.moonAngle, 20f, 100f);
-            count = 8;
+            int afterMoon = quad(vertices, written, frame, sky.moonAngle, 20f, 100f);
+            if (afterMoon > written) {
+                written = afterMoon;
+                quads++;
+            }
         }
         // Where the two quads land, in screen pixels. "The sky layer draws nothing" and "the
         // sky layer draws the moon behind the camera" produce the same picture and are
-        // different bugs; this tells them apart from the log rather than from a guess.
+        // different bugs; this tells them apart from the log rather than from a guess. It is
+        // logged before the early return below, because a frame with nothing in the sky is a
+        // state worth being able to see rather than a silence.
         if (drawnFrames % 120 == 0) {
-            log.info("Thermite: sky layer — sun {} moon {}, angle sun={} moon={}",
+            log.info("Thermite: sky layer — sun {} moon {}, {} of 2 quads written, "
+                            + "angle sun={} moon={}",
                     box(vertices, 0, pitch, frame), moonTexture == null ? "none (no phase)"
-                            : box(vertices, 4 * pitch, pitch, frame), sky.sunAngle,
+                            : box(vertices, 4 * pitch, pitch, frame), quads, sky.sunAngle,
                     sky.moonAngle);
+        }
+        if (quads == 0) {
+            return;
         }
         short[] indices = {0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4};
 
@@ -334,7 +353,7 @@ final class SkyLayer implements AutoCloseable {
         SdlGpuBuffer indexBuffer = null;
         try {
             SdlGpuUpload.bytes(device, vertexBuffer, 0, vertices, 0, written, "sky vertices");
-            int indexCount = count == 8 ? 12 : 6;
+            int indexCount = quads == 2 ? 12 : 6;
             indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX,
                     indexCount * Short.BYTES);
             SdlGpuUpload.shorts(device, indexBuffer,
@@ -347,7 +366,7 @@ final class SkyLayer implements AutoCloseable {
             pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
             pass.bindFragmentSamplers(0, sun, sampler);
             pass.drawIndexedPrimitives(6, 1, 0, 0, 0);
-            if (count == 8) {
+            if (quads == 2) {
                 pass.bindFragmentSamplers(0, moonTexture, sampler);
                 // The indices are absolute already (4, 5, 6, 6, 7, 4 for the second quad), so
                 // the draw must not add a vertex offset on top: doing both read past the end

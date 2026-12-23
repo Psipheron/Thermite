@@ -9,6 +9,7 @@
     "FogRendererMixin",
     "GizmoPrimitivesMixin",
     "GuiRendererMixin",
+    "InputConstantsMixin",
     "ItemFeatureRendererMixin",
     "ItemInHandRendererMixin",
     "LevelRendererMixin",

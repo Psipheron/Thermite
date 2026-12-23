@@ -168,6 +168,12 @@ loom {
 			if (project.hasProperty('thermiteDualWindow')) {
 				property 'thermite.dualWindow', 'true'
 			}
+			// The game's key polls come from the SDL window instead of GLFW. Stage 1 of
+			// docs/one-window.md: the player can walk while the SDL window has the keyboard,
+			// and cannot turn, because the mouse still belongs to GLFW.
+			if (project.hasProperty('thermiteInput')) {
+				property 'thermite.sdlInput', 'true'
+			}
 			// Which save the renderer is allowed to draw. The whole-view property pins
 			// "Thermite Test"; this overrides it so a world made by hand can be used:
 			//   -PthermiteTestWorld="New World (1)"
