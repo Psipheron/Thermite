@@ -247,6 +247,17 @@ only; the model view is `R * translate(this frame's offset)`, and the startup ch
 against the baked vertex (1.9e-06 apart) and against the same cloud from two positions in a cell
 (12.0 blocks against -5.75 for the stale origin).
 
+### One near cloud still draws faces the game's frame does not
+
+With the cull and the depth write in place, the same frame from both renderers agrees on the sun's
+glow, on the cloud edges and on the sky where the white slab used to be - except on the nearest
+cloud at the bottom of the frame, where our faces are darker than the game's. `buildExtrudedCell`
+emits, per cell, an up face unless the camera is below the layer, a down face unless it is above,
+side faces only on the far half of the grid and only where the neighbour is empty, and all six faces
+with flag 16 for the 3x3 cells around the camera. Those flag-16 faces are the "inside" ones the
+shader reverses the winding of, and they are the first thing to count: the capture already logs a
+histogram of `flags & 7` and could log `flags & 16` beside it.
+
 ### No hurt tint
 
 Vanilla tints the whole screen red with `renderVignette`/`hurt` overlay in the GUI pass. That is a

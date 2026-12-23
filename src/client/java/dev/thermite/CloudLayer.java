@@ -132,13 +132,18 @@ final class CloudLayer implements AutoCloseable {
             pipeline = device.createGraphicsPipeline(SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
                     colourFormat, depthFormat,
                     LAYOUT.toVertexInput(vsCompiled.reflection().inputs()),
-                    vs, fs, SDL_GPU_CULLMODE_NONE,
+                    vs, fs, SDL_GPU_CULLMODE_BACK,
                     // Vanilla's cloud pipeline blends ({@code BlendFunction.TRANSLUCENT}): the
                     // fragment shader fades a cloud's alpha out with the fog distance, and that
-                    // fade is the blending, not a colour. Depth-tested, because the terrain in
-                    // front of a cloud has to win; not depth-written, because a cloud must not
-                    // occlude what is drawn after it.
-                    /* blend= */ true, /* depthWrite= */ false, /* depthTest= */ true);
+                    // fade is the blending, not a colour. It is also culled and depth-written,
+                    // which is what `RenderPipelines.CLOUDS` gets without asking: the builder
+                    // defaults `cull` and `writeDepth` to true, and only `FLAT_CLOUDS` calls
+                    // `withCull(false)`. Without the cull a cloud shows its far faces through its
+                    // near ones, and `core/rendertype_clouds.vsh` gives the far top face a colour
+                    // of 1.0 against the near bottom face's 0.7 - a white slab where the game
+                    // shows sky. Without the depth write the near faces cannot cover the far ones
+                    // even where they do overlap.
+                    /* blend= */ true, /* depthWrite= */ true, /* depthTest= */ true);
         } catch (Throwable t) {
             fs.close();
             vs.close();

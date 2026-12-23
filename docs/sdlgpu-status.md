@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including sixty-six conclusions that were wrong and are
+than re-deriving it — including sixty-seven conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -2456,6 +2456,14 @@ travels with the player and jumps a cell back at each boundary: up to twelve blo
 between rebuilds. The vertices now hold cell coordinates only and the model view is
 `R * translate(this frame's offset)`, which the startup check scores against the baked vertex
 (1.9e-06) and against the same cloud seen from two positions in a cell (12.0 blocks against -5.75).
+
+**Clouds must not write depth, and culling them would hide them.** `RenderPipelines.CLOUDS` asks for
+neither: `RenderPipeline.Builder.build()` defaults `cull` and `writeDepth` to true, and `FLAT_CLOUDS`
+- the pipeline for clouds with "fancy" off - is the one that calls `withCull(false)`. Drawn with
+`SDL_GPU_CULLMODE_NONE` and no depth write, a cloud showed its own far faces through its near ones,
+and `core/rendertype_clouds.vsh` gives the far top face `1.0` against the near bottom face's `0.7`:
+a white slab across the sky, and across the sun where one landed there. The frame now has the same
+cloud faces as the game's own, from the same cells in the same frame.
 
 ## Why we are not claiming Minecraft's window
 
