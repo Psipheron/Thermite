@@ -219,6 +219,7 @@ public final class WholeViewWindow {
     private long referenceTakenMillis;
     private boolean referenceCompared;
     private boolean screenOpened;
+    private boolean hitboxesOn;
     private boolean debugLayersDone;
 
     /**
@@ -281,6 +282,17 @@ public final class WholeViewWindow {
 
     private static final boolean DUAL_WINDOW =
             Boolean.parseBoolean(System.getProperty("thermite.dualWindow", "true"));
+
+    /**
+     * Turns on F3+B's hitbox overlay, which is a keypress this cannot press.
+     *
+     * <p>F3+B is not a render path with a flag of its own: it toggles the
+     * {@code ENTITY_HITBOXES} debug entry, which is what makes the debug renderer emit its
+     * gizmos. Toggling that entry is the same state the keypress writes, so the lines drawn are
+     * the ones a human would see rather than a lookalike.
+     */
+    private static final boolean HITBOXES =
+            Boolean.parseBoolean(System.getProperty("thermite.hitboxes", "false"));
 
     private static final boolean OPEN_INVENTORY =
             Boolean.parseBoolean(System.getProperty("thermite.openInventory", "false"));
@@ -544,6 +556,13 @@ public final class WholeViewWindow {
                         + "pearl spawned, to exercise the particle and item-entity programs; "
                         + "the line program is exercised by whatever vanilla draws as lines");
             }
+        }
+        if (HITBOXES && !hitboxesOn && frames > 20) {
+            hitboxesOn = true;
+            boolean on = minecraft.debugEntries.toggleStatus(
+                    net.minecraft.client.gui.components.debug.DebugScreenEntries.ENTITY_HITBOXES);
+            log.info("Thermite: SDL window view — hitbox overlay toggled {}, as F3+B does",
+                    on ? "on" : "off");
         }
         if (OPEN_INVENTORY && !screenOpened && frames > 130 && minecraft.player != null) {
             screenOpened = true;

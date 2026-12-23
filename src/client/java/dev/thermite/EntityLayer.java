@@ -641,9 +641,15 @@ final class EntityLayer implements AutoCloseable {
                 }
                 continue;
             }
-            int count = batch.indexCount() > 0 ? batch.indexCount()
-                    : batch.kind() == EntityCapture.Kind.LINES
-                            ? batch.vertexCount()
+            // A line list is indexed 0, 1, 2, 3, ... — one index per vertex, two per line,
+            // whatever index buffer the mesh carries. The buffer the game hands over for the
+            // gizmo lines holds the *quad* pattern (0,1,2, 2,3,0 per four vertices: 408 indices
+            // for 272 vertices), and drawing that as a line list connects 0-1, 2-2, 3-0, ... so
+            // every hitbox came out as a web of lines running back to one vertex - the bug that
+            // read as "lines connect to the crosshair".
+            boolean lineList = batch.kind() == EntityCapture.Kind.LINES;
+            int count = lineList ? batch.vertexCount()
+                    : batch.indexCount() > 0 ? batch.indexCount()
                             : (batch.vertexCount() / 4) * 6;
             packed.add(new Packed(batch, vertices, vertexBytes, indexCount, count));
             vertexBytes += batch.vertices().length;
@@ -722,7 +728,11 @@ final class EntityLayer implements AutoCloseable {
                 forceFullLight(vertexData, vertexOffset, batch);
             }
             int base = entry.vertexBase();
-            if (batch.indices() != null) {
+            if (batch.kind() == EntityCapture.Kind.LINES) {
+                for (int k = 0; k < entry.count(); k++) {
+                    indexData[indexOffset + k] = (short) (base + k);
+                }
+            } else if (batch.indices() != null) {
                 if (batch.indices32()) {
                     java.nio.IntBuffer source = ByteBuffer.wrap(batch.indices())
                             .order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
@@ -735,10 +745,6 @@ final class EntityLayer implements AutoCloseable {
                     for (int k = 0; k < entry.count(); k++) {
                         indexData[indexOffset + k] = (short) ((source.get(k) & 0xFFFF) + base);
                     }
-                }
-            } else if (batch.kind() == EntityCapture.Kind.LINES) {
-                for (int k = 0; k < entry.count(); k++) {
-                    indexData[indexOffset + k] = (short) (base + k);
                 }
             } else {
                 // Vanilla leaves the index buffer null for quad batches and lets the

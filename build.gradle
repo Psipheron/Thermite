@@ -122,6 +122,10 @@ loom {
 			if (project.hasProperty('thermiteParticleWorld')) {
 				property 'thermite.particleViewSpace', 'false'
 			}
+			// The F3+B hitbox overlay, toggled the way the keypress toggles it.
+			if (project.hasProperty('thermiteHitboxes')) {
+				property 'thermite.hitboxes', 'true'
+			}
 			// Aim the camera at the sky every frame, to photograph the sun and the moon.
 			if (project.hasProperty('thermiteLookUp')) {
 				property 'thermite.lookUp', 'true'
