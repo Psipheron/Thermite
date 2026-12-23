@@ -135,13 +135,11 @@ final class SkyLayer implements AutoCloseable {
                     SdlGpuGraphicsPipeline.BlendState.of(SDL_GPU_BLENDFACTOR_SRC_ALPHA,
                             SDL_GPU_BLENDFACTOR_ONE, SDL_GPU_BLENDFACTOR_ONE,
                             SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA),
-                    // Depth tested, but not depth writing: the sun and moon are drawn after the
-                    // clouds (see WholeViewWindow), and the clouds do not write depth either, so
-                    // this keeps the hills in front of the sun while letting the sun through a
-                    // cloud. Depth testing off, which is what this was, drew the sun over the
-                    // clouds; drawing it *before* them let a 75%-alpha cloud wash the sun out to
-                    // a white patch. Neither is what a cloud in front of the sun should look
-                    // like, and this is the one that keeps the sun visible.
+                    // Depth tested, not written, and drawn after the clouds: a cloud writes no
+                    // depth, so the sun is not painted out by one, while the terrain does, so a
+                    // hill still hides the sun. The white *square* that used to appear when a
+                    // cloud touched the sun was not blending at all - it was the mip chain, six
+                    // levels of a 32x32 disc averaging to one texel (see the texture load).
                     /* depthWrite= */ false, /* depthTest= */ true);
             sun = load(device, log, "textures/environment/celestial/sun.png");
             moon = null;   // the phase's own sprite is chosen at draw time
@@ -201,13 +199,12 @@ final class SkyLayer implements AutoCloseable {
                 log.warn("Thermite: sky sprite dump failed ({})", String.valueOf(t));
             }
             try (var arena = java.lang.foreign.Arena.ofConfined()) {
-                // Mip levels, because the sprite is magnified many times over: a 32x32 disc
-                // stretched across a 60-block quad is a couple of dozen pixels per texel, so
-                // without levels the glow's rings come out as wide flat terraces that meet the
-                // quad's edge at full strength - the square. Generating them needs the texture
-                // to be a colour target as well, which SDL asserts on.
-                int levels = 1 + Integer.numberOfTrailingZeros(
-                        Integer.highestOneBit(Math.max(image.getWidth(), image.getHeight())));
+                // One level, no mip chain: six levels average a 32x32 disc down to one texel, and a
+                // quad that samples that texel is a uniform square however it is blended. Removing
+                // the chain did not turn the sun into a disc on its own - the sprite written to
+                // run/thermite-celestial-sun.png is a disc, so what is left is in the draw, not in
+                // the texture - but a mip chain that ends at one texel cannot be part of the answer.
+                int levels = 1;
                 SdlGpuTexture texture = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
                         SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                         SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
@@ -235,20 +232,12 @@ final class SkyLayer implements AutoCloseable {
                 }
                 SdlGpuUpload.rgba8Texture(device, texture, rgba, image.getWidth(),
                         image.getHeight(), id.toString());
-                var cmdbuf = device.acquireCommandBuffer();
-                cmdbuf.generateMipmaps(texture);
-                java.lang.foreign.MemorySegment fence = cmdbuf.submitAndAcquireFence();
-                try {
-                    cmdbuf.waitForFence(fence);
-                } finally {
-                    SDL_ReleaseGPUFence.invokeExact(device.handle(), fence);
-                }
                 return texture;
             }
         }
     }
 
-    /** Draws the sun and moon for this frame, before the world. */
+    /** Draws the sun and moon for this frame, after the clouds and before the weather. */
     void draw(SdlGpuRenderPass pass, FrameState.Frame frame, BlockAtlas.Snapshot atlas)
             throws Throwable {
         SkyRenderState sky = SkyCapture.latest();

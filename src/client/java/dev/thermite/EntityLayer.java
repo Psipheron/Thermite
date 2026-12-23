@@ -283,11 +283,14 @@ final class EntityLayer implements AutoCloseable {
         // The entity program is a cutout: opaque for the depth buffer, no blending. The
         // item program is translucent in vanilla and its shader already discards alpha
         // below 0.1.
-        // Lines are a different topology, and getting that wrong is not a subtle wrong
-        // pixel: a line list drawn as triangles connects vertices that never formed a
-        // triangle, so an F3+B box comes out as a web between entities.
-        int topology = kind == EntityCapture.Kind.LINES
-                ? SDL_GPU_PRIMITIVETYPE_LINELIST : SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        // Every batch here is triangles, the lines included. A gizmo line is four vertices - the
+        // two ends, each duplicated for the two sides of the line - and its mesh carries the quad
+        // index pattern: the run that measured it reads 1856 vertices with 2784 indices, and
+        // 1856 / 4 * 6 is 2784. `rendertype_lines` turns each vertex into a screen-space offset
+        // with `gl_VertexID % 2`, which is what makes the quad 1-2 px wide. Drawn as a LINELIST
+        // instead - with or without those indices - the pairs land between vertices that never
+        // formed a line, which is the web of lines that F3+B has been drawing.
+        int topology = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
         // Whether a batch blends is a property of its render type, not of its program: the
         // item and particle programs are always translucent, the entity program is opaque for
         // `entity_solid` and `entity_cutout_no_cull` and translucent for `entity_translucent`,
@@ -684,16 +687,12 @@ final class EntityLayer implements AutoCloseable {
                 }
                 continue;
             }
-            // A line list is indexed 0, 1, 2, 3, ... — one index per vertex, two per line,
-            // whatever index buffer the mesh carries. The buffer the game hands over for the
-            // gizmo lines holds the *quad* pattern (0,1,2, 2,3,0 per four vertices: 408 indices
-            // for 272 vertices), and drawing that as a line list connects 0-1, 2-2, 3-0, ... so
-            // every hitbox came out as a web of lines running back to one vertex - the bug that
-            // read as "lines connect to the crosshair".
-            boolean lineList = batch.kind() == EntityCapture.Kind.LINES;
-            int count = lineList ? batch.vertexCount()
-                    : batch.indexCount() > 0 ? batch.indexCount()
-                            : (batch.vertexCount() / 4) * 6;
+            // Gizmo lines are quads like everything else: four vertices and six indices per line,
+            // and the mesh supplies them. A batch that somehow arrives without indices gets the
+            // quad pattern generated, never "one index per vertex" - that is the LINELIST reading
+            // that drew the web.
+            int count = batch.indexCount() > 0 ? batch.indexCount()
+                    : (batch.vertexCount() / 4) * 6;
             packed.add(new Packed(batch, vertices, vertexBytes, indexCount, count));
             vertexBytes += batch.vertices().length;
             indexCount += count;
@@ -768,11 +767,7 @@ final class EntityLayer implements AutoCloseable {
                 forceFullLight(vertexData, vertexOffset, batch);
             }
             int base = entry.vertexBase();
-            if (batch.kind() == EntityCapture.Kind.LINES) {
-                for (int k = 0; k < entry.count(); k++) {
-                    indexData[indexOffset + k] = (short) (base + k);
-                }
-            } else if (batch.indices() != null) {
+            if (batch.indices() != null) {
                 if (batch.indices32()) {
                     java.nio.IntBuffer source = ByteBuffer.wrap(batch.indices())
                             .order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();

@@ -195,6 +195,7 @@ public final class WholeViewWindow {
     private SkyLayer skyLayer;
     /** The clouds, drawn from the cells and the block the game's own cloud renderer builds. */
     private CloudLayer clouds;
+    private GizmoLayer gizmos;
     private SdlGpuSampler sampler;
     private SdlGpuSampler samplerNoMips;
     private boolean mipmapsGenerated;
@@ -261,17 +262,35 @@ public final class WholeViewWindow {
      * gizmos, emitted by {@code EntityHitboxDebugRenderer.emitGizmos} and rendered from
      * {@code DrawableGizmoPrimitives}, which is a path worth testing but is not this one.
      */
-    /** Whether to draw the sun and the moon; see the note where the layer is created. */
+    /**
+     * The sun and the moon, on by default.
+     *
+     * <p>Drawn after the clouds and depth tested, which is what keeps a cloud off the sun without
+     * keeping a hill from hiding it: a cloud writes no depth, so the sun passes over it, while the
+     * terrain does write depth, so a ridge in front of the sun still wins. That is a deliberate
+     * difference from vanilla's order — vanilla draws the sky first and lets a cloud blend over the
+     * sun — and it is the behaviour asked for: a cloud must not paint the sun out.
+     * {@code -Dthermite.skyLayer=false} turns them off.
+     */
     private static final boolean SKY_LAYER =
-            Boolean.parseBoolean(System.getProperty("thermite.skyLayer", "false"));
+            Boolean.parseBoolean(System.getProperty("thermite.skyLayer", "true"));
 
     /**
      * Whether to draw the clouds. Opt-in for the same reason as the sun and the moon: this is
      * the first path in the backend with no vertex buffer at all, and a failure looks like a
      * white slab across the sky rather than like a rendering bug.
      */
+    /**
+     * The clouds, on by default.
+     *
+     * <p>The cells and the {@code CloudInfo} block are the game's own, decoded in Java
+     * ({@code CloudLayer}, {@code CloudCapture}) and drawn through {@code core/position_color} with
+     * vanilla's translucent blend, and they were switched on by a flag while they were being
+     * verified. They are verified: the frame shows the same cloud bank the game's own frame does.
+     * The flag is still read, so {@code -Dthermite.clouds=false} turns them off.
+     */
     private static final boolean CLOUD_LAYER =
-            Boolean.parseBoolean(System.getProperty("thermite.clouds", "false"));
+            Boolean.parseBoolean(System.getProperty("thermite.clouds", "true"));
 
     /** Re-aims the camera up every frame, for photographing the sun and the moon. */
     private static final boolean LOOK_UP =
@@ -491,6 +510,11 @@ public final class WholeViewWindow {
         // later measured the HUD and said nothing about a screen.
         // Continuous while the diagnostic is on: a flame burst spawned once has burned out by
         // the time a later frame is photographed.
+        if (LOOK_UP && minecraft.player != null) {
+            // Outside the debug-layer block: aiming the camera at the sky is how the sun and the
+            // moon are photographed, and it used to require the particle diagnostic to be on.
+            minecraft.player.setXRot(-70.0f);
+        }
         if (DEBUG_LAYERS && frames > 20 && minecraft.player != null && minecraft.level != null) {
             var player = minecraft.player;
             // Three blocks in front of the camera, not at the player's feet: a burst spawned
@@ -502,9 +526,7 @@ public final class WholeViewWindow {
             // re-aims the camera at -70 degrees every frame takes the camera away from
             // whoever is using the client. This is opt-in (`-PthermiteLookUp`) for that
             // reason; without it the camera belongs to the person holding the mouse.
-            if (LOOK_UP) {
-                player.setXRot(-70.0f);
-            }
+
             // Three blocks ahead *horizontally* and half a block above the eye, so the burst
             // is neither inside the ground (which the depth test hides, correctly) nor beside
             // the camera (which the near plane clips). Both of those were measured here: along
@@ -743,6 +765,10 @@ public final class WholeViewWindow {
             clouds = CloudLayer.create(log, device, compiler, swapFormat,
                     device.preferredDepthStencilFormat());
         }
+        // The hitbox boxes, read from the game's gizmos rather than from the mesh they end up in:
+        // see GizmoCapture.
+        gizmos = GizmoLayer.create(log, device, compiler, swapFormat,
+                device.preferredDepthStencilFormat());
         // After the lightmap exists: the particle vertex shader samples it.
         weather = WeatherLayer.create(log, device, compiler, swapFormat,
                 device.preferredDepthStencilFormat(), lightmap);
@@ -890,13 +916,14 @@ public final class WholeViewWindow {
         // The cells are uploaded outside the pass: an upload submits a command buffer of its
         // own, and only when the capture has a new mesh to give.
         boolean drawClouds = clouds != null && clouds.prepare(device);
+        boolean drawGizmos = gizmos.prepare(device, frame);
         SdlGpuRenderPass pass = present.beginRenderPass(CLEAR.r(), CLEAR.g(), CLEAR.b(),
                 CLEAR.a());
         boolean ended = false;
         try {
             recordFrame(pass, frame, viewport(present.width(), present.height(), frame),
                     swapFormat, present.width(), present.height(), true, !skyOnly, drawClouds,
-                    sky, pipelines, sampler);
+                    drawGizmos, sky, pipelines, sampler);
             int[] marker = marker(present.width(), present.height());
             pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
             sky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
@@ -939,8 +966,9 @@ public final class WholeViewWindow {
      */
     private void recordFrame(SdlGpuRenderPass pass, FrameState.Frame frame, int[] viewport,
                              int format, int width, int height, boolean withGui,
-                             boolean terrain, boolean drawClouds, SolidFill fill,
-                             TerrainPipelines layers, SdlGpuSampler textures) throws Throwable {
+                             boolean terrain, boolean drawClouds, boolean drawGizmos,
+                             SolidFill fill, TerrainPipelines layers, SdlGpuSampler textures)
+            throws Throwable {
         pass.setViewport(viewport[0], viewport[1], viewport[2], viewport[3], 0f, 1f);
         long skyStarted = System.nanoTime();
         float[] skyColour = skyFillColour(frame);
@@ -991,15 +1019,22 @@ public final class WholeViewWindow {
             // weather and the entities, which are nearer and must draw over them.
             clouds.draw(pass, frame, atlas);
         }
-        // The sun and moon after the clouds, and depth tested: a cloud does not write depth,
-        // so the sun shows through a cloud instead of being washed out by one, while a hill
-        // in front of the sun still hides it. Drawing them here rather than first is also
-        // what keeps a 75%-alpha cloud from turning the sun into a white patch.
+        // The sun and moon after the clouds, depth tested and not depth writing: a cloud writes no
+        // depth, so the sun passes over it, while the terrain does write depth, so a ridge in front
+        // of the sun still hides it. Drawing them before the clouds instead - vanilla's order -
+        // costs one more uniform push before the terrain, and only four per slot take effect in one
+        // command buffer: the run that tried it drew the clouds with the sun's matrices, as large
+        // pale slabs across the frame.
         if (skyLayer != null) {
             skyLayer.draw(pass, frame, atlas);
         }
         weather.draw(pass, frame, atlas);
         entities.draw(pass, frame, atlas);
+        if (drawGizmos) {
+            // With the entities, which is where vanilla draws the debug gizmos: over the world and
+            // under the hand.
+            gizmos.draw(pass, frame, atlas);
+        }
         // The held item and the arm, after the world, the clouds, the weather and the
         // particles - which is where vanilla draws them, against a depth buffer it clears
         // first. See EntityLayer#drawHand.
@@ -1218,9 +1253,10 @@ public final class WholeViewWindow {
         // The cells are uploaded outside the pass, exactly as the window does it: an upload
         // submits a command buffer of its own. Idempotent within a frame.
         boolean drawClouds = clouds != null && clouds.prepare(device);
+        boolean drawGizmos = gizmos.prepare(device, frame);
         target.renderToRgba(CLEAR, (pass, w, h) -> {
             recordFrame(pass, frame, viewport, colourFormat, w, h, withGui, !skyOnly, drawClouds,
-                    referenceSky, referencePipelines, textureSampler);
+                    drawGizmos, referenceSky, referencePipelines, textureSampler);
             int[] marker = marker(w, h);
             pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
             referenceSky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
@@ -1487,7 +1523,7 @@ public final class WholeViewWindow {
                         + "entities {}/{} batches ({} vertices last), hand {} calls / {} in frame, particle facing min {}, delta {}, view {}, "
                         + "{} without a texture, "
                         + "{} stale ({} calls), lightmap {}, fog {}, sky {}, clouds: {}, {}, "
-                        + "GUI {}, pushes {}, "
+                        + "GUI {}, gizmos {} {} , pushes {}, "
                         + "heap {}, swapchain {}x{}, {} fps, {} ms per frame, gates {}",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
@@ -1507,6 +1543,7 @@ public final class WholeViewWindow {
                 entities.callCounts(),
                 lightmapLayer.describe(), fogDescription(frame), SkyCapture.describe(),
                 clouds == null ? "no cloud pass" : clouds.describe(),
+                gizmos.describe(), GizmoCapture.describe(),
                 CloudCapture.describe(), gui.describe(),
                 WholeViewScene.pushCounts(), heapDescription(),
                 swapchain.width(), swapchain.height(),
@@ -1570,6 +1607,8 @@ public final class WholeViewWindow {
         closeQuietly(swapchain);
         closeQuietly(weather);
         closeQuietly(entities);
+        closeQuietly(gizmos);
+        gizmos = null;
         closeQuietly(lightmapLayer);
         closeQuietly(gui);
         closeQuietly(pipelines);

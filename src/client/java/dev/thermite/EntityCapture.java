@@ -246,6 +246,19 @@ public final class EntityCapture {
                                 + "vertexFormat {}", name, texture,
                         mesh.drawState().vertexCount(), mesh.drawState().indexCount(),
                         mesh.drawState().format());
+                if (kind == Kind.LINES) {
+                    // Whether the gizmo geometry is a line list or thin quads is the difference
+                    // between one straight line and a fan of triangles between box corners, and
+                    // the counts alone do not say which: 1856 vertices with 2784 indices is
+                    // 4-vertices-6-indices per line, but it is also exactly what a list with a
+                    // stale index buffer would look like. The first indices and the first
+                    // positions say it outright.
+                    LOG.info("Thermite: gizmo batch — first indices {}, first positions {}",
+                            firstIndices(indices, indices32),
+                            firstPositions(vertices, mesh.drawState().vertexCount(),
+                                    MinecraftVertexFormats.layout(
+                                            mesh.drawState().format()).pitch()));
+                }
             }
             if (PENDING.size() >= MAX_PENDING) {
                 PENDING.clear();
@@ -468,7 +481,16 @@ public final class EntityCapture {
             return Kind.ITEM;
         }
         if (shader.endsWith("core/rendertype_lines")) {
-            return Kind.LINES;
+            // Not captured. The mesh the game hands over for a gizmo line has no index buffer and a
+            // stride that does not match its declared format (read at 23 bytes the second position
+            // comes out as (3147776, -4.4e17, 6.5e9)), so every attempt to draw it produced fans of
+            // coloured polygons. The boxes are read from the gizmos themselves instead:
+            // GizmoCapture and GizmoLayer.
+            if (REPORTED.add("lines are gizmos")) {
+                LOG.info("Thermite: gizmo lines are not captured as geometry — they are read from "
+                        + "DrawableGizmoPrimitives and drawn by GizmoLayer");
+            }
+            return null;
         }
         if (shader.endsWith("core/particle") && !shortName(String.valueOf(type)).startsWith("weather")) {
             return Kind.PARTICLE;
@@ -493,6 +515,45 @@ public final class EntityCapture {
     private static SdlGpuVertexFormat.Layout layout(
             com.mojang.blaze3d.vertex.VertexFormat format, Kind kind) {
         return MinecraftVertexFormats.layout(format);
+    }
+
+    /** The first twelve indices of a batch, as the game wrote them. */
+    private static String firstIndices(byte[] indices, boolean indices32) {
+        if (indices == null || indices.length == 0) {
+            return "none";
+        }
+        StringBuilder text = new StringBuilder();
+        if (indices32) {
+            java.nio.IntBuffer buffer = java.nio.ByteBuffer.wrap(indices)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN).asIntBuffer();
+            for (int i = 0; i < Math.min(12, buffer.limit()); i++) {
+                text.append(i > 0 ? ", " : "").append(buffer.get(i));
+            }
+        } else {
+            java.nio.ShortBuffer buffer = java.nio.ByteBuffer.wrap(indices)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+            for (int i = 0; i < Math.min(12, buffer.limit()); i++) {
+                text.append(i > 0 ? ", " : "").append(buffer.get(i) & 0xFFFF);
+            }
+        }
+        return text.toString();
+    }
+
+    /** The first eight positions of a batch, as the game wrote them. */
+    private static String firstPositions(byte[] vertices, int count, int pitch) {
+        java.nio.FloatBuffer buffer = java.nio.ByteBuffer.wrap(vertices)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+        int stride = pitch / Float.BYTES;
+        StringBuilder text = new StringBuilder();
+        for (int v = 0; v < Math.min(8, count); v++) {
+            int at = v * stride;
+            if (at + 2 >= buffer.limit()) {
+                break;
+            }
+            text.append(v > 0 ? "; " : "").append(String.format("(%.2f, %.2f, %.2f)",
+                    buffer.get(at), buffer.get(at + 1), buffer.get(at + 2)));
+        }
+        return text.toString();
     }
 
     private static Identifier textureOf(String renderTypeText) {
