@@ -15,11 +15,18 @@ public final class HandCapture {
 
     private static volatile boolean inHand;
     private static volatile int handBatches;
+    private static volatile int calls;
 
     private HandCapture() {}
 
     public static void begin() {
         inHand = true;
+        calls++;
+    }
+
+    /** How many times the game entered the hand renderer at all. */
+    public static int calls() {
+        return calls;
     }
 
     public static void end() {

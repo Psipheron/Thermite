@@ -1366,7 +1366,7 @@ public final class WholeViewWindow {
                         + "visible, {} drawn ({}; {} near plane, {} with no mesh), {} vertices, "
                         + "{} stored meshes ({} KiB), section buffers {} ({}, {} uploads), "
                         + "weather {} frames ({} vertices last), "
-                        + "entities {}/{} batches ({} vertices last), hand {} batches, particle facing min {}, delta {}, view {}, "
+                        + "entities {}/{} batches ({} vertices last), hand {} calls / {} in frame, particle facing min {}, delta {}, view {}, "
                         + "{} without a texture, "
                         + "{} stale ({} calls), lightmap {}, fog {}, {}, clouds: {}, GUI {}, pushes {}, "
                         + "heap {}, swapchain {}x{}, {} fps, {} ms per frame, gates {}",
@@ -1379,7 +1379,8 @@ public final class WholeViewWindow {
                 sectionBuffers == null ? 0 : sectionBuffers.uploads(),
                 weather.drawnFrames(),
                 weather.lastVertices(), entities.lastBatches(), entities.lastCaptured(),
-                entities.lastVertices(), entities.handInFrame(), entities.facingReport(),
+                entities.lastVertices(), HandCapture.calls(), entities.handInFrame(),
+                entities.facingReport(),
                 entities.deltaReport(),
                 viewDescription(frame),
                 entities.lastSkippedTexture(),

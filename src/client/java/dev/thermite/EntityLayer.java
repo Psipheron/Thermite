@@ -456,12 +456,8 @@ final class EntityLayer implements AutoCloseable {
         beginCalls++;
         frameBatches = EntityCapture.take();
         lastCaptured = frameBatches.size();
-        handInFrame = 0;
-        for (EntityCapture.Batch batch : frameBatches) {
-            if (batch.hand()) {
-                handInFrame++;
-            }
-        }
+        handBatches = EntityCapture.takeHand();
+        handInFrame = handBatches.size();
     }
 
     /**
@@ -473,6 +469,7 @@ final class EntityLayer implements AutoCloseable {
     private boolean handPass;
     private boolean HAND_LOGGED;
     private int handInFrame;
+    private List<EntityCapture.Batch> handBatches = List.of();
 
     /** Hand batches in the frame being drawn, for the progress line. */
     int handInFrame() {
@@ -522,11 +519,10 @@ final class EntityLayer implements AutoCloseable {
         if (!handPass) {
             drawCalls++;
         }
-        List<EntityCapture.Batch> batches = withoutParticles(frameBatches);
-        // The hand is drawn by the same code, in a pass of its own, and the world's batches must
-        // not be drawn twice or the hand drawn with them: vanilla draws the hand after everything
-        // and against a depth buffer of its own.
-        batches = handPass ? onlyHand(batches) : withoutHand(batches);
+        // The hand is drawn by the same code, in a pass of its own, from its own queue: vanilla
+        // draws the hand after everything else, against a depth buffer of its own.
+        List<EntityCapture.Batch> batches = handPass ? handBatches : withoutParticles(frameBatches);
+        batches = handPass ? batches : withoutHand(batches);
         if (batches.isEmpty()) {
             if (handPass) {
                 return;

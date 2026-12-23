@@ -112,6 +112,18 @@ public final class EntityCapture {
     private static final List<Batch> PENDING =
             Collections.synchronizedList(new ArrayList<>());
 
+    /**
+     * The hand's batches, in a queue of their own.
+     *
+     * <p>The hand is captured on the same funnel as the world, but the world's queue is taken and
+     * cleared at one instant and the hand is drawn at another. The run that measured this read
+     * `hand 1902 calls / 0 in frame` with the hand's batches created every frame - 1902 hand
+     * renders and no hand in 1902 frames. A queue of its own removes that interaction, and it is
+     * what the hand's batches should have been all along.
+     */
+    private static final List<Batch> HAND_PENDING =
+            Collections.synchronizedList(new ArrayList<>());
+
     /** Render types already reported, so the log names each one once. */
     private static final java.util.Set<String> REPORTED =
             Collections.synchronizedSet(new java.util.LinkedHashSet<>());
@@ -238,9 +250,14 @@ public final class EntityCapture {
                             mesh.drawState().vertexCount(), name, PENDING.size() + 1);
                 }
             }
-            PENDING.add(new Batch(vertices, mesh.drawState().vertexCount(), indices, indices32,
+            Batch batch = new Batch(vertices, mesh.drawState().vertexCount(), indices, indices32,
                     mesh.drawState().indexCount(), modelView, name, texture,
-                    layout(mesh.drawState().format(), kind), kind, System.nanoTime(), hand));
+                    layout(mesh.drawState().format(), kind), kind, System.nanoTime(), hand);
+            if (hand) {
+                HAND_PENDING.add(batch);
+            } else {
+                PENDING.add(batch);
+            }
         } catch (Throwable ignored) {
             // The capture must never break the frame it is observing.
         }
@@ -319,6 +336,15 @@ public final class EntityCapture {
         }
         stale = dropped;
         return fresh;
+    }
+
+    /** Takes the hand's batches for this frame; they are its own queue, not the world's. */
+    static List<Batch> takeHand() {
+        synchronized (HAND_PENDING) {
+            List<Batch> hand = List.copyOf(HAND_PENDING);
+            HAND_PENDING.clear();
+            return hand;
+        }
     }
 
     static int droppedForTexture() {
