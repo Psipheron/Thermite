@@ -180,6 +180,11 @@ final class CloudLayer implements AutoCloseable {
         if (vertices != null && sameCells(data, uploaded)) {
             return true;
         }
+        // What one rebuild costs on the frame that crosses a cell boundary. Packing is the CPU
+        // half (Java arithmetic over every vertex) and the upload is a command buffer submitted
+        // for its own sake, so the two are timed apart: a hitch worth removing is one of these,
+        // not the sum of thinking about it.
+        long rebuildStart = System.nanoTime();
         float[] info = CloudCapture.info();
         float colourR = info[0];
         float colourG = info[1];
@@ -241,6 +246,7 @@ final class CloudLayer implements AutoCloseable {
                 putFloat(packed, at + 24, MAGENTA ? 1f : alpha);
             }
         }
+        long packedAt = System.nanoTime();
         // A quad is two triangles: 0,1,2 and 2,3,0. Drawn as a plain triangle list over four
         // vertices, every quad would contribute one triangle and borrow two vertices from the
         // next one, which is a mesh of stray triangles rather than clouds.
@@ -265,11 +271,21 @@ final class CloudLayer implements AutoCloseable {
         if (previous != null) {
             previous.close();
         }
+        long uploadedAt = System.nanoTime();
         // What vanilla's shader would place from these cells, once per rebuild: the picture can
-        // then be compared against a geometry instead of against a feeling.
-        org.slf4j.LoggerFactory.getLogger("thermite").info("Thermite: cloud quads — {}",
-                CloudCapture.geometryReport());
+        // then be compared against a geometry instead of against a feeling. The two timings are
+        // beside it because the question "should this rebuild be made cheaper" is a question
+        // about milliseconds, and a frame is 11 of them.
+        org.slf4j.LoggerFactory.getLogger("thermite").info(
+                "Thermite: cloud quads — {} ({} quads packed in {} ms, uploaded in {} ms, "
+                        + "{} KiB)", CloudCapture.geometryReport(), count,
+                millis(packedAt - rebuildStart), millis(uploadedAt - packedAt),
+                packed.length / 1024);
         return true;
+    }
+
+    private static String millis(long nanos) {
+        return String.format("%.1f", nanos / 1e6);
     }
 
     /** Whether the cells on offer are the ones already on the GPU, byte for byte. */

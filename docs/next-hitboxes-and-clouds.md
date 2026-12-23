@@ -247,6 +247,33 @@ only; the model view is `R * translate(this frame's offset)`, and the startup ch
 against the baked vertex (1.9e-06 apart) and against the same cloud from two positions in a cell
 (12.0 blocks against -5.75 for the stale origin).
 
+### The cloud mesh is still re-packed at every cell boundary
+
+Recorded from a reader's note, and true of the game's own path: in vanilla, crossing a cloud cell
+boundary makes `CloudRenderer.buildMesh` regenerate every cell on the CPU - 10,296 quads, 41,184
+vertices, a megabyte of buffer - and re-upload it. The note's fix is the one this renderer already
+takes for the *other* half of the same problem: upload the grid once and pass the camera-relative
+X/Z scroll as a uniform. That is what `CloudLayer.draw` does now - the vertices hold cell
+coordinates and the grid origin is `R * translate(offset)` in the model view - so a camera moving
+*within* a cell costs no rebuild at all, and the measured run shows it: 2 rebuilds in 7,563
+preparations (`clouds: drawn 7563 frames, 10164 quads last, rebuilt 2 of 7563 preparations`).
+
+What is left is the rebuild that a boundary still causes, and it is a different cost: not a frame
+cost but a hitch, one re-pack of ~10,176 quads and two new buffers (vertex and index) on the frame
+the boundary is crossed. Three ways to remove it, cheapest first:
+
+1. **Time it before touching it.** Done, and it is one log line per rebuild: `prepare` now measures
+   the pack and the upload apart and prints both, with the vertex bytes, beside the geometry report.
+   The next run's `Thermite: cloud quads — ... (10176 quads packed in X ms, uploaded in Y ms, 1113
+   KiB)` is the number that decides whether items 2 and 3 are worth writing.
+2. **Keep the index buffer.** `SdlGpuQuadIndex.expand` re-generates the same 0,1,2/2,3,0 pattern for
+   every quad on every rebuild; its length only changes when the quad count does.
+3. **Ring update.** Build the grid with one cell of slack on each side and, on a boundary, rewrite
+   only the row and column that changed instead of all of it. That is the note's static-buffer idea
+   taken all the way, and it needs the capture to say *which* cells changed rather than handing out
+   a new array - the comparison `CloudLayer.sameCells` already does content-wise would have to
+   become a diff.
+
 ### One near cloud still draws faces the game's frame does not
 
 With the cull and the depth write in place, the same frame from both renderers agrees on the sun's
