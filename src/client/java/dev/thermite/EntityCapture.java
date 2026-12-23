@@ -264,9 +264,10 @@ public final class EntityCapture {
                     || (kind == Kind.ITEM
                             && nearOrigin(vertices, mesh.drawState().vertexCount(),
                                     layout(mesh.drawState().format(), kind).pitch()));
-            if (!submittedItem && kind == Kind.ITEM && nearOrigin(vertices,
+            boolean nearCamera = kind == Kind.ITEM && nearOrigin(vertices,
                     mesh.drawState().vertexCount(),
-                    layout(mesh.drawState().format(), kind).pitch())) {
+                    layout(mesh.drawState().format(), kind).pitch());
+            if (!submittedItem && nearCamera) {
                 // The two matrices that could place this batch, and the vertex they would move:
                 // written once so the choice between them is arithmetic rather than a guess.
                 java.nio.FloatBuffer first = java.nio.ByteBuffer.wrap(vertices)

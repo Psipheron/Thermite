@@ -30,6 +30,7 @@ public final class HandCapture {
     private static volatile boolean ITEM_DUMPED;
     private static volatile boolean ITEM_LOGGED;
     private static volatile int itemSubmits;
+    private static volatile long itemPoseNanos;
 
     private HandCapture() {}
 
@@ -100,6 +101,7 @@ public final class HandCapture {
         itemContext = context.name();
         itemPose = matrix(poseStack.last().pose());
         com.mojang.blaze3d.systems.RenderSystem.getModelViewMatrix().get(itemModelView);
+        itemPoseNanos = System.nanoTime();
         itemSubmits++;
         describeSubmit();
     }
@@ -125,6 +127,42 @@ public final class HandCapture {
     /** {@code ModelViewMat} as it stands while the submit is being drawn, column-major. */
     public static float[] itemModelView() {
         return itemModelView;
+    }
+
+    /**
+     * The model view a held item has to be drawn with: the frame's own, with the submit's pose
+     * multiplied in.
+     *
+     * <p>The arm's vertices arrive with their pose applied - the model submitter bakes it - but
+     * the item's do not: `ItemRenderer` writes the quads in model space and vanilla places them
+     * with the pose the executor set on its PoseStack. Drawn with the frame's model view alone a
+     * wind charge filled a quarter of the window, which is a one-block model at unit scale an
+     * arm's length from the eye. This is the missing factor.
+     *
+     * <p>Stale poses are refused: a frame that has not submitted an item for a second (a screen,
+     * a third-person camera) falls back to the frame's own matrix rather than drawing the hand
+     * with someone else's placement.
+     */
+    public static float[] itemModelView(float[] drawModelView) {
+        if (itemPoseNanos == 0 || System.nanoTime() - itemPoseNanos > 1_000_000_000L) {
+            return drawModelView;
+        }
+        return multiply(drawModelView, itemPose);
+    }
+
+    /** Column-major 4x4 product, {@code a * b}. */
+    private static float[] multiply(float[] a, float[] b) {
+        float[] out = new float[16];
+        for (int column = 0; column < 4; column++) {
+            for (int row = 0; row < 4; row++) {
+                float sum = 0;
+                for (int k = 0; k < 4; k++) {
+                    sum += a[k * 4 + row] * b[column * 4 + k];
+                }
+                out[column * 4 + row] = sum;
+            }
+        }
+        return out;
     }
 
     /** Column-major copy of a JOML matrix. */

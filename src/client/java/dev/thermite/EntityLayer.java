@@ -478,7 +478,12 @@ final class EntityLayer implements AutoCloseable {
      */
     /** True while {@link #drawHand} is drawing: see {@link #pipeline} for the depth state. */
     private boolean handPass;
-    private boolean HAND_LOGGED;
+    /** Render types whose hand batch has been dumped, so the arm and the item both report. */
+    private static final java.util.Set<String> HAND_CANDIDATE_LOGGED =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    private static final java.util.Set<String> HAND_DUMPED =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>());
     private int frames;
     private int handInFrame;
     private List<EntityCapture.Batch> handBatches = List.of();
@@ -561,8 +566,8 @@ final class EntityLayer implements AutoCloseable {
         // as many chunks as the budget needs, in capture order, and each chunk is uploaded
         // and drawn with the same per-batch state - so a chunk boundary costs a buffer bind,
         // not a state flush.
-        if (handPass && !HAND_LOGGED) {
-            HAND_LOGGED = true;
+        if (handPass && batches.get(0) != null
+                && HAND_DUMPED.add(batches.get(0).renderType())) {
             EntityCapture.Batch first = batches.get(0);
             java.nio.FloatBuffer f = java.nio.ByteBuffer.wrap(first.vertices(), 0,
                     Math.min(36, first.vertices().length)).order(java.nio.ByteOrder.LITTLE_ENDIAN)
@@ -591,16 +596,34 @@ final class EntityLayer implements AutoCloseable {
             float iy = identity[1] * rawX + identity[5] * rawY + identity[9] * rawZ + identity[13];
             float iz = identity[2] * rawX + identity[6] * rawY + identity[10] * rawZ + identity[14];
             float[] p = frame.projection();
-            log.info("Thermite: hand clip — raw ({}, {}, {}), posed ({}, {}, {}) at ndc {}, "
-                            + "unposed ({}, {}, {}) at ndc {}",
-                    String.format("%.3f", rawX), String.format("%.3f", rawY),
-                    String.format("%.3f", rawZ),
-                    String.format("%.3f", px), String.format("%.3f", py),
-                    String.format("%.3f", pz),
-                    ndc(p[0] * px, p[5] * py, p[10] * pz + p[14], -pz),
-                    String.format("%.3f", ix), String.format("%.3f", iy),
-                    String.format("%.3f", iz),
-                    ndc(p[0] * ix, p[5] * iy, p[10] * iz + p[14], -iz));
+            // Where the first vertex lands under each candidate transform, as the GPU would
+            // compute it. Four candidates, one line: the batch's own model view, with the submit
+            // pose multiplied in, the pose alone, and the identity. "Drawn but invisible" and
+            // "drawn in the wrong place" are both decided by which of these lands inside |x|,|y|
+            // < 1 with a positive w.
+            float[] own = first.modelView() != null ? first.modelView() : WholeViewScene.IDENTITY;
+            float[] submitPose = dev.thermite.HandCapture.itemPose();
+            float[] withPose = dev.thermite.HandCapture.itemModelView(own);
+            float[] projection = frame.projection();
+            // Every candidate transform, scored on every vertex of the batch rather than on the
+            // first one: what fraction of them end up inside the frustum, and where the batch's
+            // centre lands. "Drawn but invisible" is a fraction of zero with a positive w;
+            // "drawn in the wrong place" is a positive fraction with the centre outside.
+            float[] poseForScore = dev.thermite.HandCapture.itemPose();
+            float[] projectionForScore = frame.projection();
+            String[] names = {"model view", "its transpose", "frame view", "identity",
+                    "model view * pose"};
+            float[][] candidates = {own, transpose3(own), frame.view(), WholeViewScene.IDENTITY,
+                    dev.thermite.HandCapture.itemModelView(own)};
+            for (int c = 0; c < candidates.length; c++) {
+                log.info("Thermite: hand candidate — {} {}: {}", first.renderType(), names[c],
+                        score(first, candidates[c], projectionForScore));
+            }
+            if (HAND_CANDIDATE_LOGGED.add(first.renderType())) {
+                log.info("Thermite: hand batch — {} of {}, {} vertices, pose {}",
+                        first.renderType(), first.kind(), first.vertexCount(),
+                        java.util.Arrays.toString(poseForScore));
+            }
         }
         int drawn = 0;
         int noTexture = 0;
@@ -668,18 +691,13 @@ final class EntityLayer implements AutoCloseable {
         for (Packed entry : packed) {
             EntityCapture.Batch batch = entry.batch();
             System.arraycopy(batch.vertices(), 0, vertexData, vertexOffset, batch.vertices().length);
-            if (batch.hand()) {
-                // The hand's vertices are camera-relative like the world's, and the two hand
-                // paths do not agree on which way z runs: the arm arrives through the model
-                // submitter with z positive towards the viewer (the dump reads (-0.627, -1.523,
-                // 0.124), which the projection rejects as behind the near plane), while the held
-                // item arrives through the item submitter already in view space with z negative
-                // away from it. Flipping both put the item behind the camera - drawn, depth
-                // rejected, invisible - and flipping neither put the arm there. The batch's own
-                // vertices say which it is.
-                orientHand(vertexData, vertexOffset, batch, name -> log.info(
-                        "Thermite: hand orientation — {}", name));
-            }
+            // No axis flip for the hand. It had one because a run showed the arm's first vertex at
+            // z = +0.124 and the projection rejects that as behind the camera - but that vertex
+            // was in a space the draw never uses. Scoring every candidate on every vertex of both
+            // batches says what the space is: with the frame's own view matrix the arm has 100% of
+            // its vertices inside the frustum (centre 0.17, -0.54) and the held item 83% (centre
+            // 0.71, -0.59); with the captured model view, its transpose, the identity or the
+            // submit pose multiplied in, both are 0%. A flip would move them back out again.
             if (batch.kind() == EntityCapture.Kind.PARTICLE
                     && PACKED_LOGGED.add("packed " + batch.renderType())) {
                 // The three places one vertex exists: the batch the capture built, the packed
@@ -712,16 +730,18 @@ final class EntityLayer implements AutoCloseable {
                         rawPosition(vertexData, vertexOffset, batch),
                         expectedBurst(frame));
             }
-            // The hand's vertices already carry the transform that places them. `ItemRenderer`
-            // multiplies the submit's pose into every vertex it writes, so a held spear arrives
-            // at the camera-relative position vanilla gives it - and baking the model view the
-            // capture recorded on top of that rotates a correct model by the camera's own
-            // rotation. That is what put the spear on the wrong side and swung it the wrong way
-            // when the camera turned. Vanilla draws the hand with an identity model view; so
-            // does this.
+            // The hand is drawn with the model view the game set for it. That matrix is recorded
+            // as the batch's own - `ModelViewMat` while the hand was being submitted, and the same
+            // one at the draw - and it is what vanilla multiplies the submitted model by. Two
+            // attempts at "explaining" it failed: the identity left the arm pointing where the
+            // camera pointed (a third of a turn off), and its transpose put the arm out of the
+            // frame entirely. The z question above is separate and still applies.
+            // The hand is drawn with the frame's view matrix, like the world: the same score says
+            // the captured model view is a different matrix again for the arm (0% on screen) and
+            // numerically the frame's for the item.
             float[] matrix = batch.kind() == EntityCapture.Kind.PARTICLE
                     ? particleMatrix(batch, frame)
-                    : batch.hand() ? WholeViewScene.IDENTITY
+                    : batch.hand() ? frame.view()
                             : batch.modelView() != null ? batch.modelView() : frame.view();
             bake(vertexData, vertexOffset, batch.vertexCount(), matrix, batch.layout());
             if (batch.kind() == EntityCapture.Kind.PARTICLE && FORCE_PARTICLE_LIGHT) {
@@ -832,11 +852,6 @@ final class EntityLayer implements AutoCloseable {
         // pass that binds one atlas for all of them paints those quads from the wrong image,
         // which is why broken dirt came out grey.
         for (Identifier particleAtlas : particleTextures()) {
-            // Per layer, because the layers are not in the same frame. The flame layer's first
-            // vertex sits around z = +2.5 - a point in front of the eye - and the block layer's
-            // sits at z = -0.065, on the camera plane itself. Rotating the second one swings it
-            // across the camera, which is the wrong-side shift that shows on broken dirt and not
-            // on flames.
             float[] matrix = particleAtlas.getPath().contains("blocks")
                     ? WholeViewScene.IDENTITY : particleTranspose(frame);
             drawParticlesWith(pass, frame, atlas, matrix, -1, particleAtlas);
@@ -960,6 +975,16 @@ final class EntityLayer implements AutoCloseable {
      * was drawn as black polygons at the frame's edges, half clipped. The particle capture needed
      * the same flip for the same reason.
      */
+
+    /** A vertex through a column-major matrix and the frame's projection, as NDC. */
+    private static String ndcOf(float x, float y, float z, float[] m, float[] projection) {
+        float px = m[0] * x + m[4] * y + m[8] * z + m[12];
+        float py = m[1] * x + m[5] * y + m[9] * z + m[13];
+        float pz = m[2] * x + m[6] * y + m[10] * z + m[14];
+        return ndc(projection[0] * px, projection[5] * py,
+                projection[10] * pz + projection[14], -pz);
+    }
+
     /**
      * A clip-space triple as NDC, with the w component named: the perspective divide is where an
      * off-screen vertex stops looking like a coordinate and starts looking like a number.
@@ -972,33 +997,61 @@ final class EntityLayer implements AutoCloseable {
     }
 
     /**
-     * Points a hand batch's z the way this projection expects, decided by the batch's own mean z.
+     * How a matrix treats a batch: the fraction of vertices with a positive w inside the
+     * frustum, and the mean NDC of the whole batch.
      *
-     * <p>See the call site: the model-submitted arm and the item-submitted held item arrive with
-     * opposite z conventions, and no single assumption covers both. The mean is the honest
-     * measurement available at draw time, and it is reported once per render type so that the
-     * next surprise is a line in the log rather than a shape that is not there.
+     * <p>This is what "on screen" means for geometry that is drawn but not seen: a vertex with
+     * w &lt; 0 is behind the camera, and one with |x| or |y| &gt; 1 is outside the frame. Counting
+     * the batch says which of them is the case, where looking at one vertex says whichever the
+     * first vertex happens to be.
      */
-    private void orientHand(byte[] data, int offset, EntityCapture.Batch batch,
-                            java.util.function.Consumer<String> report) {
+    private static String score(EntityCapture.Batch batch, float[] m, float[] projection) {
+        byte[] vertices = batch.vertices();
+        java.nio.ByteBuffer buffer = java.nio.ByteBuffer.wrap(vertices)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
         int pitch = batch.layout().pitch();
-        int stride = pitch / Float.BYTES;
-        java.nio.FloatBuffer floats = ByteBuffer.wrap(data, offset, batch.vertexCount() * pitch)
-                .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
-        double sum = 0;
-        int sampled = Math.min(batch.vertexCount(), 256);
-        for (int v = 0; v < sampled; v++) {
-            sum += floats.get(v * stride + 2);
+        int count = batch.vertexCount();
+        int inside = 0;
+        int sampled = 0;
+        double sx = 0, sy = 0;
+        for (int v = 0; v < count; v += 4) {
+            int at = v * pitch;
+            if (at + 12 > vertices.length) {
+                break;
+            }
+            float x = buffer.getFloat(at);
+            float y = buffer.getFloat(at + 4);
+            float z = buffer.getFloat(at + 8);
+            float px = m[0] * x + m[4] * y + m[8] * z + m[12];
+            float py = m[1] * x + m[5] * y + m[9] * z + m[13];
+            float pz = m[2] * x + m[6] * y + m[10] * z + m[14];
+            float w = -pz;
+            sampled++;
+            if (w > 1e-4f) {
+                float nx = projection[0] * px / w;
+                float ny = projection[5] * py / w;
+                sx += nx;
+                sy += ny;
+                if (Math.abs(nx) <= 1f && Math.abs(ny) <= 1f) {
+                    inside++;
+                }
+            }
         }
-        double mean = sampled == 0 ? 0 : sum / sampled;
-        String key = batch.renderType() + (mean > 0 ? " flipped" : " kept");
-        if (HAND_ORIENTED.add(key)) {
-            report.accept(String.format("%s — mean z %.3f, so %s", batch.renderType(), mean,
-                    mean > 0 ? "flipped to -z forward" : "kept as -z forward"));
+        double mx = sampled == 0 ? 0 : sx / sampled;
+        double my = sampled == 0 ? 0 : sy / sampled;
+        return String.format("%.0f%% of %d vertices on screen, centre (%.2f, %.2f)",
+                100.0 * inside / Math.max(1, sampled), sampled, mx, my);
+    }
+
+    /** The inverse of a rotation stored as a 4x4 column-major matrix: its upper-left transpose. */
+    private static float[] transpose3(float[] m) {
+        float[] out = m.clone();
+        for (int row = 0; row < 3; row++) {
+            for (int column = 0; column < 3; column++) {
+                out[column * 4 + row] = m[row * 4 + column];
+            }
         }
-        if (mean > 0) {
-            flipZ(data, offset, batch.vertexCount(), batch.layout());
-        }
+        return out;
     }
 
     private static void flipZ(byte[] data, int offset, int vertices,
