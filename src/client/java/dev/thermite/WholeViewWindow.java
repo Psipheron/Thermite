@@ -191,6 +191,8 @@ public final class WholeViewWindow {
     private SkyDisc skyDisc;
     /** The sun and moon, drawn from the sky state the game extracts. */
     private SkyLayer skyLayer;
+    /** The clouds, drawn from the cells and the block the game's own cloud renderer builds. */
+    private CloudLayer clouds;
     private SdlGpuSampler sampler;
     private SdlGpuSampler samplerNoMips;
     private boolean mipmapsGenerated;
@@ -259,6 +261,14 @@ public final class WholeViewWindow {
     /** Whether to draw the sun and the moon; see the note where the layer is created. */
     private static final boolean SKY_LAYER =
             Boolean.parseBoolean(System.getProperty("thermite.skyLayer", "false"));
+
+    /**
+     * Whether to draw the clouds. Opt-in for the same reason as the sun and the moon: this is
+     * the first path in the backend with no vertex buffer at all, and a failure looks like a
+     * white slab across the sky rather than like a rendering bug.
+     */
+    private static final boolean CLOUD_LAYER =
+            Boolean.parseBoolean(System.getProperty("thermite.clouds", "false"));
 
     /** Re-aims the camera up every frame, for photographing the sun and the moon. */
     private static final boolean LOOK_UP =
@@ -676,6 +686,10 @@ public final class WholeViewWindow {
             skyLayer = SkyLayer.create(log, device, compiler, sampler, lightmap, swapFormat,
                     device.preferredDepthStencilFormat());
         }
+        if (CLOUD_LAYER) {
+            clouds = CloudLayer.create(log, device, compiler, swapFormat,
+                    device.preferredDepthStencilFormat());
+        }
         // After the lightmap exists: the particle vertex shader samples it.
         weather = WeatherLayer.create(log, device, compiler, swapFormat,
                 device.preferredDepthStencilFormat(), lightmap);
@@ -820,6 +834,9 @@ public final class WholeViewWindow {
         // This frame's lightmap first: an earlier pass in the same command buffer, so
         // the world below samples this frame's table rather than the last one's.
         lightmapLayer.render(present.commandBuffer());
+        // The cells are uploaded outside the pass: an upload submits a command buffer of its
+        // own, and only when the capture has a new mesh to give.
+        boolean drawClouds = clouds != null && clouds.prepare(device);
         SdlGpuRenderPass pass = present.beginRenderPass(CLEAR.r(), CLEAR.g(), CLEAR.b(),
                 CLEAR.a());
         boolean ended = false;
@@ -858,6 +875,11 @@ public final class WholeViewWindow {
                     pass.bindGraphicsPipeline(pipelines.handle(layer));
                     scene.record(pass, buffers, layer, sectionBuffers);
                 }
+            }
+            if (drawClouds) {
+                // After the terrain, which the clouds are depth-tested against; before the
+                // weather and the entities, which are nearer and must draw over them.
+                clouds.draw(pass, frame, atlas);
             }
             weather.draw(pass, frame, atlas);
             entities.draw(pass, frame, atlas);
@@ -1350,6 +1372,7 @@ public final class WholeViewWindow {
                 EntityCapture.stale(),
                 entities.callCounts(),
                 lightmapLayer.describe(), fogDescription(frame), SkyCapture.describe(),
+                clouds == null ? "no cloud pass" : clouds.describe(),
                 CloudCapture.describe(), gui.describe(),
                 WholeViewScene.pushCounts(), heapDescription(),
                 swapchain.width(), swapchain.height(),

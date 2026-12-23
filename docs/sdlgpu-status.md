@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including fifty conclusions that were wrong and are
+than re-deriving it — including fifty-six conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -2351,6 +2351,42 @@ dropped - `particle batch of 556 vertices dropped - 65504 of 65536 vertices alre
 times in one run - and a bigger budget is exactly what cannot fix it: 65536 is what a 16-bit
 index can address. The frame is drawn in chunks now, in capture order, one buffer per chunk,
 and the drop is named if a single batch exceeds the budget on its own.
+
+**The cloud cells are three 32-bit ints per quad.** They are three *signed bytes*:
+`CloudRenderer.encodeFace` does three `ByteBuffer.put((byte) ...)`, `quadCount` is
+`position / 3`, and the pipeline declares the buffer texture as `TextureFormat.RED8I`, so the
+shader's three `texelFetch` calls are three one-byte texels. Read as ints, quad `i`'s "cell x"
+comes out of the bytes of quads `i` and `i + 1`, and the frame is one enormous square instead of
+clouds. Read as *unsigned* bytes - the next attempt - a cell at -6 becomes 507 and the frame
+fills with thin triangles stretched to the horizon.
+
+**An integer texture can be sampled in SDL_GPU; a byte array needs one.** It cannot: the very
+first cloud texture died in `SDL_CreateGPUTexture` with "'For any texture: usage cannot contain
+SAMPLER for textures with an integer format'", which is a hard rule in `SDL_gpu.c:1283`. An
+`R8_UNORM` texture read back byte-for-byte identical is what replaced it - and the frame still
+had no cloud in it, so the texture was never the thing under test.
+
+**The screen-space debug said the cloud draw was broken.** It said the opposite: the first
+version of it put all four corners of every quad at the same clip position, so every triangle
+had zero area and nothing could ever be rasterised. The quad that was "stuck to the screen"
+afterwards was the draw working, not failing.
+
+**The reference frame is a picture of the clouds.** Not for these runs: the frame the renderer
+photographs at frame 150-600 was pointed at the ground, and the frustum count added afterwards
+says why in one line - `cloud frustum - 18499 of 38312 vertices in front of the camera, 0 on
+screen`. Every "no clouds" frame before that line existed was a picture of a camera looking the
+other way, which cannot fail for the reason under test. What the frame does show, when the
+camera is aimed up, is a single hairline of cloud geometry, so the geometry is still wrong - but
+"nothing on screen" and "the mesh is off screen" are now different measurements.
+
+**Vanilla's cloud pipeline has no blending.** It has `BlendFunction.TRANSLUCENT`; the fragment
+shader fades a cloud's alpha with `FogCloudsEnd` and the blend is what makes that fade visible.
+The pipeline built here had blending off, on the reasoning that "the fragment writes the colour,
+not a mix of it", which is true of the colour and false of the alpha.
+
+**A quad drawn as a triangle list over four vertices is a quad.** It is one triangle; the fourth
+vertex is unused and the next triangle borrows two vertices from the next quad. The cloud mesh is
+drawn with the same `SdlGpuQuadIndex.expand` index pattern the particle path uses.
 
 ## Why we are not claiming Minecraft's window
 

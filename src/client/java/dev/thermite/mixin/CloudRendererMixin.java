@@ -51,15 +51,18 @@ public class CloudRendererMixin {
     /**
      * The cells, as the mesh builder leaves them.
      *
-     * <p>{@code buildMesh} fills a {@link java.nio.ByteBuffer} with three ints per quad and the
+     * <p>{@code buildMesh} fills a {@link java.nio.ByteBuffer} with three bytes per quad and the
      * renderer then copies that straight into a GPU buffer, so this is the only moment the data
-     * exists somewhere readable.
+     * exists somewhere readable. The quad count comes from the buffer's own position rather than
+     * from the {@code quadCount} field: {@code render} assigns that field only after
+     * {@code buildMesh} returns, so reading it here would lag one rebuild behind.
      */
     @Inject(method = "buildMesh", at = @At("RETURN"))
     private void thermite$captureCells(
             @org.spongepowered.asm.mixin.injection.Coerce Object position,
                                        java.nio.ByteBuffer buffer, int originX, int originZ,
                                        boolean maybe, int something, CallbackInfo ci) {
-        dev.thermite.CloudCapture.cells(buffer, quadCount);
+        int quads = buffer == null ? 0 : buffer.position() / dev.thermite.CloudCapture.BYTES_PER_QUAD;
+        dev.thermite.CloudCapture.cells(buffer, quads);
     }
 }

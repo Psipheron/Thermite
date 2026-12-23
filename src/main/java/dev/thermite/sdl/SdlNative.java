@@ -1255,42 +1255,51 @@ public final class SdlNative {
     // linear-space lightmaps that v10 will likely sample.
 
     /**
-     * {@code SDL_GPU_TEXTUREFORMAT_R16_FLOAT=37}. Single-channel 16-bit float.
+     * {@code SDL_GPU_TEXTUREFORMAT_R16_FLOAT=27}. Single-channel 16-bit float.
      * Useful for packed occlusion/roughness channels and HDR masks.
      */
-    public static final int SDL_GPU_TEXTUREFORMAT_R16_FLOAT = 37;
+    public static final int SDL_GPU_TEXTUREFORMAT_R16_FLOAT = 27;
 
     /**
-     * {@code SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT=38}. Two-channel 16-bit float.
+     * {@code SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT=28}. Two-channel 16-bit float.
      * Useful for normal maps that don't need a Z channel (cheap rebuild).
      */
-    public static final int SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT = 38;
+    public static final int SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT = 28;
 
     /**
-     * {@code SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT=39}. Four-channel 16-bit
+     * {@code SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT=29}. Four-channel 16-bit
      * float. The standard format for HDR colour targets and lightmaps.
      */
-    public static final int SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT = 39;
+    public static final int SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT = 29;
 
     /**
-     * {@code SDL_GPU_TEXTUREFORMAT_R32_FLOAT=40}. Single-channel 32-bit float.
+     * {@code SDL_GPU_TEXTUREFORMAT_R32_FLOAT=30}. Single-channel 32-bit float.
      * Use for high-precision depth/scratch targets that later get blitted
      * to a sampled resource.
      */
-    public static final int SDL_GPU_TEXTUREFORMAT_R32_FLOAT = 40;
+    public static final int SDL_GPU_TEXTUREFORMAT_R32_FLOAT = 30;
 
     /**
-     * {@code SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT=41}. Two-channel 32-bit float.
+     * {@code SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT=31}. Two-channel 32-bit float.
      * Useful for storing (depth, packed-light) pairs in shadow-map
      * reconstruction passes.
      */
-    public static final int SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT = 41;
+    public static final int SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT = 31;
 
     /**
-     * {@code SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT=42}. Four-channel 32-bit
+     * {@code SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT=32}. Four-channel 32-bit
      * float. Maximum-precision HDR colour target.
      */
-    public static final int SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT = 42;
+    public static final int SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT = 32;
+
+    /**
+     * {@code SDL_GPU_TEXTUREFORMAT_R32_UINT=40}. Single-channel 32-bit unsigned
+     * integer, read with {@code texelFetch} through an integer sampler: no
+     * filtering, no mips. This is what carries the cloud renderer's buffer texture,
+     * which SDL_GPU does not have - the cells go into a wide 2D texture of these
+     * and the shader's linear fetch becomes a two-dimensional one.
+     */
+    public static final int SDL_GPU_TEXTUREFORMAT_R32_UINT = 40;
 
     // Texture types — sequential.
     /** {@code SDL_GPU_TEXTURETYPE_2D=0}. Single 2D image. */

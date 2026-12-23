@@ -1,8 +1,10 @@
 # Hitboxes and clouds: what to build next
 
-Two pieces of the SDL_GPU backend remain after the particle work. Neither is started. This is the
-plan for each, in the order it should be attempted, with the evidence that already exists and the
-pass criterion that would tell success from a plausible-looking picture.
+Two pieces of the SDL_GPU backend were left after the particle work, and a third has been added
+since: the in-hand item, which draws and is then covered by the terrain because it is drawn in the
+wrong place and against the wrong depth buffer. Clouds are implemented and being verified; the
+other two are not started. Each section has the evidence that already exists and the pass criterion
+that would tell success from a plausible-looking picture.
 
 ---
 
@@ -49,60 +51,110 @@ hold references, exactly as `ParticleCapture` does.
 
 ---
 
-## 2. Clouds
+## 2. Clouds: built, and not yet right (`CloudLayer`, `-PthermiteClouds`)
 
-### What we know
+### What is measured
 
-- `CloudRenderer.render(...)` draws clouds from its own buffers; nothing reaches the render-type
-  funnel. Measured at `~9715 quads` in one run - 38860 vertices, more than the entity pass's whole
-  index budget, which is why they are their own path.
-- The shader has **no vertex buffer**: `rendertype_clouds.vsh` computes every vertex from
-  `gl_VertexID` and reads three `int`s per quad from `isamplerBuffer CloudFaces`, then places the
-  quad from a `CloudInfo` block (`CloudColor` vec4, `CloudOffset` vec3, `CellSize` vec3).
-- The fragment shader samples **no texture at all**: `vertexColor` multiplied by a fog value.
-- Half the capture exists already: `CloudRendererMixin` copies the cells out of `buildMesh`'s
-  `ByteBuffer`, and `Std140BuilderMixin` routes the `CloudInfo` writes into `CloudCapture` while the
-  cloud renderer is inside its render call. The progress line carries a `clouds: …` field from it.
-- SDL_GPU has **no buffer textures**, which is the one real obstacle.
+- `CloudRenderer.render` draws from its own buffers; nothing reaches the render-type funnel. It
+  writes **three signed bytes per quad** - `cellX >> 1`, `cellZ >> 1`, direction and flags - and the
+  pipeline declares the buffer texture as `TextureFormat.RED8I`. `quadCount` is `position / 3`.
+- `CloudInfo` is a std140 block of ten floats: `CloudColor` (vec4 at 0), `CloudOffset` (vec3 at 16),
+  `CellSize` (vec3 at 32). Measured in a run: `offset=(-9.2, 117.7, -10.7) cell=(12.0, 4.0, 12.0)`,
+  colour `(1.00, 1.00, 1.00, 0.80)`, and the mesh spans **cellX, cellZ -86..86** (the world's cloud
+  range, not the option's default).
+- The fragment shader samples no texture at all: `vertexColor` times `1 - linear_fog_value(distance,
+  0, FogCloudsEnd)`, with `FogCloudsEnd = 1024` from the frame's own fog block.
+- The pipeline blends (`BlendFunction.TRANSLUCENT`), culls nothing, depth-tests and does not write
+  depth.
+- SDL_GPU has no buffer textures, **and refuses `SAMPLER` usage on any integer texture**:
+  `'For any texture: usage cannot contain SAMPLER for textures with an integer format'`
+  (`SDL_CreateGPUTexture`, `SDL_gpu.c:1283`).
 
-### The work, in order
+### What is built
 
-1. **Confirm the capture** with the existing `clouds: …` field. `no clouds captured` means the hook
-   is not firing; `9715 quads, colour=(…) offset=(…) cell=8.0` means the data is there.
-2. **Emulate the buffer texture.** Upload the cells - three `int`s per quad, little-endian - as a
-   one-row-per-thousand `R32_UINT` 2D texture (`CloudCapture.WIDTH = 1024`), and rewrite the shader
-   before compiling:
-   - `uniform isamplerBuffer CloudFaces;` -> `uniform isampler2D CloudFaces;`
-   - `texelFetch(CloudFaces, i)` -> `texelFetch(CloudFaces, ivec2(i % W, i / W), 0)`
-   with `W` a `#define`. `GlslPrep` already returns a string, so this is a substitution on its
-   output, next to the existing `NO_CARDINAL_LIGHTING` defines.
-3. **Fill the `CloudInfo` block** from `CloudCapture.info()`, as a std140 block of its own, in the
-   same push path the sky disc uses.
-4. **Draw** with `CoreGraphicsPipeline` topology `TRIANGLELIST`, no vertex buffer, one
-   `drawIndexedPrimitives`-equivalent - SDL needs a vertex input description, so the shader must
-   declare no attributes and the pipeline a zero-element input layout; check that SDL accepts it,
-   because this is the piece that is unlike anything already built.
-5. **Order and state**: clouds are drawn after terrain, with depth test on, depth write off, no
-   culling (the shader's face winding is not ours to trust), and the frame's fog.
+`CloudCapture` records the cells and the block from the game's own renderer. `CloudLayer` decodes
+the cells in Java (the corner table, the face colours, the fog), builds a vertex buffer of
+`quads * 4` position-and-colour vertices, and draws it indexed through `core/position_color`, after
+the terrain and before the weather and entities. The numbers are vanilla's; the shader is a plain
+one. `-PthermiteClouds` turns it on.
+
+### What is wrong
+
+The mesh draws, but only a hairline of it lands on screen. The last measurement is the one to
+continue from, because it separates the two possibilities:
+
+```
+Thermite: cloud frustum — 18499 of 38312 vertices in front of the camera, 0 on screen, first none
+Thermite: cloud frustum — 37809 of 38268 vertices in front of the camera, 247 on screen,
+  first screen (802, 459), depth 0.998, colour (0.70, 0.70, 0.70, 0.76)
+```
+
+Almost the whole mesh is inside the *camera* and outside the *frame*, and the vertices that are on
+screen sit at depth 0.998 - against the far plane. Either the model-view is not the one the frame
+was drawn with, or the offset belongs to a different frame's cells than the ones being drawn (the
+cells are captured on `buildMesh`, which runs every few frames, while the block is rewritten every
+frame).
+
+### The work, in the order it should be attempted
+
+1. **Use the frame's own matrices for the clouds, not `SkyLayer.rotationOnly(frame)`.** Print the
+   model-view the terrain pass pushes and the one the cloud pass pushes side by side; they are both
+   the camera's, and one of them is not what this pass assumes.
+2. **Pin the block to the cells.** Capture the `CloudInfo` block *at the same moment* as the cells
+   (`CloudRenderer.render`'s `buildMesh` call), not per frame; a mesh drawn with a newer offset is a
+   mesh at the wrong distance.
+3. **Only then** consider going back to vanilla's own `core/rendertype_clouds` shader, for which the
+   remaining untried path is a **`readonly buffer` storage buffer** (`std430 int cells[]`,
+   `SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ`, `numStorageBuffers` from the reflection) - that is
+   the faithful replacement for a buffer texture, and it needs a storage-buffer binding on the
+   render pass, which the backend does not have yet.
 
 ### Pass criterion
 
-The `clouds:` line reports thousands of quads, the cloud texture is not required at all, and the
-frame shows cloud geometry at cloud height that moves with the world when the camera turns.
-Failure looks like: nothing drawn (pipeline refused the empty vertex input), or clouds drawn as a
-solid slab (the cell fetch reading the wrong index).
+`cloud frustum` reports most of the mesh on screen when the camera looks up, and the frame shows
+the same cloud sheet the game's own window shows in the corresponding frame
+(`run/thermite-gl-frame.png`, written at the same moment).
 
-### Risk
+---
 
-The empty-vertex-input pipeline is the unknown. If SDL refuses it, the fallback is to upload a
-vertex buffer of `quadCount * 4` dummy vertices and draw with `gl_VertexID` semantics replaced by
-an `VertexIndex` attribute - which is a bigger change and should be the second attempt, not the
-first.
+## 3. The in-hand item, and where it draws
+
+### What we know
+
+- The held block renders; the held *item* does not. Its batch is
+  `entity batch item_entity_translucent_cull — texture minecraft:textures/atlas/items.png`, so the
+  capture and the texture are both there and the failure is downstream: the shader warns
+  `Output of vertex shader 'texCoord1' not read by fragment shader`, which points at the item
+  program's UVs or at the model transform, not at the batch being dropped.
+- Draw order is wrong independently of that. Vanilla renders the hand *last*, in
+  `GameRenderer.render`, and immediately before it clears the main render target's **depth**
+  texture to 1.0 (`CommandEncoder.clearDepthTexture(depth, 1.0)` at `GameRenderer.render`, four
+  instructions before `renderItemInHand`). So the hand is drawn after `renderLevel` - which
+  includes the clouds, the weather and the particles - and against a depth buffer with nothing in
+  it. Here it is drawn with the entities, before the particles and against the world's depth
+  buffer, which is why the terrain covers it.
+
+### The work, in order
+
+1. **Fix the item's appearance** on its own, with the hand where it is now: get a sword in hand and
+   compare against the game's window. A wrong `texCoord1` is a wrong texture coordinate, so the
+   expected failure is a solid or smeared rectangle rather than nothing.
+2. **Draw the hand after the particles**, as the last thing in the frame before the HUD.
+3. **Give it vanilla's depth buffer.** Either end the world pass and begin a second one that loads
+   colour and clears depth, or draw the hand with the depth test off - the second is cheaper and
+   is only wrong for the hand's own self-occlusion, which a block in hand does show.
+
+### Pass criterion
+
+A sword in hand is drawn over the terrain and over the particles, at the same screen position and
+with the same texture as the game's own window, and a block in hand still shows its own faces in
+the right order.
 
 ---
 
 ## Order
 
-Clouds first. The capture is half-built and the data path is already logged, so the next run either
-confirms it or says the hook is dead. Hitboxes second: they need a new capture and a way to turn the
-overlay on, and their pipeline already exists.
+Clouds first - built, and wrong in the way section 2 describes; the next attempt starts from the
+frustum count. The hand next, because it is what the player looks at and because it needs a change
+to the frame's pass structure that the clouds do not. Hitboxes last: they need a new capture and a
+way to turn the overlay on, and their pipeline already exists.
