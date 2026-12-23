@@ -456,6 +456,12 @@ final class EntityLayer implements AutoCloseable {
         beginCalls++;
         frameBatches = EntityCapture.take();
         lastCaptured = frameBatches.size();
+        handInFrame = 0;
+        for (EntityCapture.Batch batch : frameBatches) {
+            if (batch.hand()) {
+                handInFrame++;
+            }
+        }
     }
 
     /**
@@ -465,6 +471,13 @@ final class EntityLayer implements AutoCloseable {
      */
     /** True while {@link #drawHand} is drawing: see {@link #pipeline} for the depth state. */
     private boolean handPass;
+    private boolean HAND_LOGGED;
+    private int handInFrame;
+
+    /** Hand batches in the frame being drawn, for the progress line. */
+    int handInFrame() {
+        return handInFrame;
+    }
 
     private static List<EntityCapture.Batch> onlyHand(List<EntityCapture.Batch> batches) {
         List<EntityCapture.Batch> out = new ArrayList<>();
@@ -541,10 +554,29 @@ final class EntityLayer implements AutoCloseable {
         // as many chunks as the budget needs, in capture order, and each chunk is uploaded
         // and drawn with the same per-batch state - so a chunk boundary costs a buffer bind,
         // not a state flush.
+        if (handPass && !HAND_LOGGED) {
+            HAND_LOGGED = true;
+            EntityCapture.Batch first = batches.get(0);
+            java.nio.FloatBuffer f = java.nio.ByteBuffer.wrap(first.vertices(), 0,
+                    Math.min(36, first.vertices().length)).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    .asFloatBuffer();
+            StringBuilder values = new StringBuilder();
+            for (int i = 0; i < f.limit(); i++) {
+                values.append(i > 0 ? " " : "").append(String.format("%.3f", f.get(i)));
+            }
+            log.info("Thermite: hand batch — {} vertices of {}, layout {}, pose {}, first vertex "
+                            + "[{}]", first.vertexCount(), first.renderType(), first.layout(),
+                    java.util.Arrays.toString(first.modelView()), values);
+        }
         int drawn = 0;
         int noTexture = 0;
         int totalVertices = 0;
         Program bound = null;
+        // The hand is drawn in a pose of its own - translated, scaled, bobbing - and that pose is
+        // the ModelViewMat its batch was captured under. The world's batches are already
+        // camera-relative and take the identity, which is why one matrix for every batch used to
+        // be right and the hand came out at the origin at the wrong size.
+        float[] boundModelView = null;
         // The pipeline, not the program, is what has to be rebound: the same program serves
         // an opaque batch and a blended one.
         java.lang.foreign.MemorySegment boundPipeline = null;
@@ -698,12 +730,18 @@ final class EntityLayer implements AutoCloseable {
                 if (program == null) {
                     continue;
                 }
-                if (program != bound) {
+                // The hand's batch carries its own pose, but pushing it put the hand out of the
+                // frame entirely, while the identity at least drew it - in the wrong place and
+                // size. Which space the hand's vertices are in is the open question, so this
+                // stays at the identity until the dump in the next paragraph answers it.
+                float[] modelView = WholeViewScene.IDENTITY;
+                if (program != bound || modelView != boundModelView) {
                     // A push is state for the draws after it, so a program change needs
                     // its own blocks pushed again.
                     WholeViewScene.pushUniforms(pass.commandBuffer(), program.compiled, atlas,
-                            frame, WholeViewScene.IDENTITY);
+                            frame, modelView);
                     bound = program;
+                    boundModelView = modelView;
                 }
                 if (!program.pipeline.handle().equals(boundPipeline)) {
                     pass.bindGraphicsPipeline(program.pipeline.handle());

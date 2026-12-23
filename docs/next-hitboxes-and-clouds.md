@@ -144,6 +144,26 @@ the same cloud sheet the game's own window shows in the corresponding frame
    colour and clears depth, or draw the hand with the depth test off - the second is cheaper and
    is only wrong for the hand's own self-occlusion, which a block in hand does show.
 
+### What is done, and what is not
+
+`ItemInHandRenderer.renderHandsWithItems` is marked by a mixin, batches captured inside it carry a
+hand flag, and `EntityLayer.drawHand` draws them after everything else with the depth test off (a
+render pass here cannot re-clear the depth buffer mid-frame). That is the ordering half.
+
+The appearance is still wrong, and so is the delivery:
+
+- With the identity model-view, the hand draws - over the terrain, which is the point - but as
+  black polygons at the frame's edges rather than a model in the corner.
+- With the batch's own pose, it draws nothing at all.
+- In the last run the progress line read `hand 0 batches` for every frame while the capture
+  counter said 879 hand batches had been taken: the tagged batches are created and then are not in
+  the frame's batch list when it is drawn. That is the first thing to chase, before the pose: a
+  batch that never arrives cannot be drawn in the wrong place.
+
+`Thermite: hand batch — ...` (once, in `EntityLayer.draw`) prints the first hand batch's vertex,
+layout and pose when one does arrive; it has not printed yet, which is the same evidence from the
+other side.
+
 ### Pass criterion
 
 A sword in hand is drawn over the terrain and over the particles, at the same screen position and

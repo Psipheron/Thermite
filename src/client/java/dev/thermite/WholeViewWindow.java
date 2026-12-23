@@ -1378,7 +1378,7 @@ public final class WholeViewWindow {
                 sectionBuffers == null ? 0 : sectionBuffers.uploads(),
                 weather.drawnFrames(),
                 weather.lastVertices(), entities.lastBatches(), entities.lastCaptured(),
-                entities.lastVertices(), HandCapture.handBatches(), entities.facingReport(),
+                entities.lastVertices(), entities.handInFrame(), entities.facingReport(),
                 entities.deltaReport(),
                 viewDescription(frame),
                 entities.lastSkippedTexture(),
