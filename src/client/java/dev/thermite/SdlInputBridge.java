@@ -217,6 +217,11 @@ public final class SdlInputBridge {
     private static final java.util.Set<String> CLICKED = java.util.concurrent.ConcurrentHashMap
             .newKeySet();
 
+    /** Whether the pointer is locked to this window, for the input-state line. */
+    public static boolean relative() {
+        return relativeMouse;
+    }
+
     public static void windowSize(int width, int height) {
         windowWidth = width;
         windowHeight = height;

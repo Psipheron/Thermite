@@ -165,6 +165,11 @@ public final class SdlGpuInput implements AutoCloseable {
         }
     }
 
+    /** How many scancodes the last poll could report on. */
+    public int heldCount() {
+        return held.length;
+    }
+
     /** Whether an SDL scancode is held as of the last {@link #poll()}. */
     public boolean held(int scancode) {
         return scancode >= 0 && scancode < held.length && held[scancode];

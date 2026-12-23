@@ -173,6 +173,8 @@ public final class WholeViewWindow {
     private boolean raised;
     /** When the window last asked for the keyboard, so it asks at most once a second. */
     private long lastRaiseNanos;
+    /** When the input state was last written down. */
+    private long lastInputReportNanos;
     private SdlGpuSwapchain swapchain;
     private SdlGpuShaderCompiler compiler;
     private SdlGpuShaderCompiler.Compiled[] compiled;
@@ -1558,6 +1560,28 @@ public final class WholeViewWindow {
                         asked, input.focused() ? "focused" : "NOT focused yet");
             }
             input.poll();
+            // Once a second, the five facts that decide whether input can work at all: whether
+            // this window has the keyboard, whether the game has the pointer, whether a screen is
+            // open, and how many keys SDL can see. A frame cannot be interrogated for these, and
+            // "the keys do nothing" has five different causes behind it.
+            if (SDL_INPUT && System.nanoTime() - lastInputReportNanos > 1_000_000_000L) {
+                lastInputReportNanos = System.nanoTime();
+                Minecraft minecraft = Minecraft.getInstance();
+                int down = 0;
+                for (int scancode = 0; scancode < input.heldCount(); scancode++) {
+                    if (input.held(scancode)) {
+                        down++;
+                    }
+                }
+                log.info("Thermite: input state — window {}, keys held {}, pointer {}, grabbed {}, "
+                                + "screen {}, relative {}, polls {}",
+                        input.focused() ? "focused" : "NOT focused", down,
+                        input.buttons(), minecraft.mouseHandler != null
+                                && minecraft.mouseHandler.isMouseGrabbed(),
+                        minecraft.screen == null ? "none"
+                                : minecraft.screen.getClass().getSimpleName(),
+                        SdlInputBridge.relative(), input.polls());
+            }
             // The pointer's mode first: the position is only a position when it is not locked.
             SdlInputBridge.followGrab(Minecraft.getInstance());
             SdlInputBridge.forwardMouse(Minecraft.getInstance());
