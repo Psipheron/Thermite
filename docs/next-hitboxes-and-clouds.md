@@ -159,6 +159,16 @@ The appearance is still wrong, and so is the delivery:
   same for every take after it once the hand is being drawn. The runs that read `hand 0 batches`
   were runs in which the game was not drawing the hand at all (third person, or a screen), so the
   flag was never set - a different measurement, not a delivery bug.
+- The held **item** is not drawn inside the window at all in 1.21.11. `renderHandsWithItems` calls
+  `SubmitNodeCollector.submitItem(...)`, which stores a `SubmitNodeStorage.ItemSubmit` (pose,
+  `ItemDisplayContext`, light/overlay, tint layers, quads, render type, foil) in a
+  `SubmitNodeCollection`; `ItemFeatureRenderer` builds and draws that geometry later, through
+  `RenderType.draw`, with the window already closed. That is why the arm is captured inside the
+  window and the item is not, and it is why a flag set around `renderHandsWithItems` can never tag
+  a held item. The correct discriminator is the `ItemSubmit`'s `ItemDisplayContext`
+  (`FIRST_PERSON_*`), read in the executor; until that hook exists, `EntityCapture` tags an item
+  batch as the hand's when every sampled vertex is within four blocks of the camera, which is
+  where a held item is built and where no world geometry sits.
 - The hand's window itself is now dumped once: `hand window — 0 queued at entry, render types:
   1x kind ENTITY entity_translucent; 1x captured entity_translucent`. So the render type *is*
   understood (`Kind.ENTITY`, not rejected, not dropped for a texture) and it *is* captured - the

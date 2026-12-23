@@ -458,6 +458,10 @@ final class EntityLayer implements AutoCloseable {
         lastCaptured = frameBatches.size();
         handBatches = EntityCapture.takeHand();
         handInFrame = handBatches.size();
+        if (HAND_QUEUE_LOGGED.add(handInFrame)) {
+            log.info("Thermite: hand queue — takeHand gave {} batches (frame {})", handInFrame,
+                    frames);
+        }
     }
 
     /**
@@ -468,6 +472,8 @@ final class EntityLayer implements AutoCloseable {
     /** True while {@link #drawHand} is drawing: see {@link #pipeline} for the depth state. */
     private boolean handPass;
     private boolean HAND_LOGGED;
+    private static final java.util.Set<Integer> HAND_QUEUE_LOGGED = new java.util.HashSet<>();
+    private int frames;
     private int handInFrame;
     private List<EntityCapture.Batch> handBatches = List.of();
 

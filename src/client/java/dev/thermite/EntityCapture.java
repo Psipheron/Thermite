@@ -244,7 +244,15 @@ public final class EntityCapture {
             if (PENDING.size() >= MAX_PENDING) {
                 PENDING.clear();
             }
-            boolean hand = dev.thermite.HandCapture.inHand();
+            // The window is not enough: in this version the hand *submits* its item to a
+            // SubmitNodeCollection (SubmitNodeStorage.ItemSubmit) and the geometry is built and
+            // drawn later, outside renderHandsWithItems, so the flag is already off. What is left
+            // is where the geometry is: a held item is drawn at the camera, within a block or two
+            // of the origin, and a dropped item on the ground is not.
+            boolean hand = dev.thermite.HandCapture.inHand()
+                    || (kind == Kind.ITEM
+                            && nearOrigin(vertices, mesh.drawState().vertexCount(),
+                                    layout(mesh.drawState().format(), kind).pitch()));
             if (hand) {
                 dev.thermite.HandCapture.tookBatch();
                 // The trace: a hand batch is created here and has to still be in PENDING when the
@@ -268,6 +276,31 @@ public final class EntityCapture {
         } catch (Throwable ignored) {
             // The capture must never break the frame it is observing.
         }
+    }
+
+    /**
+     * Whether a batch's vertices all sit within a few blocks of the camera.
+     *
+     * <p>A held item is built in camera space: its corners are about a block from the eye. A
+     * dropped item, a chest, a mob - everything else that shares the item program - is metres
+     * away, because the world's geometry is camera-relative. Four blocks is wide enough for the
+     * bob and the swing and far narrower than any world geometry that reaches this program.
+     */
+    private static boolean nearOrigin(byte[] vertices, int count, int pitch) {
+        java.nio.FloatBuffer f = java.nio.ByteBuffer.wrap(vertices)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+        int sampled = Math.min(count, Math.min(64, vertices.length / Math.max(1, pitch)));
+        for (int i = 0; i < sampled; i++) {
+            int at = i * pitch / 4;
+            if (at + 2 >= f.limit()) {
+                return false;
+            }
+            if (Math.abs(f.get(at)) > 4f || Math.abs(f.get(at + 1)) > 4f
+                    || Math.abs(f.get(at + 2)) > 4f) {
+                return false;
+            }
+        }
+        return sampled > 0;
     }
 
     /**
