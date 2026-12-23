@@ -220,12 +220,15 @@ final class SkyLayer implements AutoCloseable {
                 log.warn("Thermite: sky sprite dump failed ({})", String.valueOf(t));
             }
             try (var arena = java.lang.foreign.Arena.ofConfined()) {
-                // One level, no mip chain: six levels average a 32x32 disc down to one texel, and a
-                // quad that samples that texel is a uniform square however it is blended. Removing
-                // the chain did not turn the sun into a disc on its own - the sprite written to
-                // run/thermite-celestial-sun.png is a disc, so what is left is in the draw, not in
-                // the texture - but a mip chain that ends at one texel cannot be part of the answer.
-                int levels = 1;
+                // The full chain, down to 1x1. A sprite magnified across a 30-block quad aliases
+                // badly at level 0 whatever the sampler does - the glow's rings are a couple of
+                // texels wide and become hard terraces that meet the quad's edge - and `levels = 1`
+                // is not "fewer mips", it is "unmipped". The first version of this asked for a
+                // chain, wrote one level, and never generated the rest, which is the state a
+                // white square comes from: levels 1..5 uninitialised, and a sampler free to pick
+                // one of them.
+                int levels = 1 + Integer.numberOfTrailingZeros(
+                        Integer.highestOneBit(Math.max(image.getWidth(), image.getHeight())));
                 SdlGpuTexture texture = device.createTexture(SDL_GPU_TEXTURETYPE_2D,
                         SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                         SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
@@ -259,6 +262,14 @@ final class SkyLayer implements AutoCloseable {
                                 id.getPath().lastIndexOf('/') + 1) + "-upload.png");
                 SdlGpuUpload.rgba8Texture(device, texture, rgba, image.getWidth(),
                         image.getHeight(), id.toString());
+                var cmdbuf = device.acquireCommandBuffer();
+                cmdbuf.generateMipmaps(texture);
+                java.lang.foreign.MemorySegment fence = cmdbuf.submitAndAcquireFence();
+                try {
+                    cmdbuf.waitForFence(fence);
+                } finally {
+                    SDL_ReleaseGPUFence.invokeExact(device.handle(), fence);
+                }
                 return texture;
             }
         }
