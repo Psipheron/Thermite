@@ -75,6 +75,29 @@ public final class SdlInputBridge {
         return answered + " key polls answered, " + hits + " held";
     }
 
+    /**
+     * Whether the game's own poll really comes here, asked of the game rather than assumed.
+     *
+     * <p>Installs into a live window, then asks `InputConstants.isKeyDown` about a key nothing
+     * is bound to and nothing is holding. If the mixin is in place the question arrives at
+     * {@link #held} and the answered count rises by one; if it is not, GLFW answers instead and
+     * the count does not move - which is the difference between "no key was pressed" and
+     * "the window's keys never reach the game", two faults that look identical in a frame.
+     *
+     * @param window the game's window, the one the mixin recognises
+     */
+    public static String selfCheck(com.mojang.blaze3d.platform.Window window) {
+        if (!active() || window == null) {
+            return "not installed";
+        }
+        int before = answered;
+        // GLFW_KEY_MENU: a real key code that no default bind uses.
+        com.mojang.blaze3d.platform.InputConstants.isKeyDown(window, 348);
+        return answered > before
+                ? "PASSED - the game's poll of GLFW_KEY_MENU was answered by the SDL window"
+                : "FAILED - the game's poll went to GLFW, so the mixin is not in the way";
+    }
+
     /** GLFW key to SDL scancode, or -1 for a key this table does not carry. */
     public static int scancodeOf(int glfwKey) {
         // Letters and digits: GLFW uses the ASCII uppercase letter and the digit itself, SDL

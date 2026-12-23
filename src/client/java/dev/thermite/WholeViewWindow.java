@@ -694,7 +694,8 @@ public final class WholeViewWindow {
             SdlInputBridge.install(input);
             Minecraft.getInstance().options.pauseOnLostFocus = false;
             log.info("Thermite: SDL window view — the game's key polls are answered from this "
-                    + "window; pause on lost focus is off for this run");
+                    + "window; pause on lost focus is off for this run. {}",
+                    SdlInputBridge.selfCheck(Minecraft.getInstance().getWindow()));
         } else {
             // Showing the window makes it key, which takes the keyboard, the mouse and
             // the game's mouse capture with it: the game's own window is where GLFW
@@ -1538,8 +1539,9 @@ public final class WholeViewWindow {
             input.poll();
             String held = input.describeHeld();
             if (!held.equals(inputHeld)) {
-                log.info("Thermite: window input — {} ({} polls, buttons {})",
-                        held, input.polls(), input.buttons());
+                log.info("Thermite: window input — {} ({} polls, buttons {}, window {})",
+                        held, input.polls(), input.buttons(),
+                        input.focused() ? "focused" : "NOT focused: SDL reports no keys");
                 inputHeld = held;
             }
         } catch (Throwable t) {

@@ -369,6 +369,17 @@ public final class SdlNative {
                     ValueLayout.ADDRESS), SDL);
 
     /**
+     * {@code SDL_Window* SDL_GetKeyboardFocus(void)}. The SDL window that has the keyboard,
+     * or NULL when none does.
+     *
+     * <p>Worth asking because {@link #SDL_GetKeyboardState} only reflects a window that has
+     * focus: a window nobody has clicked reports "nothing held" however hard a key is pressed,
+     * and that is a different fault from a scancode that does not map.
+     */
+    public static final MethodHandle SDL_GetKeyboardFocus = downcall("SDL_GetKeyboardFocus",
+            FunctionDescriptor.of(ValueLayout.ADDRESS), SDL);
+
+    /**
      * {@code bool SDL_SetWindowRelativeMouseMode(SDL_Window*, bool enabled)}. Locks
      * the pointer to the window and reports motion as deltas, which is the state a
      * first-person camera needs. Only takes effect while the window has focus.

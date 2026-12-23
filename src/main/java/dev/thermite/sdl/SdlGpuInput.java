@@ -95,6 +95,22 @@ public final class SdlGpuInput implements AutoCloseable {
         pumps++;
     }
 
+    /**
+     * Whether this window has the keyboard as of the last {@link #poll()}.
+     *
+     * <p>SDL reports no keys for a window that does not have focus, so "nothing held" from a
+     * window without focus says nothing about the input path; it says the window was not
+     * clicked.
+     */
+    public boolean focused() {
+        try {
+            MemorySegment focused = (MemorySegment) SDL_GetKeyboardFocus.invokeExact();
+            return !focused.equals(MemorySegment.NULL) && focused.address() == window.address();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     /** Whether an SDL scancode is held as of the last {@link #poll()}. */
     public boolean held(int scancode) {
         return scancode >= 0 && scancode < held.length && held[scancode];
