@@ -264,14 +264,16 @@ Vanilla tints the whole screen red with `renderVignette`/`hurt` overlay in the G
 screen-space quad in `GameRenderer`, and the GUI layer draws the HUD but not the overlay. It is a
 missing layer, not a wrong colour.
 
-### Some entities are black - a spider, the wind charge in hand
+### Closed: some entities were black - a spider, the wind charge in hand
 
-Both draw through entity render types whose texture is not the block atlas, and `EntityLayer`
-bakes a colour from `Normal` and then multiplies by the lightmap in the shader. A black result is
-either a vertex colour of zero (a `Normal` of zero shades to nothing) or a lightmap fetch of zero
-`(UV2 / 16)` into a texture that is not the lightmap. `-Dthermite.particleLight=false` and the
-particle light forcing in `forceFullLight` exist because the same question was already answered
-for particles: the lightmap fetch is the suspect.
+Neither the vertex colour nor the lightmap: the transparent texels of the entity's own texture.
+`core/entity.fsh` writes `if (color.a < ALPHA_CUTOUT) discard;` inside `#ifdef ALPHA_CUTOUT`, and the
+entity program was compiled with `NO_CARDINAL_LIGHTING` alone, so nothing discarded and every
+transparent texel painted its own RGB - black, since that is what an unused texel holds. The item
+and particle shaders hard-code the same discard, which is why only the entity program was affected.
+The define is now passed, and the compiled module is asked rather than the source: 1
+`OpKill`/`OpTerminateInvocation` for `core/entity`, 1 for the item program, 1 for the particle
+program, and 0 for `core/rendertype_lines`, which never discards.
 
 ## Order
 

@@ -36,6 +36,8 @@ import java.util.Map;
  */
 public final class SpirvBindings {
 
+    private static final int OP_KILL = 252;
+    private static final int OP_TERMINATE_INVOCATION = 4416;
     private static final int OP_NAME = 5;
     private static final int OP_MEMBER_NAME = 6;
     private static final int OP_EXT_INST_IMPORT = 11;
@@ -65,6 +67,50 @@ public final class SpirvBindings {
     public record Result(byte[] spirv, List<String> uniformBlocks, List<String> samplers) {}
 
     private SpirvBindings() {}
+
+    /**
+     * How many fragments a shader can throw away: the {@code OpKill} and
+     * {@code OpTerminateInvocation} instructions in its SPIR-V.
+     *
+     * <p>This is the difference between a shader that discards and one that does not, asked of
+     * the binary rather than of the source: {@code core/entity.fsh} writes its discard inside
+     * {@code #ifdef ALPHA_CUTOUT}, so the source text contains the word whether or not the
+     * define was passed, and only the compiled module knows. Zero is also a useful answer - a
+     * shader with no discard at all, next to one that has it, is what shows the count can read
+     * both ways.
+     *
+     * @param spirv a SPIR-V module
+     * @return the number of kill instructions, 0 if the shader never discards
+     * @throws IllegalArgumentException if the bytes are not a SPIR-V module
+     */
+    public static int discards(byte[] spirv) {
+        if (spirv.length < 20 || (spirv.length & 3) != 0) {
+            throw new IllegalArgumentException("not a SPIR-V module: " + spirv.length + " bytes");
+        }
+        int[] words = new int[spirv.length / 4];
+        ByteBuffer buffer = ByteBuffer.wrap(spirv).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < words.length; i++) {
+            words[i] = buffer.getInt();
+        }
+        if (words[0] != 0x07230203) {
+            throw new IllegalArgumentException(
+                    "bad SPIR-V magic 0x" + Integer.toHexString(words[0]));
+        }
+        int count = 0;
+        int offset = 5;
+        while (offset < words.length) {
+            int wordCount = words[offset] >>> 16;
+            int opcode = words[offset] & 0xFFFF;
+            if (wordCount == 0 || offset + wordCount > words.length) {
+                throw new IllegalArgumentException("malformed SPIR-V instruction at word " + offset);
+            }
+            if (opcode == OP_KILL || opcode == OP_TERMINATE_INVOCATION) {
+                count++;
+            }
+            offset += wordCount;
+        }
+        return count;
+    }
 
     /**
      * Renumbers {@code spirv}'s bindings in place, on a copy.

@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including sixty-seven conclusions that were wrong and are
+than re-deriving it — including sixty-eight conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -2464,6 +2464,16 @@ neither: `RenderPipeline.Builder.build()` defaults `cull` and `writeDepth` to tr
 and `core/rendertype_clouds.vsh` gives the far top face `1.0` against the near bottom face's `0.7`:
 a white slab across the sky, and across the sun where one landed there. The frame now has the same
 cloud faces as the game's own, from the same cells in the same frame.
+
+**The entity program's shader already discards alpha below 0.1.** Only the item and particle
+fragment shaders do: they hard-code `if (color.a < 0.1) discard;`. `core/entity.fsh` writes the same
+test inside `#ifdef ALPHA_CUTOUT`, and every cutout pipeline in `RenderPipelines` - `entity_cutout`,
+`entity_cutout_no_cull`, `entity_translucent` - passes `0.1` for it. Compiled with
+`NO_CARDINAL_LIGHTING` alone, an entity's transparent texels were drawn with their own RGB, which is
+black: the black spider, the black wind charge in hand. The count is asked of the compiled module
+now, because the source contains the word either way: `OpKill`/`OpTerminateInvocation` read 1 for
+`core/entity`, 1 for the item program, 1 for the particle program, and 0 for `core/rendertype_lines`,
+which never discards.
 
 ## Why we are not claiming Minecraft's window
 

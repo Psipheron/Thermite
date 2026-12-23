@@ -209,7 +209,17 @@ final class EntityLayer implements AutoCloseable {
                 corpus.includes());
         // NO_CARDINAL_LIGHTING makes `vertexColor = Color` and drops the normal from the
         // shader's inputs; the lighting is baked into the colours on the CPU instead.
-        Map<String, String> defines = Map.of("NO_CARDINAL_LIGHTING", "1");
+        //
+        // ALPHA_CUTOUT is vanilla's own define, and `core/entity.fsh` has no other way to drop a
+        // transparent texel: the discard is inside `#ifdef ALPHA_CUTOUT`, and every cutout pipeline
+        // in `RenderPipelines` - `entity_cutout`, `entity_cutout_no_cull`, `entity_translucent` -
+        // passes 0.1 for it. Compiled without it, an entity's transparent texels are drawn with
+        // their own RGB, which is black: a spider reads as a black spider and a wind charge in the
+        // hand reads as a black one. The item and particle programs do not have this problem
+        // because their fragment shaders hard-code `if (color.a < 0.1) discard;`.
+        Map<String, String> defines = kind == EntityCapture.Kind.ENTITY
+                ? Map.of("NO_CARDINAL_LIGHTING", "1", "ALPHA_CUTOUT", "0.1")
+                : Map.of("NO_CARDINAL_LIGHTING", "1");
         SdlGpuShaderCompiler.Compiled vsCompiled = compiler.compileGlsl(pair + ".vsh",
                 prepared.vertex(), SdlGpuShaderCompiler.STAGE_VERTEX, "main", defines);
         SdlGpuShaderCompiler.Compiled fsCompiled = compiler.compileGlsl(pair + ".fsh",
@@ -223,9 +233,14 @@ final class EntityLayer implements AutoCloseable {
             vs.close();
             throw t;
         }
+        // The discard count is asked of the compiled module, not of the source: `#ifdef
+        // ALPHA_CUTOUT` leaves the word in the text either way. `core/rendertype_lines` never
+        // discards, so its 0 beside these numbers is the control.
         log.info("Thermite: entity program {} ready — blocks vertex={} fragment={}, samplers "
-                        + "vertex={} fragment={}", pair, vsCompiled.uniformBlocks(),
-                fsCompiled.uniformBlocks(), vsCompiled.samplers(), fsCompiled.samplers());
+                        + "vertex={} fragment={}, {} discard(s) for transparent texels",
+                pair, vsCompiled.uniformBlocks(), fsCompiled.uniformBlocks(),
+                vsCompiled.samplers(), fsCompiled.samplers(),
+                dev.thermite.sdl.SpirvBindings.discards(fsCompiled.spirv()));
         return new Program(kind, pair, vs, fs,
                 new SdlGpuShaderCompiler.Compiled[] {vsCompiled, fsCompiled});
     }
@@ -280,9 +295,9 @@ final class EntityLayer implements AutoCloseable {
             }
             return null;
         }
-        // The entity program is a cutout: opaque for the depth buffer, no blending. The
-        // item program is translucent in vanilla and its shader already discards alpha
-        // below 0.1.
+        // The entity program is a cutout: opaque for the depth buffer, no blending, and the
+        // fragment shader discards alpha below 0.1 through `ALPHA_CUTOUT` (see compile). The
+        // item program is translucent in vanilla and its shader hard-codes the same discard.
         // Every batch here is triangles, the lines included. A gizmo line is four vertices - the
         // two ends, each duplicated for the two sides of the line - and its mesh carries the quad
         // index pattern: the run that measured it reads 1856 vertices with 2784 indices, and
