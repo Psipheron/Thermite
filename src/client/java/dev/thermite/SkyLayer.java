@@ -135,7 +135,14 @@ final class SkyLayer implements AutoCloseable {
                     SdlGpuGraphicsPipeline.BlendState.of(SDL_GPU_BLENDFACTOR_SRC_ALPHA,
                             SDL_GPU_BLENDFACTOR_ONE, SDL_GPU_BLENDFACTOR_ONE,
                             SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA),
-                    /* depthWrite= */ false, /* depthTest= */ false);
+                    // Depth tested, but not depth writing: the sun and moon are drawn after the
+                    // clouds (see WholeViewWindow), and the clouds do not write depth either, so
+                    // this keeps the hills in front of the sun while letting the sun through a
+                    // cloud. Depth testing off, which is what this was, drew the sun over the
+                    // clouds; drawing it *before* them let a 75%-alpha cloud wash the sun out to
+                    // a white patch. Neither is what a cloud in front of the sun should look
+                    // like, and this is the one that keeps the sun visible.
+                    /* depthWrite= */ false, /* depthTest= */ true);
             sun = load(device, log, "textures/environment/celestial/sun.png");
             moon = null;   // the phase's own sprite is chosen at draw time
         } catch (Throwable t) {

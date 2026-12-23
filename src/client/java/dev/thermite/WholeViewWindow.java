@@ -852,12 +852,6 @@ public final class WholeViewWindow {
                 // horizon, which is the haze vanilla has and a flat fill cannot.
                 skyDisc.draw(pass, frame, atlas, skyColour);
             }
-            // Then the sun and moon *over* the solid sky: the fill is opaque, so drawing them
-            // first paints them out - which is exactly what the first frame showed, a night
-            // world with no moon in it. The world is drawn after both and covers them anyway.
-            if (skyLayer != null) {
-                skyLayer.draw(pass, frame, atlas);
-            }
             long skyTaken = (System.nanoTime() - skyStarted) / 1_000_000L;
             if (skyTaken > 100 && SKY_TIMED.add(skyTaken / 500)) {
                 // A frame that freezes while the sun is in view has to be attributed: this
@@ -880,6 +874,13 @@ public final class WholeViewWindow {
                 // After the terrain, which the clouds are depth-tested against; before the
                 // weather and the entities, which are nearer and must draw over them.
                 clouds.draw(pass, frame, atlas);
+            }
+            // The sun and moon after the clouds, and depth tested: a cloud does not write depth,
+            // so the sun shows through a cloud instead of being washed out by one, while a hill
+            // in front of the sun still hides it. Drawing them here rather than first is also
+            // what keeps a 75%-alpha cloud from turning the sun into a white patch.
+            if (skyLayer != null) {
+                skyLayer.draw(pass, frame, atlas);
             }
             weather.draw(pass, frame, atlas);
             entities.draw(pass, frame, atlas);
