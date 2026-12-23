@@ -73,8 +73,8 @@ public final class SdlInputBridge {
      * is wrong; a run where the callback count stays at zero says the same about the mouse.
      */
     public static String describe() {
-        return answered + " key polls answered, " + hits + " held, " + mouseDelivered
-                + " pointer callbacks";
+        return answered + " key polls answered, " + hits + " held, " + keyEdges
+                + " key edges, " + mouseDelivered + " pointer callbacks";
     }
 
     /**
@@ -98,6 +98,10 @@ public final class SdlInputBridge {
         if (source == null || minecraft == null) {
             return 0;
         }
+        pendingDeltaX += source.deltaX() * minecraft.getWindow().getScreenWidth()
+                / Math.max(1f, windowWidth);
+        pendingDeltaY += source.deltaY() * minecraft.getWindow().getScreenHeight()
+                / Math.max(1f, windowHeight);
         net.minecraft.client.MouseHandler handler = minecraft.mouseHandler;
         if (handler == null) {
             return 0;
@@ -114,13 +118,21 @@ public final class SdlInputBridge {
         float height = minecraft.getWindow().getScreenHeight();
         double x = source.mouseX() * width / Math.max(1f, windowWidth);
         double y = source.mouseY() * height / Math.max(1f, windowHeight);
-        if (Math.abs(x - lastX) >= 1e-3 || Math.abs(y - lastY) >= 1e-3) {
+        // SDL reports the pointer's button state for the machine, not for a window, and its
+        // position relative to this one - so a click in the game's own window arrives here too,
+        // at a position that can be outside this window entirely (one log read y = -32 of 480).
+        // Only what is inside this window and clicked while this window has the keyboard is
+        // this window's input.
+        boolean inside = source.mouseX() >= 0 && source.mouseY() >= 0
+                && source.mouseX() < windowWidth && source.mouseY() < windowHeight;
+        boolean focused = source.focused();
+        if (inside && (Math.abs(x - lastX) >= 1e-3 || Math.abs(y - lastY) >= 1e-3)) {
             ((dev.thermite.mixin.MouseHandlerAccessor) handler).thermite$onMove(window, x, y);
             lastX = x;
             lastY = y;
             delivered++;
         }
-        int buttons = source.buttons();
+        int buttons = focused && (inside || relativeMouse) ? source.buttons() : 0;
         for (int button = 1; button <= 3; button++) {
             boolean down = (buttons & (1 << (button - 1))) != 0;
             boolean was = (lastButtons & (1 << (button - 1))) != 0;
@@ -136,11 +148,47 @@ public final class SdlInputBridge {
             ((dev.thermite.mixin.MouseHandlerAccessor) handler).thermite$onButton(window,
                     new net.minecraft.client.input.MouseButtonInfo(glfwButton, modifiers()),
                     down ? GLFW_PRESS : GLFW_RELEASE);
+            if (down) {
+                // A click that lands nowhere and a click that never arrived look the same from
+                // the picture. This says which screen it went to and where, once per screen.
+                String where = minecraft.screen == null ? "no screen (in the world)"
+                        : minecraft.screen.getClass().getSimpleName();
+                if (CLICKED.add(where)) {
+                    org.slf4j.LoggerFactory.getLogger("thermite").info(
+                            "Thermite: pointer — left press at ({}, {}) of {}x{} went to {}",
+                            Math.round(handler.xpos()), Math.round(handler.ypos()),
+                            Math.round(minecraft.getWindow().getScreenWidth()),
+                            Math.round(minecraft.getWindow().getScreenHeight()), where);
+                }
+            }
             delivered++;
         }
         lastButtons = buttons;
         mouseDelivered += delivered;
         return delivered;
+    }
+
+    /**
+     * Takes the pointer motion polled since the last frame, for the mixin that hands it to the
+     * game's own movement handler.
+     *
+     * <p>`MouseHandler.onMove` only signals movement when the *GLFW* window is active, and
+     * `handleAccumulatedMovement` decides from `accumulatedDX/DY` whether to tell the screen the
+     * mouse moved. With the pointer in our window nothing sets those, so positions arrived and
+     * menus never hovered: no highlight, no click sound. The mixin adds this to the same two
+     * fields at the head of that method, which is also what turning the camera in the world will
+     * use - GLFW never fills them for our window, so there is nothing to double-count.
+     */
+    public static double takeDeltaX() {
+        double taken = pendingDeltaX;
+        pendingDeltaX = 0;
+        return taken;
+    }
+
+    public static double takeDeltaY() {
+        double taken = pendingDeltaY;
+        pendingDeltaY = 0;
+        return taken;
     }
 
     /** GLFW modifier bits for the keys held now: shift 1, control 2, alt 4, super 8. */
@@ -166,6 +214,9 @@ public final class SdlInputBridge {
     }
 
     /** The size of this window in points, so the game's coordinates can be scaled to it. */
+    private static final java.util.Set<String> CLICKED = java.util.concurrent.ConcurrentHashMap
+            .newKeySet();
+
     public static void windowSize(int width, int height) {
         windowWidth = width;
         windowHeight = height;
@@ -180,6 +231,12 @@ public final class SdlInputBridge {
     private static double lastY = Double.NaN;
     private static int lastButtons;
     private static int mouseDelivered;
+    private static double pendingDeltaX;
+    private static double pendingDeltaY;
+    /** The previous frame's held keys, so an edge can be told from a state. */
+    private static final boolean[] previousKeys = new boolean[SdlGpuInput.SCANCODE_COUNT];
+    private static int keyEdges;
+    private static boolean relativeMouse;
 
     /**
      * Whether the game's own poll really comes here, asked of the game rather than assumed.
@@ -230,6 +287,101 @@ public final class SdlInputBridge {
             }
         }
         return -1;
+    }
+
+    /**
+     * SDL scancode to GLFW key, the inverse of {@link #scancodeOf}.
+     *
+     * <p>Needed for the events a key edge turns into: vanilla binds keys by GLFW code, so a
+     * press has to arrive as the code the bind was made with, not as the physical key SDL
+     * reports.
+     */
+    public static int glfwKeyOf(int scancode) {
+        if (scancode >= 4 && scancode <= 29) {
+            return 'A' + (scancode - 4);
+        }
+        if (scancode >= 30 && scancode <= 38) {
+            return '1' + (scancode - 30);
+        }
+        if (scancode == 39) {
+            return '0';
+        }
+        if (scancode >= 58 && scancode <= 69) {
+            return GLFW_F1 + (scancode - 58);
+        }
+        if (scancode >= 89 && scancode <= 97) {
+            return GLFW_KP_0 + 1 + (scancode - 89);
+        }
+        if (scancode == 98) {
+            return GLFW_KP_0;
+        }
+        for (int[] row : OTHERS) {
+            if (row[1] == scancode) {
+                return row[0];
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Delivers this frame's key edges to the game's own key callback.
+     *
+     * <p>An edge, not a state: {@code KeyMapping} is told a key went down or came up, and the
+     * field it keeps is what movement reads. A key held across frames is one press followed by
+     * nothing, which is why the comparison is against the previous frame's array rather than
+     * against "is it down".
+     *
+     * @return how many callbacks were delivered
+     */
+    public static int forwardKeys(net.minecraft.client.Minecraft minecraft) {
+        SdlGpuInput source = input;
+        if (source == null || minecraft == null) {
+            return 0;
+        }
+        long window = minecraft.getWindow().handle();
+        int delivered = 0;
+        dev.thermite.mixin.KeyboardHandlerAccessor handler =
+                (dev.thermite.mixin.KeyboardHandlerAccessor) minecraft.keyboardHandler;
+        for (int scancode = 0; scancode < previousKeys.length; scancode++) {
+            boolean down = source.held(scancode);
+            if (down == previousKeys[scancode]) {
+                continue;
+            }
+            previousKeys[scancode] = down;
+            int glfwKey = glfwKeyOf(scancode);
+            if (glfwKey < 0) {
+                continue;
+            }
+            handler.thermite$keyPress(window, down ? GLFW_PRESS : GLFW_RELEASE,
+                    new net.minecraft.client.input.KeyEvent(glfwKey, scancode, modifiers()));
+            delivered++;
+        }
+        keyEdges += delivered;
+        return delivered;
+    }
+
+    /**
+     * Locks the pointer to this window while the game has it grabbed, and frees it otherwise.
+     *
+     * <p>Relative mode is what makes the aim work once GLFW is not in the way: with it on, SDL
+     * reports motion as deltas with the cursor pinned, which is exactly what the game's
+     * accumulators want. A menu needs the opposite - a real, visible cursor to click with.
+     */
+    public static void followGrab(net.minecraft.client.Minecraft minecraft) {
+        SdlGpuInput source = input;
+        if (source == null || minecraft == null || minecraft.mouseHandler == null) {
+            return;
+        }
+        boolean grabbed = minecraft.mouseHandler.isMouseGrabbed();
+        if (grabbed == relativeMouse) {
+            return;
+        }
+        try {
+            source.relativeMouse(grabbed);
+            relativeMouse = grabbed;
+        } catch (Throwable t) {
+            // Not fatal: without the lock the aim stops working, which the next frame says.
+        }
     }
 
     // GLFW key constants, repeated here so the mapping can be read without a window.

@@ -171,6 +171,8 @@ public final class WholeViewWindow {
     private String inputHeld = "";
     /** Whether the window has asked for the keyboard yet; it has to ask, not just be shown. */
     private boolean raised;
+    /** When the window last asked for the keyboard, so it asks at most once a second. */
+    private long lastRaiseNanos;
     private SdlGpuSwapchain swapchain;
     private SdlGpuShaderCompiler compiler;
     private SdlGpuShaderCompiler.Compiled[] compiled;
@@ -696,9 +698,14 @@ public final class WholeViewWindow {
             SdlInputBridge.windowSize(WIDTH, HEIGHT);
             SdlInputBridge.install(input);
             Minecraft.getInstance().options.pauseOnLostFocus = false;
+            int[] geometry = input.geometry();
             log.info("Thermite: SDL window view — the game's key polls are answered from this "
-                    + "window; pause on lost focus is off for this run. {}",
-                    SdlInputBridge.selfCheck(Minecraft.getInstance().getWindow()));
+                            + "window; pause on lost focus is off for this run. {}. The window is "
+                            + "at {},{} {}x{} points, and cursor positions SDL reports are "
+                            + "relative to it, so a click belongs to it only inside those bounds",
+                    SdlInputBridge.selfCheck(Minecraft.getInstance().getWindow()),
+                    geometry == null ? 0 : geometry[0], geometry == null ? 0 : geometry[1],
+                    geometry == null ? 0 : geometry[2], geometry == null ? 0 : geometry[3]);
         } else {
             // Showing the window makes it key, which takes the keyboard, the mouse and
             // the game's mouse capture with it: the game's own window is where GLFW
@@ -1552,6 +1559,18 @@ public final class WholeViewWindow {
             }
             input.poll();
             SdlInputBridge.forwardMouse(Minecraft.getInstance());
+            SdlInputBridge.forwardKeys(Minecraft.getInstance());
+            SdlInputBridge.followGrab(Minecraft.getInstance());
+            // The game takes the keyboard back whenever it grabs the pointer - which is what
+            // closing a menu does - and SDL then reports no keys and no motion at all. Taking it
+            // back is the only way the window stays usable, and once a second is enough: a
+            // window server that refuses does not need asking sixty times.
+            if (SDL_INPUT && !input.focused()
+                    && System.nanoTime() - lastRaiseNanos > 1_000_000_000L) {
+                lastRaiseNanos = System.nanoTime();
+                input.raise();
+                input.poll();
+            }
             String held = input.describeHeld();
             if (!held.equals(inputHeld)) {
                 log.info("Thermite: window input — {} ({} polls, buttons {}, window {})",

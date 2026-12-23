@@ -124,6 +124,31 @@ public final class SdlGpuInput implements AutoCloseable {
     }
 
     /**
+     * Where this window is on the desktop, in points: x, y, width, height, or null when SDL
+     * cannot say.
+     *
+     * <p>For the log, and for reasoning about which window a pointer position belongs to: SDL
+     * reports positions relative to this window, so a cursor over another window arrives as a
+     * coordinate outside these bounds.
+     */
+    public int[] geometry() {
+        try (Arena tmp = Arena.ofConfined()) {
+            MemorySegment x = tmp.allocate(ValueLayout.JAVA_INT);
+            MemorySegment y = tmp.allocate(ValueLayout.JAVA_INT);
+            MemorySegment w = tmp.allocate(ValueLayout.JAVA_INT);
+            MemorySegment h = tmp.allocate(ValueLayout.JAVA_INT);
+            if (!(boolean) SDL_GetWindowPosition.invokeExact(window, x, y)
+                    || !(boolean) SDL_GetWindowSize.invokeExact(window, w, h)) {
+                return null;
+            }
+            return new int[] {x.get(ValueLayout.JAVA_INT, 0), y.get(ValueLayout.JAVA_INT, 0),
+                    w.get(ValueLayout.JAVA_INT, 0), h.get(ValueLayout.JAVA_INT, 0)};
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
      * Asks for this window to be raised and given the keyboard.
      *
      * <p>Only the window server can decide that, so the return value is the request rather than

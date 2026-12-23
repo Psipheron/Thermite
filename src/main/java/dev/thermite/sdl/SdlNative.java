@@ -456,6 +456,15 @@ public final class SdlNative {
                     ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
 
     /**
+     * {@code bool SDL_GetWindowSize(SDL_Window*, int *w, int *h)}. The window's size in
+     * <em>points</em>, which is the space SDL reports cursor positions in, unlike
+     * {@link #SDL_GetWindowSizeInPixels} which is the space the swapchain draws in.
+     */
+    public static final MethodHandle SDL_GetWindowSize = downcall("SDL_GetWindowSize",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
      * {@code bool SDL_GetWindowSizeInPixels(SDL_Window*, int *w, int *h)}.
      * Writes the drawable size in <em>pixels</em> (not points) to the two
      * out-params and returns true on success. Differs from the point size on
