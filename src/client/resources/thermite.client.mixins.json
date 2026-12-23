@@ -8,6 +8,7 @@
     "CloudRendererMixin",
     "FogRendererMixin",
     "GuiRendererMixin",
+    "ItemInHandRendererMixin",
     "LevelRendererMixin",
     "ParticleFeatureRendererMixin",
     "QuadParticleRenderStateMixin",

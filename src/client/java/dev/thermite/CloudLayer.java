@@ -47,6 +47,10 @@ import static dev.thermite.sdl.SdlNative.*;
  */
 final class CloudLayer implements AutoCloseable {
 
+    /** {@code -Dthermite.cloudsMagenta=true}: draw the clouds magenta at full alpha. */
+    private static final boolean MAGENTA =
+            Boolean.parseBoolean(System.getProperty("thermite.cloudsMagenta", "false"));
+
     /** {@code core/position_color}: {@code Position} and {@code Color}. No texture, no fog block. */
     private static final String PROGRAM = "core/position_color";
 
@@ -131,8 +135,9 @@ final class CloudLayer implements AutoCloseable {
             vs.close();
             throw t;
         }
-        log.info("Thermite: clouds ready — {} blocks vertex={} fragment={}, layout {}",
-                PROGRAM, vsCompiled.uniformBlocks(), fsCompiled.uniformBlocks(), LAYOUT.describe());
+        log.info("Thermite: clouds ready — {} blocks vertex={} fragment={}, inputs {}, layout {}",
+                PROGRAM, vsCompiled.uniformBlocks(), fsCompiled.uniformBlocks(),
+                vsCompiled.reflection().inputs(), LAYOUT.describe());
         return new CloudLayer(new SdlGpuShaderCompiler.Compiled[] {vsCompiled, fsCompiled},
                 vs, fs, pipeline);
     }
@@ -182,6 +187,12 @@ final class CloudLayer implements AutoCloseable {
                 continue;
             }
             float face = FACE_COLOURS[direction];
+            if (MAGENTA) {
+                // Unmistakable over any sky, at full alpha: whether the pass paints anything at
+                // all is a different question from whether a white cloud over a blue sky is
+                // visible, and a frame of pale blue cannot answer the first.
+                face = 1f;
+            }
             for (int corner = 0; corner < 4; corner++) {
                 float[] unit = CORNERS[direction][insideFace ? 3 - corner : corner];
                 float x = unit[0] * sizeX + cellX * sizeX + offsetX;
@@ -193,10 +204,10 @@ final class CloudLayer implements AutoCloseable {
                 putFloat(packed, at, x);
                 putFloat(packed, at + 4, y);
                 putFloat(packed, at + 8, z);
-                putFloat(packed, at + 12, face * colourR);
-                putFloat(packed, at + 16, face * colourG);
-                putFloat(packed, at + 20, face * colourB);
-                putFloat(packed, at + 24, alpha);
+                putFloat(packed, at + 12, MAGENTA ? 1f : face * colourR);
+                putFloat(packed, at + 16, MAGENTA ? 0f : face * colourG);
+                putFloat(packed, at + 20, MAGENTA ? 1f : face * colourB);
+                putFloat(packed, at + 24, MAGENTA ? 1f : alpha);
             }
         }
         // A quad is two triangles: 0,1,2 and 2,3,0. Drawn as a plain triangle list over four

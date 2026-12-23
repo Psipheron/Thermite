@@ -883,6 +883,10 @@ public final class WholeViewWindow {
             }
             weather.draw(pass, frame, atlas);
             entities.draw(pass, frame, atlas);
+            // The held item and the arm, after the world, the clouds, the weather and the
+            // particles - which is where vanilla draws them, against a depth buffer it clears
+            // first. See EntityLayer#drawHand.
+            entities.drawHand(pass, frame, atlas);
             // The GUI last, over the whole frame: it is screen-space, so it goes over the
             // world's viewport rather than inside it, and its pipelines do not test or
             // write depth.
@@ -1337,6 +1341,14 @@ public final class WholeViewWindow {
     }
 
     private void report() {
+        if (scene == null) {
+            // The first progress line arrives before the world's first scene exists; the full
+            // report needs it, and a NullPointerException there ended the whole run (the frame
+            // loop catches Throwable, and a failed report is indistinguishable from a failed
+            // frame). A line that says so is enough at this point.
+            log.info("Thermite: SDL window view — {} frames, no scene yet", frames);
+            return;
+        }
         long elapsedNanos = System.nanoTime() - startNanos;
         double fps = elapsedNanos == 0 ? 0 : frames * 1e9 / elapsedNanos;
         FrameState.Frame frame = FrameState.latest();
@@ -1353,7 +1365,7 @@ public final class WholeViewWindow {
                         + "visible, {} drawn ({}; {} near plane, {} with no mesh), {} vertices, "
                         + "{} stored meshes ({} KiB), section buffers {} ({}, {} uploads), "
                         + "weather {} frames ({} vertices last), "
-                        + "entities {}/{} batches ({} vertices last), particle facing min {}, delta {}, view {}, "
+                        + "entities {}/{} batches ({} vertices last), hand {} batches, particle facing min {}, delta {}, view {}, "
                         + "{} without a texture, "
                         + "{} stale ({} calls), lightmap {}, fog {}, {}, clouds: {}, GUI {}, pushes {}, "
                         + "heap {}, swapchain {}x{}, {} fps, {} ms per frame, gates {}",
@@ -1366,7 +1378,8 @@ public final class WholeViewWindow {
                 sectionBuffers == null ? 0 : sectionBuffers.uploads(),
                 weather.drawnFrames(),
                 weather.lastVertices(), entities.lastBatches(), entities.lastCaptured(),
-                entities.lastVertices(), entities.facingReport(), entities.deltaReport(),
+                entities.lastVertices(), HandCapture.handBatches(), entities.facingReport(),
+                entities.deltaReport(),
                 viewDescription(frame),
                 entities.lastSkippedTexture(),
                 EntityCapture.stale(),

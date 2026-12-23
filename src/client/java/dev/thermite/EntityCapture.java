@@ -77,7 +77,7 @@ public final class EntityCapture {
     public record Batch(byte[] vertices, int vertexCount, byte[] indices, boolean indices32,
                         int indexCount, float[] modelView, String renderType,
                         Identifier texture, SdlGpuVertexFormat.Layout layout, Kind kind,
-                        long nanos) {}
+                        long nanos, boolean hand) {}
 
     /**
      * Which program draws the batch. Both are {@code core/}-level Minecraft shaders
@@ -222,9 +222,13 @@ public final class EntityCapture {
             if (PENDING.size() >= MAX_PENDING) {
                 PENDING.clear();
             }
+            boolean hand = dev.thermite.HandCapture.inHand();
+            if (hand) {
+                dev.thermite.HandCapture.tookBatch();
+            }
             PENDING.add(new Batch(vertices, mesh.drawState().vertexCount(), indices, indices32,
                     mesh.drawState().indexCount(), modelView, name, texture,
-                    layout(mesh.drawState().format(), kind), kind, System.nanoTime()));
+                    layout(mesh.drawState().format(), kind), kind, System.nanoTime(), hand));
         } catch (Throwable ignored) {
             // The capture must never break the frame it is observing.
         }
@@ -268,7 +272,7 @@ public final class EntityCapture {
         // and the wrong place. world = inverse(harvest) * p, view = frame * world.
         PENDING.add(new Batch(vertices, vertexCount, null, false, vertexCount / 4 * 6,
                 ParticleCapture.harvestRotation(), name, atlas, ParticleCapture.LAYOUT, Kind.PARTICLE,
-                System.nanoTime()));
+                System.nanoTime(), false));
     }
 
     /**

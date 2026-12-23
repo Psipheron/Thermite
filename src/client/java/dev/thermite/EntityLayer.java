@@ -237,11 +237,25 @@ final class EntityLayer implements AutoCloseable {
      */
     private Program pipeline(EntityCapture.Kind kind, SdlGpuVertexFormat.Layout layout,
                              boolean blend) throws Throwable {
+        return pipeline(kind, layout, blend, false);
+    }
+
+    /**
+     * As above, with the depth test switched off for the hand.
+     *
+     * <p>Vanilla draws the held item against a depth buffer it has just cleared to 1.0, so nothing
+     * in the world can cover it. This pass cannot clear the depth buffer in the middle of itself,
+     * so the hand is drawn last with the depth test off instead: the same pixels for a single held
+     * model, and a known difference for a hand that occludes itself.
+     */
+    private Program pipeline(EntityCapture.Kind kind, SdlGpuVertexFormat.Layout layout,
+                             boolean blend, boolean noDepth) throws Throwable {
         Program program = programs.get(kind);
         if (program == null) {
             return null;
         }
-        String description = layout.describe() + (blend ? " blended" : " opaque");
+        String description = layout.describe() + (blend ? " blended" : " opaque")
+                + (noDepth ? " no-depth" : "");
         SdlGpuGraphicsPipeline existing = program.pipelines.get(description);
         if (existing != null) {
             program.pipeline = existing;
@@ -280,7 +294,7 @@ final class EntityLayer implements AutoCloseable {
         // which is the player, the sheep's wool and the horse's markings.
         boolean translucent = blend || kind == EntityCapture.Kind.ITEM
                 || kind == EntityCapture.Kind.PARTICLE;
-        boolean depthTest = !(kind == EntityCapture.Kind.PARTICLE && !PARTICLE_DEPTH);
+        boolean depthTest = !noDepth && !(kind == EntityCapture.Kind.PARTICLE && !PARTICLE_DEPTH);
         SdlGpuGraphicsPipeline created = device.createGraphicsPipeline(topology,
                 colourFormat, depthFormat, input,
                 program.vs, program.fs, SDL_GPU_CULLMODE_NONE,
@@ -449,15 +463,61 @@ final class EntityLayer implements AutoCloseable {
      * the terrain layers: entities are part of the world and are depth tested against
      * it, unlike the marker and the sky.
      */
+    /** True while {@link #drawHand} is drawing: see {@link #pipeline} for the depth state. */
+    private boolean handPass;
+
+    private static List<EntityCapture.Batch> onlyHand(List<EntityCapture.Batch> batches) {
+        List<EntityCapture.Batch> out = new ArrayList<>();
+        for (EntityCapture.Batch batch : batches) {
+            if (batch.hand()) {
+                out.add(batch);
+            }
+        }
+        return out;
+    }
+
+    private static List<EntityCapture.Batch> withoutHand(List<EntityCapture.Batch> batches) {
+        List<EntityCapture.Batch> out = new ArrayList<>();
+        for (EntityCapture.Batch batch : batches) {
+            if (!batch.hand()) {
+                out.add(batch);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Draws the held item and the arm, after everything else in the frame.
+     *
+     * <p>The hand is captured through the same funnel as the world's entities, so it has to be
+     * drawn apart from them: vanilla draws it after the whole level - clouds, weather and
+     * particles included - and against a cleared depth buffer. Drawing it with the entities is
+     * what let the terrain cover it.
+     */
+    void drawHand(SdlGpuRenderPass pass, FrameState.Frame frame, BlockAtlas.Snapshot atlas)
+            throws Throwable {
+        handPass = true;
+        try {
+            draw(pass, frame, atlas);
+        } finally {
+            handPass = false;
+        }
+    }
+
     void draw(SdlGpuRenderPass pass, FrameState.Frame frame, BlockAtlas.Snapshot atlas)
             throws Throwable {
-        drawCalls++;
-        List<EntityCapture.Batch> batches = frameBatches;
-        if (batches.isEmpty()) {
-            return;
+        if (!handPass) {
+            drawCalls++;
         }
-        batches = withoutParticles(batches);
+        List<EntityCapture.Batch> batches = withoutParticles(frameBatches);
+        // The hand is drawn by the same code, in a pass of its own, and the world's batches must
+        // not be drawn twice or the hand drawn with them: vanilla draws the hand after everything
+        // and against a depth buffer of its own.
+        batches = handPass ? onlyHand(batches) : withoutHand(batches);
         if (batches.isEmpty()) {
+            if (handPass) {
+                return;
+            }
             for (Identifier particleAtlas : particleTextures()) {
                 float[] onlyMatrix = particleAtlas.getPath().contains("blocks")
                         ? WholeViewScene.IDENTITY : particleTranspose(frame);
@@ -634,7 +694,7 @@ final class EntityLayer implements AutoCloseable {
                     continue;
                 }
                 Program program = pipeline(entry.batch().kind(), entry.batch().layout(),
-                        blends(entry.batch()));
+                        blends(entry.batch()), handPass);
                 if (program == null) {
                     continue;
                 }

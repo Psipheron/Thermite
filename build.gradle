@@ -136,6 +136,10 @@ loom {
 				property 'thermite.skyLayer', 'true'
 			}
 			// The clouds, opt-in while their placement is unverified.
+			if (project.hasProperty('thermiteCloudsMagenta')) {
+				property 'thermite.clouds', 'true'
+				property 'thermite.cloudsMagenta', 'true'
+			}
 			if (project.hasProperty('thermiteCloudsIdentity')) {
 				property 'thermite.clouds', 'true'
 				property 'thermite.cloudsIdentity', 'true'
