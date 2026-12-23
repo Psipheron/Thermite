@@ -105,20 +105,45 @@ public final class SdlGpuOffscreenTarget implements AutoCloseable {
      */
     public static SdlGpuOffscreenTarget create(SdlGpuDevice device, int width, int height)
             throws Throwable {
-        if (width <= 0 || height <= 0) {
-            throw new IllegalArgumentException(
-                    "offscreen size must be positive: " + width + "x" + height);
-        }
         // RGBA first: it makes the readback a straight memcpy for consumers
         // that want RGBA. BGRA is the fallback, and costs a per-pixel swap.
         boolean rgbaSupported = device.supportsTextureFormat(
                 SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                 SDL_GPU_TEXTURETYPE_2D,
                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
-        int format = rgbaSupported
+        return create(device, width, height, rgbaSupported
                 ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
-                : SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
-        boolean bgra = !rgbaSupported;
+                : SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM);
+    }
+
+    /**
+     * The same target in a named format, when the device can render into it.
+     *
+     * <p>This exists so a frame can be measured in the format it is presented in. A pipeline is
+     * built for one colour-attachment format, so a twin rendered into a different format needs a
+     * second set of pipelines for every layer — and the layers that do not have one silently stop
+     * being drawn. Asking for the swapchain's format instead means the same pipelines, the same
+     * draw calls, and therefore a picture that is the presented frame rather than a relative of
+     * it. If the device cannot render into that format, this falls back to the RGBA target and
+     * the caller can compare {@link #format()} against what it asked for.
+     *
+     * @param wanted the format to use if it can be a colour target, e.g. the swapchain's
+     */
+    public static SdlGpuOffscreenTarget create(SdlGpuDevice device, int width, int height,
+                                               int wanted) throws Throwable {
+        if (width <= 0 || height <= 0) {
+            throw new IllegalArgumentException(
+                    "offscreen size must be positive: " + width + "x" + height);
+        }
+        int format = wanted;
+        if (!device.supportsTextureFormat(wanted, SDL_GPU_TEXTURETYPE_2D,
+                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET)) {
+            format = device.supportsTextureFormat(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                    SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET)
+                    ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+                    : SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+        }
+        boolean bgra = format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
 
         SdlGpuTexture color = null;
         SdlGpuTexture depth = null;

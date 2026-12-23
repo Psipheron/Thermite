@@ -159,6 +159,8 @@ public final class WholeViewWindow {
     private int presented;
     private int skipped;
     private boolean referenceChecked;
+    /** Frames that were ready to be photographed but were not worth photographing. */
+    private int referenceDeferred;
     private long startNanos;
 
     private SdlGpuDevice device;
@@ -376,6 +378,20 @@ public final class WholeViewWindow {
             if (!referenceChecked && frames >= REFERENCE_FRAME
                     && (entities.lastSkippedTexture() == 0
                             || frames > REFERENCE_FRAME + 600)) {
+                if (!frameWorthPhotographing()) {
+                    referenceDeferred++;
+                    if (referenceDeferred == 1 || referenceDeferred % REPORT_FRAMES == 0) {
+                        log.info("Thermite: SDL window view — not photographing this frame yet "
+                                + "({} deferred): a screen is open or the game produced no hand, "
+                                + "and a screen is exactly what hides the hand", referenceDeferred);
+                    }
+                    if (referenceDeferred < 1200) {
+                        return;
+                    }
+                    log.warn("Thermite: SDL window view — photographing after {} deferred frames "
+                            + "anyway: no frame arrived in first person with no screen open, so "
+                            + "the hand cannot appear in this run's picture", referenceDeferred);
+                }
                 referenceChecked = true;
                 analyseReference(frame);
                 // The game's own window, for comparison: the same moment, the same
@@ -841,63 +857,9 @@ public final class WholeViewWindow {
                 CLEAR.a());
         boolean ended = false;
         try {
-            int[] viewport = viewport(present.width(), present.height(), frame);
-            pass.setViewport(viewport[0], viewport[1], viewport[2], viewport[3], 0f, 1f);
-            long skyStarted = System.nanoTime();
-            float[] skyColour = skyFillColour(frame);
-            if (skyColour != null) {
-                sky.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f);
-                // Over the fill and under the discs: `core/sky` is the sky colour put
-                // through the fog with FogSkyEnd, so the disc is sky overhead and fog at the
-                // horizon, which is the haze vanilla has and a flat fill cannot.
-                skyDisc.draw(pass, frame, atlas, skyColour);
-            }
-            long skyTaken = (System.nanoTime() - skyStarted) / 1_000_000L;
-            if (skyTaken > 100 && SKY_TIMED.add(skyTaken / 500)) {
-                // A frame that freezes while the sun is in view has to be attributed: this
-                // is the part of the frame that only changes when the sun is on screen.
-                log.warn("Thermite: sky pass took {} ms (fill, disc, sun and moon)", skyTaken);
-            }
-            if (!skyOnly && scene != null && buffers != null) {
-                scene.pushUniforms(present.commandBuffer(), compiled, atlas, frame);
-                pass.bindVertexSamplers(0, lightmap, sampler);
-                pass.bindFragmentSamplers(0, atlasTexture, sampler);
-                for (int layer = 0; layer < scene.layerCount(); layer++) {
-                    if (scene.layerSections(layer) == 0) {
-                        continue;
-                    }
-                    pass.bindGraphicsPipeline(pipelines.handle(layer));
-                    scene.record(pass, buffers, layer, sectionBuffers);
-                }
-            }
-            if (drawClouds) {
-                // After the terrain, which the clouds are depth-tested against; before the
-                // weather and the entities, which are nearer and must draw over them.
-                clouds.draw(pass, frame, atlas);
-            }
-            // The sun and moon after the clouds, and depth tested: a cloud does not write depth,
-            // so the sun shows through a cloud instead of being washed out by one, while a hill
-            // in front of the sun still hides it. Drawing them here rather than first is also
-            // what keeps a 75%-alpha cloud from turning the sun into a white patch.
-            if (skyLayer != null) {
-                skyLayer.draw(pass, frame, atlas);
-            }
-            weather.draw(pass, frame, atlas);
-            entities.draw(pass, frame, atlas);
-            // The held item and the arm, after the world, the clouds, the weather and the
-            // particles - which is where vanilla draws them, against a depth buffer it clears
-            // first. See EntityLayer#drawHand.
-            entities.drawHand(pass, frame, atlas);
-            // The GUI last, over the whole frame: it is screen-space, so it goes over the
-            // world's viewport rather than inside it, and its pipelines do not test or
-            // write depth.
-            if (net.minecraft.client.Minecraft.getInstance().screen != null) {
-                // A screen replaces the world with a dimmed (and, in vanilla, blurred)
-                // copy of it. The blur is unreachable from here, but the dim is not.
-                gui.drawDim(pass, swapFormat, present.width(), present.height());
-            }
-            gui.draw(pass, frame, swapFormat, present.width(), present.height());
-
+            recordFrame(pass, frame, viewport(present.width(), present.height(), frame),
+                    swapFormat, present.width(), present.height(), true, !skyOnly, drawClouds,
+                    sky, pipelines, sampler);
             int[] marker = marker(present.width(), present.height());
             pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
             sky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
@@ -914,6 +876,114 @@ public final class WholeViewWindow {
             }
         }
     }
+
+    /**
+     * Records one whole frame into a pass, in vanilla's order.
+     *
+     * <p>Both the swapchain pass and the offscreen twin that gets photographed come through
+     * here, and that is the point of the method. They used to be two lists of draw calls, and
+     * they disagreed: the twin drew the sky fill but not the disc, the terrain, the weather,
+     * the entities and the GUI, and none of the sun, the moon, the clouds or the hand. Every
+     * PNG a run has written therefore showed a frame with those layers missing — which is how
+     * "the held item does not render" survived several commits of looking at the picture: the
+     * picture was never asked to draw it.
+     *
+     * <p>Two passes are the caller's job rather than this one's: the lightmap's, which comes
+     * earlier in the command buffer, and the clouds' upload, which submits a command buffer of
+     * its own. So the clouds arrive here as a boolean, not as a call.
+     *
+     * @param format    the colour attachment's format; a pipeline belongs to one format
+     * @param terrain   whether to draw the section meshes: a frame with no geometry still has a
+     *                  sky, and the window presents it
+     * @param drawClouds whether {@link CloudLayer#prepare} had cells to give this frame
+     * @param fill      the pipeline the sky is filled with
+     * @param layers    the terrain's pipelines, which belong to {@code format}
+     * @param textures  the sampler the terrain's lightmap and atlas are bound with
+     */
+    private void recordFrame(SdlGpuRenderPass pass, FrameState.Frame frame, int[] viewport,
+                             int format, int width, int height, boolean withGui,
+                             boolean terrain, boolean drawClouds, SolidFill fill,
+                             TerrainPipelines layers, SdlGpuSampler textures) throws Throwable {
+        pass.setViewport(viewport[0], viewport[1], viewport[2], viewport[3], 0f, 1f);
+        long skyStarted = System.nanoTime();
+        float[] skyColour = skyFillColour(frame);
+        if (skyColour != null) {
+            fill.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f);
+            if (fill == sky) {
+                // Over the fill and under the discs: `core/sky` is the sky colour put
+                // through the fog with FogSkyEnd, so the disc is sky overhead and fog at the
+                // horizon, which is the haze vanilla has and a flat fill cannot.
+                skyDisc.draw(pass, frame, atlas, skyColour);
+            }
+        }
+        long skyTaken = (System.nanoTime() - skyStarted) / 1_000_000L;
+        if (skyTaken > 100 && SKY_TIMED.add(skyTaken / 500)) {
+            // A frame that freezes while the sun is in view has to be attributed: this
+            // is the part of the frame that only changes when the sun is on screen.
+            log.warn("Thermite: sky pass took {} ms (fill, disc, sun and moon)", skyTaken);
+        }
+        if (terrain && scene != null && buffers != null) {
+            scene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame);
+            pass.bindVertexSamplers(0, lightmap, textures);
+            pass.bindFragmentSamplers(0, atlasTexture, textures);
+            for (int layer = 0; layer < scene.layerCount(); layer++) {
+                if (scene.layerSections(layer) == 0) {
+                    continue;
+                }
+                pass.bindGraphicsPipeline(layers.handle(layer));
+                scene.record(pass, buffers, layer, sectionBuffers);
+            }
+        }
+        if (format != swapFormat) {
+            // Everything below owns pipelines built for the swapchain's format. Metal keeps the
+            // attachment format out of the pipeline, so recording them elsewhere happens to work
+            // — which is exactly why it must not be relied on: a Vulkan or D3D12 pipeline would
+            // reject it. The target asks for the swapchain's format for this reason, and if it
+            // could not have it, the frame says what it left out.
+            if (!FORMAT_NOTED) {
+                FORMAT_NOTED = true;
+                log.info("Thermite: recording into a {} target — the layers over the terrain "
+                                + "were built for the swapchain's {}, so they are not recorded",
+                        SdlGpuOffscreenTarget.formatName(format),
+                        SdlGpuOffscreenTarget.formatName(swapFormat));
+            }
+            return;
+        }
+        if (drawClouds) {
+            // After the terrain, which the clouds are depth-tested against; before the
+            // weather and the entities, which are nearer and must draw over them.
+            clouds.draw(pass, frame, atlas);
+        }
+        // The sun and moon after the clouds, and depth tested: a cloud does not write depth,
+        // so the sun shows through a cloud instead of being washed out by one, while a hill
+        // in front of the sun still hides it. Drawing them here rather than first is also
+        // what keeps a 75%-alpha cloud from turning the sun into a white patch.
+        if (skyLayer != null) {
+            skyLayer.draw(pass, frame, atlas);
+        }
+        weather.draw(pass, frame, atlas);
+        entities.draw(pass, frame, atlas);
+        // The held item and the arm, after the world, the clouds, the weather and the
+        // particles - which is where vanilla draws them, against a depth buffer it clears
+        // first. See EntityLayer#drawHand.
+        entities.drawHand(pass, frame, atlas);
+        // The GUI last, over the whole frame: it is screen-space, so it goes over the
+        // world's viewport rather than inside it, and its pipelines do not test or
+        // write depth.
+        if (!withGui) {
+            return;
+        }
+        if (net.minecraft.client.Minecraft.getInstance().screen != null) {
+            // A screen replaces the world with a dimmed (and, in vanilla, blurred)
+            // copy of it. The blur is unreachable from here, but the dim is not.
+            gui.drawDim(pass, format, width, height);
+        }
+        gui.draw(pass, frame, format, width, height);
+    }
+
+    /** Whether the "this target's format is not the swapchain's" line has been logged. */
+    private boolean FORMAT_NOTED;
+
 
     /**
      * The rectangle the world is drawn in: the swapchain image inset by
@@ -1004,6 +1074,29 @@ public final class WholeViewWindow {
     }
 
     /**
+     * Whether this frame is one worth photographing.
+     *
+     * <p>Two conditions, and both are about the hand. Vanilla draws the arm and the held item
+     * only in first person, and only while no screen is open — a screen replaces the frame with
+     * a dimmed world and no hand at all. Every reference frame this harness has written so far
+     * happened to catch the inventory open, so the picture behind the window contained no hand
+     * by construction, and four commits of looking at it could not have found one.
+     *
+     * <p>"A screen is not open" is read from the game. "Vanilla produced a hand" is read from
+     * the capture rather than guessed from the camera mode: a hand batch this frame is direct
+     * evidence that the game itself decided to draw one, whatever the camera is doing.
+     *
+     * <p>{@code -PthermiteOpenInventory} is the documented exception — that switch exists to
+     * photograph a screen, so it keeps the frame where it is.
+     */
+    private boolean frameWorthPhotographing() {
+        if (OPEN_INVENTORY) {
+            return true;
+        }
+        return Minecraft.getInstance().screen == null && entities.handInFrame() > 0;
+    }
+
+    /**
      * Renders the scene the window just presented into an offscreen target of
      * the same size, reads it back and measures it — the only view of those
      * pixels this process is allowed to have. The frame is also written to
@@ -1013,11 +1106,13 @@ public final class WholeViewWindow {
         try {
             int width = swapchain.width() > 0 ? swapchain.width() : WIDTH;
             int height = swapchain.height() > 0 ? swapchain.height() : HEIGHT;
+            // The swapchain's own format, not RGBA: the frame is measured against the pixels
+            // the window presented, so it is rendered with the window's pipelines rather than
+            // with a second set built for a different attachment format.
             try (SdlGpuOffscreenTarget target = SdlGpuOffscreenTarget.create(device, width,
-                    height)) {
-                // The offscreen target asks for RGBA8; the swapchain is usually
-                // BGRA8, and a pipeline's colour format must match its target — so an
-                // RGBA8 target gets its own set of pipelines. The shaders are shared.
+                    height, swapFormat)) {
+                // Only a device that cannot render into the swapchain's format lands here with
+                // its own pipelines, and then the reference frame is incomplete by construction.
                 boolean ownPipelines = target.format() != swapFormat;
                 TerrainPipelines referencePipelines = ownPipelines
                         ? TerrainPipelines.create(device, target.format(),
@@ -1072,37 +1167,23 @@ public final class WholeViewWindow {
      * Renders the reference frame — the twin of what the window presented — into the
      * offscreen target, with or without the GUI.
      *
-     * <p>The variant without the GUI is what makes the HUD check a measurement: both
-     * images come from the same frame, the same tick and the same code path, and differ
-     * only in whether the GUI is drawn.
+     * <p>The twin goes through the same {@link #recordFrame} the window does, so the picture
+     * written beside the game's own frame contains every layer the window presented. The
+     * variant without the GUI is what makes the HUD check a measurement: both images come
+     * from the same frame, the same tick and the same code path, and differ only in whether
+     * the GUI is drawn.
      */
     private void renderReference(SdlGpuOffscreenTarget target, SolidFill referenceSky,
                                  TerrainPipelines referencePipelines, int[] viewport,
                                  FrameState.Frame frame, int colourFormat, boolean withGui,
                                  SdlGpuSampler textureSampler, MemorySegment pixels)
             throws Throwable {
+        // The cells are uploaded outside the pass, exactly as the window does it: an upload
+        // submits a command buffer of its own. Idempotent within a frame.
+        boolean drawClouds = clouds != null && clouds.prepare(device);
         target.renderToRgba(CLEAR, (pass, w, h) -> {
-            pass.setViewport(viewport[0], viewport[1], viewport[2], viewport[3], 0f, 1f);
-            float[] skyColour = skyFillColour(frame);
-            if (skyColour != null) {
-                referenceSky.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f);
-            }
-            scene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame);
-            pass.bindVertexSamplers(0, lightmap, textureSampler);
-            pass.bindFragmentSamplers(0, atlasTexture, textureSampler);
-            for (int layer = 0; layer < scene.layerCount(); layer++) {
-                if (scene.layerSections(layer) == 0) {
-                    continue;
-                }
-                pass.bindGraphicsPipeline(referencePipelines.handle(layer));
-                scene.record(pass, buffers, layer, sectionBuffers);
-            }
-            weather.draw(pass, frame, atlas);
-            entities.draw(pass, frame, atlas);
-            if (withGui) {
-                gui.draw(pass, frame, colourFormat, w, h);
-            }
-
+            recordFrame(pass, frame, viewport, colourFormat, w, h, withGui, !skyOnly, drawClouds,
+                    referenceSky, referencePipelines, textureSampler);
             int[] marker = marker(w, h);
             pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
             referenceSky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
@@ -1368,7 +1449,8 @@ public final class WholeViewWindow {
                         + "weather {} frames ({} vertices last), "
                         + "entities {}/{} batches ({} vertices last), hand {} calls / {} in frame, particle facing min {}, delta {}, view {}, "
                         + "{} without a texture, "
-                        + "{} stale ({} calls), lightmap {}, fog {}, {}, clouds: {}, GUI {}, pushes {}, "
+                        + "{} stale ({} calls), lightmap {}, fog {}, sky {}, clouds: {}, {}, "
+                        + "GUI {}, pushes {}, "
                         + "heap {}, swapchain {}x{}, {} fps, {} ms per frame, gates {}",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
