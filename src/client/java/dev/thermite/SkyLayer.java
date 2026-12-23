@@ -48,21 +48,50 @@ import static dev.thermite.sdl.SdlNative.*;
 final class SkyLayer implements AutoCloseable {
 
     /**
-     * {@code core/position_tex_color}, not {@code core/rendertype_text}: the text shader ends
-     * with {@code apply_fog}, so the discs were fogged like any quad at radius 100. That is
-     * normally nothing - the fog starts at 403 blocks - but rain shrinks the fog distances,
-     * and once they fall under 100 the sun and moon are tinted toward the fog colour and the
-     * edge of each quad turns into a visible border. It got worse when it rained because it
-     * was the fog, and no amount of mipmapping fixes a quad whose border is a different colour.
+     * A shader of this layer's own, with no uniform blocks at all.
+     *
+     * <p>Vanilla's {@code core/position_tex_color} needs {@code Projection} and
+     * {@code DynamicTransforms} pushed per draw, and only four pushes per slot take effect in one
+     * command buffer: drawing the sun first - which is vanilla's order, and the one that keeps a
+     * cloud from taking the sun's light - spent one of them before the terrain, and the clouds came
+     * out drawn with the sun's matrices, as pale slabs across the frame.
+     *
+     * <p>So the projection is applied here instead, on the CPU: the quad's four corners go in as
+     * clip coordinates divided by w, and the shader's whole vertex stage is
+     * {@code gl_Position = vec4(Position, 1.0)}. A sky sprite is a flat quad at one distance, so
+     * there is nothing for an interpolated perspective divide to get right that this does not, and
+     * the layer now costs no pushes at all.
      */
-    private static final String PROGRAM = "core/position_tex_color";
+    private static final String VERTEX_GLSL = """
+            #version 450 core
+            layout(location = 0) in vec3 Position;
+            layout(location = 1) in vec2 UV0;
+            layout(location = 2) in vec4 Color;
+            layout(location = 0) out vec2 texCoord;
+            layout(location = 1) out vec4 spriteColour;
+            void main() {
+                gl_Position = vec4(Position, 1.0);
+                texCoord = UV0;
+                spriteColour = Color;
+            }
+            """;
 
-    /** Position, UV0, Color: what {@code position_tex_color} declares, at 24 bytes. */
+    private static final String FRAGMENT_GLSL = """
+            #version 450 core
+            layout(location = 0) in vec2 texCoord;
+            layout(location = 1) in vec4 spriteColour;
+            layout(location = 0) out vec4 fragColor;
+            uniform sampler2D Sampler0;
+            void main() {
+                fragColor = texture(Sampler0, texCoord) * spriteColour;
+            }
+            """;
+
+    /** Position (clip/NDC), UV0, Color: 24 bytes, and no UV2 because nothing samples the lightmap. */
     private static final SdlGpuVertexFormat.Layout LAYOUT = SdlGpuVertexFormat.Layout.of(
             new SdlGpuVertexFormat.Element("Position", SdlGpuVertexFormat.BufferType.FLOAT, 3),
             new SdlGpuVertexFormat.Element("UV0", SdlGpuVertexFormat.BufferType.FLOAT, 2),
-            new SdlGpuVertexFormat.Element("Color", SdlGpuVertexFormat.BufferType.UBYTE, 4),
-            new SdlGpuVertexFormat.Element("UV2", SdlGpuVertexFormat.BufferType.SHORT, 2));
+            new SdlGpuVertexFormat.Element("Color", SdlGpuVertexFormat.BufferType.UBYTE, 4));
 
     private final Logger log;
     private final SdlGpuDevice device;
@@ -97,18 +126,10 @@ final class SkyLayer implements AutoCloseable {
                            SdlGpuSampler sampler, SdlGpuTexture lightmap, int colourFormat,
                            int depthFormat)
             throws Throwable {
-        MinecraftShaderCorpus.Corpus corpus = MinecraftShaderCorpus.read(
-                MinecraftShaderCorpus.locate());
-        MinecraftShaderCorpus.Pair shaders = corpus.pairs().get(PROGRAM);
-        if (shaders == null) {
-            throw new IllegalStateException("no shader pair " + PROGRAM + " in the client jar");
-        }
-        GlslPrep.Prepared prepared = GlslPrep.prepare(shaders.vertex(), shaders.fragment(),
-                corpus.includes());
-        SdlGpuShaderCompiler.Compiled vsCompiled = compiler.compileGlsl(PROGRAM + ".vsh",
-                prepared.vertex(), SdlGpuShaderCompiler.STAGE_VERTEX, "main", Map.of());
-        SdlGpuShaderCompiler.Compiled fsCompiled = compiler.compileGlsl(PROGRAM + ".fsh",
-                prepared.fragment(), SdlGpuShaderCompiler.STAGE_FRAGMENT, "main", Map.of());
+        SdlGpuShaderCompiler.Compiled vsCompiled = compiler.compileGlsl("thermite_sky_sprite.vsh",
+                VERTEX_GLSL, SdlGpuShaderCompiler.STAGE_VERTEX, "main");
+        SdlGpuShaderCompiler.Compiled fsCompiled = compiler.compileGlsl("thermite_sky_sprite.fsh",
+                FRAGMENT_GLSL, SdlGpuShaderCompiler.STAGE_FRAGMENT, "main");
         SdlGpuShader vs = compiler.createShader(device, vsCompiled,
                 vsCompiled.uniformBlocks().size());
         SdlGpuShader fs;
@@ -148,9 +169,9 @@ final class SkyLayer implements AutoCloseable {
             fs.close();
             throw t;
         }
-        log.info("Thermite: sky layer ready — {} blocks vertex={} fragment={}, samplers {}",
-                PROGRAM, vsCompiled.uniformBlocks(), fsCompiled.uniformBlocks(),
-                fsCompiled.samplers());
+        log.info("Thermite: sky layer ready — own shader pair, blocks vertex={} fragment={}, "
+                        + "samplers {}, no uniform pushes", vsCompiled.uniformBlocks(),
+                fsCompiled.uniformBlocks(), fsCompiled.samplers());
         return new SkyLayer(log, device, vs, fs,
                 new SdlGpuShaderCompiler.Compiled[] {vsCompiled, fsCompiled}, pipeline, sun, moon,
                 sampler, lightmap);
@@ -230,10 +251,43 @@ final class SkyLayer implements AutoCloseable {
                         rgba[at + 3] = (byte) (argb >> 24);
                     }
                 }
+                // What is actually uploaded, as a PNG, next to the sprite the game gave us: if the
+                // two agree the texture is not the square's cause and the sampling is, and if they
+                // do not it is a conversion - which was the first thing to rule out.
+                dump(device, log, rgba, image.getWidth(), image.getHeight(),
+                        "thermite-celestial-" + id.getPath().substring(
+                                id.getPath().lastIndexOf('/') + 1) + "-upload.png");
                 SdlGpuUpload.rgba8Texture(device, texture, rgba, image.getWidth(),
                         image.getHeight(), id.toString());
                 return texture;
             }
+        }
+    }
+
+
+    /** Writes tight RGBA bytes as a PNG, so what was uploaded can be looked at. */
+    private static void dump(SdlGpuDevice device, Logger log, byte[] rgba, int width, int height,
+                             String name) {
+        try {
+            NativeImage out = new NativeImage(NativeImage.Format.RGBA, width, height, false);
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) {
+                    int at = (y * width + x) * 4;
+                    int r = rgba[at] & 0xFF;
+                    int g = rgba[at + 1] & 0xFF;
+                    int b = rgba[at + 2] & 0xFF;
+                    int a = rgba[at + 3] & 0xFF;
+                    // NativeImage packs ABGR, the same way getPixel returns it.
+                    out.setPixel(x, y, (a << 24) | (b << 16) | (g << 8) | r);
+                }
+            }
+            java.nio.file.Path path = Minecraft.getInstance().gameDirectory.toPath()
+                    .resolve(name).toAbsolutePath();
+            out.writeToFile(path.toFile());
+            out.close();
+            log.info("Thermite: sky sprite upload written to {}", path);
+        } catch (Throwable t) {
+            log.warn("Thermite: sky sprite upload dump failed ({})", String.valueOf(t));
         }
     }
 
@@ -274,15 +328,12 @@ final class SkyLayer implements AutoCloseable {
                     indexCount * Short.BYTES);
             SdlGpuUpload.shorts(device, indexBuffer,
                     java.util.Arrays.copyOf(indices, indexCount), "sky indices");
-            WholeViewScene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame,
-                    WholeViewScene.IDENTITY);
+            // No uniform push at all: the vertices are already in clip space and the shader has no
+            // blocks to fill. That is what lets this layer be drawn first, where vanilla draws the
+            // sky, without spending one of the four pushes the terrain and the clouds need.
             pass.bindGraphicsPipeline(pipeline.handle());
             pass.bindVertexBuffers(0, vertexBuffer, 0);
             pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
-            if (!compiled[0].samplers().isEmpty()) {
-                pass.bindVertexSamplers(0, new SdlGpuRenderPass.TextureSamplerBinding[] {
-                        new SdlGpuRenderPass.TextureSamplerBinding(lightmap, sampler)});
-            }
             pass.bindFragmentSamplers(0, sun, sampler);
             pass.drawIndexedPrimitives(6, 1, 0, 0, 0);
             if (count == 8) {
@@ -347,7 +398,20 @@ final class SkyLayer implements AutoCloseable {
             float ry = y1;
             float rz2 = -x1 * sinY + z1 * cosY;
             int at = offset + i * pitch;
-            put(vertices, at, m, rx, ry, rz2);
+            // View space, then the frame's own projection, then the divide - the shader adds no
+            // matrix, so what is written is what the rasteriser sees.
+            float vx = m[0] * rx + m[4] * ry + m[8] * rz2;
+            float vy = m[1] * rx + m[5] * ry + m[9] * rz2;
+            float vz = m[2] * rx + m[6] * ry + m[10] * rz2;
+            float[] p = frame.projection();
+            float cx = p[0] * vx + p[4] * vy + p[8] * vz + p[12];
+            float cy = p[1] * vx + p[5] * vy + p[9] * vz + p[13];
+            float cz = p[2] * vx + p[6] * vy + p[10] * vz + p[14];
+            float cw = p[3] * vx + p[7] * vy + p[11] * vz + p[15];
+            if (cw <= 1e-5f) {
+                return offset;   // behind the eye: draw no quad this frame
+            }
+            putDirect(vertices, at, cx / cw, cy / cw, cz / cw);
             putFloat(vertices, at + 12, uv[i][0]);
             putFloat(vertices, at + 16, uv[i][1]);
             vertices[at + 24] = (byte) 240;
@@ -442,6 +506,13 @@ final class SkyLayer implements AutoCloseable {
         int bits = (data[at] & 0xFF) | (data[at + 1] & 0xFF) << 8
                 | (data[at + 2] & 0xFF) << 16 | (data[at + 3] & 0xFF) << 24;
         return Float.intBitsToFloat(bits);
+    }
+
+    /** Writes a position that is already in clip space divided by w. */
+    private static void putDirect(byte[] target, int at, float x, float y, float z) {
+        putFloat(target, at, x);
+        putFloat(target, at + 4, y);
+        putFloat(target, at + 8, z);
     }
 
     /** Writes the view-space position of a world-relative point. */

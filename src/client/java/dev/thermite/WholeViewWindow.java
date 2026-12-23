@@ -979,6 +979,10 @@ public final class WholeViewWindow {
                 // through the fog with FogSkyEnd, so the disc is sky overhead and fog at the
                 // horizon, which is the haze vanilla has and a flat fill cannot.
                 skyDisc.draw(pass, frame, atlas, skyColour);
+                if (skyLayer != null) {
+                    // With the sky, before the terrain and the clouds: see the note below.
+                    skyLayer.draw(pass, frame, atlas);
+                }
             }
         }
         long skyTaken = (System.nanoTime() - skyStarted) / 1_000_000L;
@@ -1018,15 +1022,6 @@ public final class WholeViewWindow {
             // After the terrain, which the clouds are depth-tested against; before the
             // weather and the entities, which are nearer and must draw over them.
             clouds.draw(pass, frame, atlas);
-        }
-        // The sun and moon after the clouds, depth tested and not depth writing: a cloud writes no
-        // depth, so the sun passes over it, while the terrain does write depth, so a ridge in front
-        // of the sun still hides it. Drawing them before the clouds instead - vanilla's order -
-        // costs one more uniform push before the terrain, and only four per slot take effect in one
-        // command buffer: the run that tried it drew the clouds with the sun's matrices, as large
-        // pale slabs across the frame.
-        if (skyLayer != null) {
-            skyLayer.draw(pass, frame, atlas);
         }
         weather.draw(pass, frame, atlas);
         entities.draw(pass, frame, atlas);
