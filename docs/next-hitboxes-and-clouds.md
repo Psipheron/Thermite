@@ -39,6 +39,15 @@ would tell success from a plausible-looking picture.
 4. **Turn the overlay on in the diagnostic** so a run exercises it: set the debug flag that F3+B
    sets, or emit one gizmo line of our own at a known place and check that it draws.
 
+### What is drawn now
+
+The lines reach the frame, and each of the four faults on the way is recorded in
+`docs/sdlgpu-status.md`: the layout refused the format (so the batch never existed), the catch hid
+it, the line program's `Normal` had no element to bind, and the index buffer was the quad pattern
+drawn as a line list — that last one is why every box was a web of lines back to a single vertex.
+`-PthermiteHitboxes` turns the overlay on from a flag, since F3+B is a keypress a run cannot press.
+What is left is to check a box against the game's own window, box for box.
+
 ### Pass criterion
 
 A frame with the overlay on shows the hitbox wireframes of the entities in view, at the entities'
@@ -180,15 +189,27 @@ The remaining fault is the **pose**, and the numbers say what it is:
   not in the matrix this capture reads. It is in the submit's own `pose`, which
   `SubmitNodeStorage.ItemSubmit` carries and `ItemFeatureRenderer` applies when it draws.
 
-### The next step
+### What the executor said, and what it settled
 
-Read the transform from where vanilla puts it instead of from `RenderSystem.getModelViewMatrix()`:
-hook `ItemFeatureRenderer` (the executor that consumes `ItemSubmit`), take `displayContext()` to
-say "this is the hand" — `FIRST_PERSON_RIGHT_HAND` / `FIRST_PERSON_LEFT_HAND` — and take the submit's
-pose as the model-view. That both fixes the placement and replaces the `nearOrigin` proximity
-heuristic with the game's own statement about what it is drawing. Then the arm's own matrix needs
-the same question asked: it arrives as `entity_translucent` inside the window, and its captured
-pose has no translation either.
+The hook is in: `ItemFeatureRendererMixin` redirects the executor's one `ItemRenderer.renderItem`
+call and reads the submit's `displayContext()` and pose. Three facts came out of it.
+
+- The context is exactly the statement the capture needed: `FIRST_PERSON_RIGHT_HAND` for a held
+  item, `GROUND` / `FIXED` for anything else. `nearOrigin` is now the third answer, not the first.
+- The pose is **already in the vertices**: `ItemRenderer` multiplies it in, which is why the item
+  arrives at `(0.787, -1.156, -0.476)` — bottom right, an arm's length in front.
+- So the transform to draw with is the identity, and baking the model view the capture records is
+  what rotated a correct model by the camera. The spear was on the wrong side and swung the wrong
+  way because of it. Drawn with the identity it sits on the right, tip up, the same shape as the
+  game's own frame.
+
+Its z is decided per batch now, because the two hand paths disagree: the arm arrives +z forward and
+the item -z forward, and the mean z of the batch says which (`hand orientation — ... mean z -0.200,
+so kept as -z forward`).
+
+What is left: the hand is dark, and its exact position is a few pixels off the game's. The lighting
+is the place to look first — `bake` shades from the normal and multiplies the colour, and vanilla's
+item shader multiplies by a lightmap texel as well.
 
 ### Pass criterion
 

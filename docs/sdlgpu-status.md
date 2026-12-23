@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including sixty-one conclusions that were wrong and are
+than re-deriving it — including sixty-four conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -2419,6 +2419,26 @@ bytes are now bound as four, which the vertex already had room for.
 the frame's *contents* instead, and silently: a batch counted as captured, never queued, and the
 only trace of it was a number in a log line that read 0. The catch names the throwable once now,
 and that is what found the layout fault within one run.
+
+**The hand's captured model view is its placement, so baking it puts the hand where it belongs.** It
+is the camera's own rotation, and the placement is already in the vertices: `ItemRenderer` multiplies
+the submit's pose into every vertex it writes, so baking the captured matrix rotated a correct model
+by the camera. That is the whole of "the spear is on the wrong side and swings the wrong way when I
+turn".
+
+**Both hand paths carry z the same way round.** They do not. The arm arrives through the model
+submitter with z positive towards the viewer (the first vertex reads `(-0.627, -1.523, 0.124)`), and
+the held item arrives through the item submitter already in view space with z negative away from it
+(`(0.782, -1.605, -0.025)`). Flipping both put the item behind the camera - drawn, depth-rejected,
+invisible - and flipping neither put the arm there. The batch's mean z now decides, and the decision
+is logged once per render type.
+
+**A line list drawn with the mesh's index buffer is a line list.** A gizmo hitbox arrives as 1856
+vertices with 2784 indices, and those indices are the builder's *quad* pattern (0,1,2, 2,3,0 per four
+vertices). Under a line list topology that is 0-1, 2-2, 3-0, ... so every hitbox drew as a web of
+lines back to one vertex, which is what "a bunch of lines that connect to the crosshair" was, and the
+count also read past the vertices the batch had. A line list is indexed 0, 1, 2, 3, ... and its count
+is its vertex count.
 
 ## Why we are not claiming Minecraft's window
 
