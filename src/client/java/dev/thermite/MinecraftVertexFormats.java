@@ -70,8 +70,12 @@ final class MinecraftVertexFormats {
             if (!omitted) {
                 elements.add(new SdlGpuVertexFormat.Element(name,
                         type(element.type()), element.count()));
+                // The offset belongs to the element it describes. Adding it for a skipped
+                // element too is what made the description fail its own sanity check — and
+                // because the capture swallowed the exception, every held item, thrown item
+                // and debug line was dropped without a word.
+                offsets.add(offset);
             }
-            offsets.add(offset);
             expected += element.byteSize();
         }
         if (expected > format.getVertexSize()) {
@@ -127,9 +131,40 @@ final class MinecraftVertexFormats {
             boolean ok = layout.pitch() == 24
                     && layout.offsets().equals(List.of(0, 12, 20))
                     && java.util.Arrays.equals(formats, new int[] {11, 10, 20});
-            return (ok ? "PASSED — " : "FAILED — ") + layout.describe();
+            return (ok ? "PASSED — " : "FAILED — ") + layout.describe()
+                    + "; " + selfCheckSkipped();
         } catch (Throwable t) {
             return "FAILED — " + t;
+        }
+    }
+
+    /**
+     * The same check for a format with an element dropped: the lines' {@code Position,
+     * Color, Normal, LineWidth}, whose 3-byte normal has no SDL format.
+     *
+     * <p>This is the case that was broken. Dropping the element but keeping its offset left
+     * the description with more offsets than elements, so {@code Layout} refused it, so
+     * {@code EntityCapture.observe} threw, so the batch was dropped — and because the catch in
+     * that method was silent, a held item that never appeared looked like a renderer that
+     * could not draw one. The retained elements must keep their own offsets: LineWidth stays
+     * at 19, not at 16.
+     */
+    private static String selfCheckSkipped() {
+        try {
+            VertexFormat format = VertexFormat.builder()
+                    .add("Position", VertexFormatElement.POSITION)
+                    .add("Color", VertexFormatElement.COLOR)
+                    .add("Normal", VertexFormatElement.NORMAL)
+                    .add("LineWidth", VertexFormatElement.LINE_WIDTH)
+                    .build();
+            SdlGpuVertexFormat.Layout layout = layoutIgnoring(format, "Normal");
+            boolean ok = layout.pitch() == 23
+                    && layout.elements().size() == 3
+                    && layout.offsets().equals(List.of(0, 12, 19))
+                    && layout.elements().get(2).attribute().equals("LineWidth");
+            return (ok ? "skipped PASSED — " : "skipped FAILED — ") + layout.describe();
+        } catch (Throwable t) {
+            return "skipped FAILED — " + t;
         }
     }
 }

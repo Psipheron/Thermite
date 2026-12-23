@@ -94,8 +94,16 @@ public final class SdlGpuVertexFormat {
             // 3-component form for the byte and short families.
             requireComponents(components, 2, 4);
             if (components == 3) {
-                throw new IllegalArgumentException(this + " has no 3-component SDL format"
-                        + " (only 2 or 4) — Minecraft's 3-byte NORMAL cannot be bound as-is");
+                // Minecraft's NORMAL is three bytes. SDL has no 3-component byte format, so the
+                // four-component one is bound instead and the shader's vec3 takes its xyz. The
+                // extra byte is inside the vertex either way: in the entity formats the normal is
+                // the last element with a pad byte after it, and in the lines format the next
+                // byte belongs to a float LineWidth, whose lowest byte is 0x00 for every whole
+                // value vanilla writes. Dropping the element instead is what made every held
+                // item, thrown item and debug line refuse its pipeline — the item and line
+                // shaders both declare Normal, and NO_CARDINAL_LIGHTING does not remove it from
+                // their reflection.
+                return format + 1;
             }
             return format + (components == 4 ? 1 : 0);
         }

@@ -454,13 +454,20 @@ final class EntityLayer implements AutoCloseable {
      */
     void beginFrame() {
         beginCalls++;
+        frames++;
         frameBatches = EntityCapture.take();
         lastCaptured = frameBatches.size();
+        int queued = EntityCapture.handPendingSize();
         handBatches = EntityCapture.takeHand();
         handInFrame = handBatches.size();
-        if (HAND_QUEUE_LOGGED.add(handInFrame)) {
-            log.info("Thermite: hand queue — takeHand gave {} batches (frame {})", handInFrame,
-                    frames);
+        // Every hand batch the game created, against what this frame was handed, and what is
+        // still waiting when the frame asks. The run that read "hand 2655 calls / 0 in frame"
+        // had hand batches created throughout, so one of these three numbers is the one that
+        // does not add up and this line is how it will say which.
+        if (frames < 40 || frames % 120 == 0) {
+            log.info("Thermite: hand queue — takeHand gave {} (queued {} at the take, {} taken "
+                            + "from the hand queue so far), frame {}",
+                    handInFrame, queued, dev.thermite.HandCapture.handBatches(), frames);
         }
     }
 
@@ -472,11 +479,9 @@ final class EntityLayer implements AutoCloseable {
     /** True while {@link #drawHand} is drawing: see {@link #pipeline} for the depth state. */
     private boolean handPass;
     private boolean HAND_LOGGED;
-    private static final java.util.Set<Integer> HAND_QUEUE_LOGGED = new java.util.HashSet<>();
     private int frames;
     private int handInFrame;
     private List<EntityCapture.Batch> handBatches = List.of();
-
     /** Hand batches in the frame being drawn, for the progress line. */
     int handInFrame() {
         return handInFrame;
@@ -569,6 +574,33 @@ final class EntityLayer implements AutoCloseable {
             log.info("Thermite: hand batch — {} vertices of {}, layout {}, pose {}, first vertex "
                             + "[{}]", first.vertexCount(), first.renderType(), first.layout(),
                     java.util.Arrays.toString(first.modelView()), values);
+            // Where the first vertex lands, as the GPU will compute it: the z flipped, the pose
+            // multiplied in, then the frame's projection. A vertex that is on screen has |x| and
+            // |y| inside 1 and z inside the depth range; a hand that is drawn and invisible is a
+            // vertex that is not.
+            float rawX = f.get(0);
+            float rawY = f.get(1);
+            float rawZ = -f.get(2);
+            float[] pose = first.modelView() != null ? first.modelView()
+                    : WholeViewScene.IDENTITY;
+            float px = pose[0] * rawX + pose[4] * rawY + pose[8] * rawZ + pose[12];
+            float py = pose[1] * rawX + pose[5] * rawY + pose[9] * rawZ + pose[13];
+            float pz = pose[2] * rawX + pose[6] * rawY + pose[10] * rawZ + pose[14];
+            float[] identity = WholeViewScene.IDENTITY;
+            float ix = identity[0] * rawX + identity[4] * rawY + identity[8] * rawZ + identity[12];
+            float iy = identity[1] * rawX + identity[5] * rawY + identity[9] * rawZ + identity[13];
+            float iz = identity[2] * rawX + identity[6] * rawY + identity[10] * rawZ + identity[14];
+            float[] p = frame.projection();
+            log.info("Thermite: hand clip — raw ({}, {}, {}), posed ({}, {}, {}) at ndc {}, "
+                            + "unposed ({}, {}, {}) at ndc {}",
+                    String.format("%.3f", rawX), String.format("%.3f", rawY),
+                    String.format("%.3f", rawZ),
+                    String.format("%.3f", px), String.format("%.3f", py),
+                    String.format("%.3f", pz),
+                    ndc(p[0] * px, p[5] * py, p[10] * pz + p[14], -pz),
+                    String.format("%.3f", ix), String.format("%.3f", iy),
+                    String.format("%.3f", iz),
+                    ndc(p[0] * ix, p[5] * iy, p[10] * iz + p[14], -iz));
         }
         int drawn = 0;
         int noTexture = 0;
@@ -908,6 +940,17 @@ final class EntityLayer implements AutoCloseable {
      * was drawn as black polygons at the frame's edges, half clipped. The particle capture needed
      * the same flip for the same reason.
      */
+    /**
+     * A clip-space triple as NDC, with the w component named: the perspective divide is where an
+     * off-screen vertex stops looking like a coordinate and starts looking like a number.
+     */
+    private static String ndc(float x, float y, float z, float w) {
+        if (Math.abs(w) < 1e-6f) {
+            return "w=0";
+        }
+        return String.format("%.2f, %.2f, %.2f (w %.2f)", x / w, y / w, z / w, w);
+    }
+
     private static void flipZ(byte[] data, int offset, int vertices,
                               SdlGpuVertexFormat.Layout layout) {
         int pitch = layout.pitch();

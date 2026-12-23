@@ -24,10 +24,20 @@ public final class HandCapture {
 
     private HandCapture() {}
 
+    private static final org.slf4j.Logger LOG =
+            org.slf4j.LoggerFactory.getLogger("thermite");
+
     public static void begin() {
         inHand = true;
         calls++;
         pendingAtBegin = dev.thermite.EntityCapture.handPendingSize();
+        // Every hand render, against what was waiting when it started and what has been taken
+        // so far. The window opens several times per presented frame, so a queue that one entry
+        // fills and another empties is a thing only these numbers can show.
+        if (calls % 200 == 0) {
+            LOG.info("Thermite: hand window — entry #{} with {} waiting, {} taken so far",
+                    calls, pendingAtBegin, handBatches);
+        }
     }
 
     /** Notes one render type drawn while the hand was rendering, and what the capture did with it. */

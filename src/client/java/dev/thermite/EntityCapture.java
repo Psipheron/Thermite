@@ -125,9 +125,15 @@ public final class EntityCapture {
             Collections.synchronizedList(new ArrayList<>());
     private static volatile List<Batch> handLatest = List.of();
     private static volatile long handLatestNanos;
+    /** How many times a frame has asked for the hand's batches. */
+    private static volatile int takes;
 
     /** Render types already reported, so the log names each one once. */
     private static final java.util.Set<String> REPORTED =
+            Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    /** Failures already reported, so a broken batch names its cause once. */
+    private static final java.util.Set<String> FAILED =
             Collections.synchronizedSet(new java.util.LinkedHashSet<>());
 
     private static final org.slf4j.Logger LOG =
@@ -270,11 +276,22 @@ public final class EntityCapture {
             if (hand) {
                 dev.thermite.HandCapture.note("captured " + name);
                 HAND_PENDING.add(batch);
+                int created = dev.thermite.HandCapture.handBatches();
+                if (created <= 8 || created % 200 == 0) {
+                    LOG.info("Thermite: hand queue — added a {} batch, {} now waiting, queue {}",
+                            name, HAND_PENDING.size(), System.identityHashCode(HAND_PENDING));
+                }
             } else {
                 PENDING.add(batch);
             }
-        } catch (Throwable ignored) {
-            // The capture must never break the frame it is observing.
+        } catch (Throwable t) {
+            // The capture must never break the frame it is observing — but it must not lose a
+            // whole layer in silence either, which is what this catch did: a batch that threw
+            // here was counted as captured and then never queued, and nothing said so.
+            if (FAILED.add(String.valueOf(t))) {
+                LOG.warn("Thermite: entity capture threw — every batch that throws here is "
+                        + "dropped", t);
+            }
         }
     }
 
@@ -394,6 +411,11 @@ public final class EntityCapture {
      * second without a hand render (a screen, a dead player) drops it.
      */
     static List<Batch> takeHand() {
+        takes++;
+        if (takes <= 8 || takes % 120 == 0) {
+            LOG.info("Thermite: hand queue — take #{} sees {} waiting, queue {}", takes,
+                    HAND_PENDING.size(), System.identityHashCode(HAND_PENDING));
+        }
         synchronized (HAND_PENDING) {
             if (!HAND_PENDING.isEmpty()) {
                 handLatest = List.copyOf(HAND_PENDING);
@@ -439,30 +461,22 @@ public final class EntityCapture {
     }
 
     /**
-     * The batch's vertex layout, dropping Minecraft's packed normal when SDL cannot take it.
+     * The batch's vertex layout, with every element the game's format carries.
      *
-     * <p>{@code Position, Color, UV0, UV1, UV2, Normal} is the item-entity format at pitch
-     * 36, and {@code Normal} is three {@code BYTE}s - a component count SDL does not have.
-     * That is what threw "BYTE has no 3-component SDL format" and cost the thrown items
-     * their batch: an ender pearl, a snowball, a splash potion and an arrow all draw
-     * through {@code core/rendertype_item_entity_translucent_cull}, so all of them were
-     * missing for the same line of code.
+     * <p>The history here is worth keeping. {@code Position, Color, UV0, UV1, UV2, Normal} is
+     * the item-entity format at pitch 36, and {@code Normal} is three {@code BYTE}s — a
+     * component count SDL does not have. The normal was dropped to get past that, and dropping
+     * it then failed for the opposite reason: the item and line programs both declare
+     * {@code Normal} in their reflection (the define that disables cardinal lighting makes the
+     * shader stop <em>using</em> it, not stop <em>declaring</em> it), so the pipeline refused
+     * the layout and the whole batch was skipped — every held item, every thrown item, every
+     * debug line, with nothing in the log until the capture stopped swallowing the exception.
      *
-     * <p>Dropping the element is right here rather than merely tolerable: the entity
-     * programs are compiled with {@code NO_CARDINAL_LIGHTING}, so they declare no
-     * {@code Normal} at all and the input could not be bound if it were described. The
-     * lines program does declare it and reads it as zero, which only narrows its lines.
+     * <p>So the normal stays, and the backend binds three bytes as a four-component format.
      */
     private static SdlGpuVertexFormat.Layout layout(
             com.mojang.blaze3d.vertex.VertexFormat format, Kind kind) {
-        // The entity program declares Normal (that is what the CPU bake shades with), so
-        // its layout keeps it. The other three are compiled with NO_CARDINAL_LIGHTING and
-        // declare no Normal at all, and SDL cannot describe a 3-byte BYTE anyway: keeping
-        // the element in the layout is what failed the conversion for thrown items (pitch
-        // 36) and for lines (pitch 23), and the failure skipped the whole batch.
-        return kind == Kind.ENTITY
-                ? MinecraftVertexFormats.layout(format)
-                : MinecraftVertexFormats.layoutIgnoring(format, "Normal");
+        return MinecraftVertexFormats.layout(format);
     }
 
     private static Identifier textureOf(String renderTypeText) {
