@@ -325,6 +325,67 @@ public final class SdlNative {
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS), SDL);
 
     /**
+     * {@code void SDL_PumpEvents(void)}. Drains the platform's event queue into
+     * SDL's own state.
+     *
+     * <p>{@link #SDL_GetKeyboardState} and {@link #SDL_GetRelativeMouseState} read
+     * that state; they do not collect it. Without a pump they answer for the moment
+     * of the last pump and never move again, which looks exactly like a window that
+     * receives no input.
+     */
+    public static final MethodHandle SDL_PumpEvents = downcall("SDL_PumpEvents",
+            FunctionDescriptor.ofVoid(), SDL);
+
+    /**
+     * {@code const bool* SDL_GetKeyboardState(int *numkeys)}. An internal array of
+     * {@code SDL_SCANCODE_COUNT} bytes, indexed by SDL scancode, owned by SDL and
+     * valid until the next pump.
+     *
+     * <p>Scancodes are USB HID usage codes, i.e. physical keys, not characters: the
+     * same array has 4 for A on every layout, and on the same number whether shift is
+     * held. That is what a game's input map wants; text input is a separate stream.
+     */
+    public static final MethodHandle SDL_GetKeyboardState = downcall("SDL_GetKeyboardState",
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code Uint32 SDL_GetMouseState(float *x, float *y)}. The pointer position in
+     * window coordinates and the button mask, bit 0 left, 1 middle, 2 right, 3 and 4
+     * the extra buttons.
+     */
+    public static final MethodHandle SDL_GetMouseState = downcall("SDL_GetMouseState",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code Uint32 SDL_GetRelativeMouseState(float *x, float *y)}. The pointer motion
+     * since the previous call, in window coordinates, and the button mask. Under
+     * relative mouse mode this is the whole of the aim input, and it is the only
+     * motion that survives the pointer being locked.
+     */
+    public static final MethodHandle SDL_GetRelativeMouseState = downcall(
+            "SDL_GetRelativeMouseState",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS), SDL);
+
+    /**
+     * {@code bool SDL_SetWindowRelativeMouseMode(SDL_Window*, bool enabled)}. Locks
+     * the pointer to the window and reports motion as deltas, which is the state a
+     * first-person camera needs. Only takes effect while the window has focus.
+     */
+    public static final MethodHandle SDL_SetWindowRelativeMouseMode = downcall(
+            "SDL_SetWindowRelativeMouseMode",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_BOOLEAN), SDL);
+
+    /**
+     * {@code const char* SDL_GetScancodeName(SDL_Scancode)}. A human-readable name for
+     * a physical key - "W", "Left Shift", "F3" - for logs. SDL3 owns the string.
+     */
+    public static final MethodHandle SDL_GetScancodeName = downcall("SDL_GetScancodeName",
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_INT), SDL);
+
+    /**
      * {@code bool SDL_ShowWindow(SDL_Window*)}. Returns true on success.
      *
      * <p>Necessary, not optional: SDL3 sets {@code SDL_WINDOW_HIDDEN} on every

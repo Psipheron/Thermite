@@ -165,6 +165,10 @@ public final class WholeViewWindow {
 
     private SdlGpuDevice device;
     private SdlGpuWindow window;
+    /** The window's own keyboard and pointer, pumped once per frame. */
+    private dev.thermite.sdl.SdlGpuInput input;
+    /** The held keys as the last line reported them, so a line means a change. */
+    private String inputHeld = "";
     private SdlGpuSwapchain swapchain;
     private SdlGpuShaderCompiler compiler;
     private SdlGpuShaderCompiler.Compiled[] compiled;
@@ -399,6 +403,7 @@ public final class WholeViewWindow {
                 draw(present, frame);
                 presented++;
             }
+            pollInput();
             frames++;
             // The reference frame is what the check measures, so it waits until every
             // batch this frame wanted to draw had a texture: the item atlas is dumped
@@ -652,6 +657,7 @@ public final class WholeViewWindow {
         device = SdlGpuDevice.create();
         sectionBuffers = new SectionBuffers(device);
         window = device.createWindow("Thermite — Minecraft on SDL_GPU", WIDTH, HEIGHT);
+        input = dev.thermite.sdl.SdlGpuInput.create(window);
 
         if (!(boolean) SDL_SetWindowPosition.invokeExact(window.handle(), WINDOW_X, WINDOW_Y)) {
             log.warn("Thermite: SDL window view — SDL_SetWindowPosition failed: {}",
@@ -1490,6 +1496,33 @@ public final class WholeViewWindow {
         }
     }
 
+    /**
+     * Takes this frame's keyboard and pointer snapshot and names the change.
+     *
+     * <p>One line per change of the held set, not per frame: a frame is 11 ms and a held
+     * key is a state, so a line per frame would be the log of the renderer rather than
+     * the log of the input. A line here is the only evidence that the SDL side works at
+     * all - SDL_GetKeyboardState reads a table that a pump fills, so a missing pump
+     * prints "nothing held" however hard a key is pressed.
+     */
+    private void pollInput() {
+        if (input == null) {
+            return;
+        }
+        try {
+            input.poll();
+            String held = input.describeHeld();
+            if (!held.equals(inputHeld)) {
+                log.info("Thermite: window input — {} ({} polls, buttons {})",
+                        held, input.polls(), input.buttons());
+                inputHeld = held;
+            }
+        } catch (Throwable t) {
+            log.warn("Thermite: window input failed ({})", t.toString());
+            input = null;
+        }
+    }
+
     private void report() {
         if (scene == null) {
             // The first progress line arrives before the world's first scene exists; the full
@@ -1620,6 +1653,8 @@ public final class WholeViewWindow {
         closeQuietly(fsCutout);
         closeQuietly(sampler);
         closeQuietly(atlasTexture);
+        closeQuietly(input);
+        input = null;
         closeQuietly(window);
         closeQuietly(compiler);
         closeQuietly(device);
