@@ -310,6 +310,8 @@ final class EntityLayer implements AutoCloseable {
         return text;
     }
 
+    private static final java.util.Set<String> PARTICLE_CLIP_LOG = new java.util.HashSet<>();
+
     /** The distinct atlases this frame's particle batches sample. */
     private List<Identifier> particleTextures() {
         java.util.LinkedHashMap<Identifier, Boolean> found = new java.util.LinkedHashMap<>();
@@ -363,6 +365,26 @@ final class EntityLayer implements AutoCloseable {
             }
             offset += batch.vertices().length;
             vertices += batch.vertexCount();
+        }
+        if (PARTICLE_CLIP_LOG.add(String.valueOf(onlyTexture))) {
+            // Clip coordinates of the first vertex, so the depth the rasteriser sees is a number:
+            // z/w near 1 means the quad is against the near plane and will cover whatever is
+            // drawn under it, which is "particles obscure blocks".
+            float[] p = frame.projection();
+            java.nio.FloatBuffer f = ByteBuffer.wrap(data, 0, 12)
+                    .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+            float x = f.get(0), y = f.get(1), z = f.get(2);
+            float cx = p[0] * x + p[4] * y + p[8] * z + p[12];
+            float cy = p[1] * x + p[5] * y + p[9] * z + p[13];
+            float cz = p[2] * x + p[6] * y + p[10] * z + p[14];
+            float cw = p[3] * x + p[7] * y + p[11] * z + p[15];
+            log.info("Thermite: particle clip {} — {}", onlyTexture, String.format(
+                    "camera-space (%.3f, %.3f, %.3f) w %.3f ndc (%.3f, %.3f, %.3f) "
+                            + "screen (%.0f, %.0f) of %dx%d",
+                    x, y, z, cw, cx / cw, cy / cw, cz / cw,
+                    (cx / cw * 0.5f + 0.5f) * frame.windowWidth(),
+                    (1f - (cy / cw * 0.5f + 0.5f)) * frame.windowHeight(),
+                    frame.windowWidth(), frame.windowHeight()));
         }
         SdlGpuBuffer vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, data.length);
         SdlGpuBuffer indexBuffer = null;
