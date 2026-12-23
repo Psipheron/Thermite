@@ -132,7 +132,7 @@ public final class SdlInputBridge {
             lastY = y;
             delivered++;
         }
-        int buttons = focused && (inside || relativeMouse) ? source.buttons() : 0;
+        int buttons = focused && (relativeMouse || inside) ? source.buttons() : 0;
         for (int button = 1; button <= 3; button++) {
             boolean down = (buttons & (1 << (button - 1))) != 0;
             boolean was = (lastButtons & (1 << (button - 1))) != 0;
@@ -372,13 +372,24 @@ public final class SdlInputBridge {
         if (source == null || minecraft == null || minecraft.mouseHandler == null) {
             return;
         }
-        boolean grabbed = minecraft.mouseHandler.isMouseGrabbed();
-        if (grabbed == relativeMouse) {
+        // A screen open decides it, not the grab flag: that is when a cursor has to be visible
+        // and its position means something. Under the lock SDL's reported position is not a
+        // position at all - it drifts, and one log line read (-166, 117) for a window at
+        // 60,60 854x480, which is what sent a click to the wrong place.
+        boolean locked = minecraft.screen == null && minecraft.mouseHandler.isMouseGrabbed();
+        if (locked == relativeMouse) {
             return;
         }
         try {
-            source.relativeMouse(grabbed);
-            relativeMouse = grabbed;
+            source.relativeMouse(locked);
+            relativeMouse = locked;
+            lastX = Double.NaN;
+            lastY = Double.NaN;
+            org.slf4j.LoggerFactory.getLogger("thermite").info(
+                    "Thermite: pointer — {} (screen {})", locked
+                            ? "locked to this window, the aim comes from the delta"
+                            : "released, the cursor is visible and its position means a place",
+                    minecraft.screen == null ? "none" : minecraft.screen.getClass().getSimpleName());
         } catch (Throwable t) {
             // Not fatal: without the lock the aim stops working, which the next frame says.
         }

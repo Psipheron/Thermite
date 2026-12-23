@@ -1558,9 +1558,10 @@ public final class WholeViewWindow {
                         asked, input.focused() ? "focused" : "NOT focused yet");
             }
             input.poll();
+            // The pointer's mode first: the position is only a position when it is not locked.
+            SdlInputBridge.followGrab(Minecraft.getInstance());
             SdlInputBridge.forwardMouse(Minecraft.getInstance());
             SdlInputBridge.forwardKeys(Minecraft.getInstance());
-            SdlInputBridge.followGrab(Minecraft.getInstance());
             // The game takes the keyboard back whenever it grabs the pointer - which is what
             // closing a menu does - and SDL then reports no keys and no motion at all. Taking it
             // back is the only way the window stays usable, and once a second is enough: a
