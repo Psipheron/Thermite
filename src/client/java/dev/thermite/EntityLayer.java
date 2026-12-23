@@ -422,6 +422,17 @@ final class EntityLayer implements AutoCloseable {
             // harvest pass and the world pass do not share a matrix, and applying either one
             // alone leaves the quads correctly shaped in the wrong place - which is the
             // difference between them being visible at 8 degrees of pitch and at 23.
+            if (batch.kind() == EntityCapture.Kind.PARTICLE && RAW_LOGGED.add("raw")) {
+                // The raw first position, before any matrix, next to what this frame's own view
+                // matrix says the burst's spawn point should be in camera space. If the two
+                // agree, the vertices are this frame's camera space and the identity is the
+                // whole transform; if they disagree, the batch is from another frame and no
+                // matrix applied at draw time can fix it.
+                log.info("Thermite: particle raw {} vs expected {} (view matrix applied to the "
+                                + "burst's spawn point)",
+                        rawPosition(vertexData, vertexOffset, batch),
+                        expectedBurst(frame));
+            }
             float[] matrix = batch.kind() == EntityCapture.Kind.PARTICLE
                     ? particleMatrix(batch, frame)
                     : batch.modelView() != null ? batch.modelView() : frame.view();
@@ -715,26 +726,64 @@ final class EntityLayer implements AutoCloseable {
         // The quads are written in the camera frame of the moment they were built, so the
         // draw undoes that rotation and applies the camera's current one. Without it they
         // behave like a decal on the window and turn twice as far as the world.
+        // View space already: `frame.view()` is rotation-only here (translation (0,0,0),
+        // basis length 1.000 - logged every 120 frames), and the capture writes particles
+        // already rotated and translated for the camera. So the transform is the identity, and
+        // the axis mirror that used to live here was applied to a position: mirroring a
+        // view-space point makes it rotate the wrong way as the camera turns, which is the
+        // "moves with the double of the view angle" symptom. Handedness, if the sprite needs
+        // it, belongs in the texture coordinates, not in the position.
+        // The quads are built facing +Z in the frame they are captured in, and a quad facing
+        // the camera in view space has its normal along the camera's forward direction. With
+        // R the world-to-view rotation (R * f = (0, 0, -1)), f = -R^T * (0, 0, 1): the
+        // transpose, not the rotation. Facing 0.006 with the identity and 0.025 with the
+        // rotation are both edge-on, which is what that algebra predicts.
         float[] current = new float[16];
         try {
-            var camera = net.minecraft.client.Minecraft.getInstance().gameRenderer
-                    .getMainCamera();
-            new org.joml.Matrix4f().rotation(camera.rotation()).get(current);
+            var camera = Minecraft.getInstance().gameRenderer.getMainCamera();
+            new org.joml.Matrix4f().rotation(camera.rotation().conjugate()).get(current);
         } catch (Throwable t) {
-            return PARTICLE_TO_VIEW;
+            return WholeViewScene.IDENTITY;
         }
-        float[] result = multiply(multiply(current, inverseRigid(harvest)), PARTICLE_TO_VIEW);
-        if (PACKED_LOGGED.add("harvest")) {
-            // How far the harvest rotation is from the draw rotation. Close to the identity
-            // means the two agree and this matrix cannot be what misplaces them.
-            StringBuilder text = new StringBuilder();
-            for (int i = 0; i < 16; i++) {
-                text.append(String.format("%.3f ", result[i] - (i % 5 == 0 ? 1f : 0f)));
+        return current;
+    }
+
+    private static final java.util.Set<String> RAW_LOGGED = new java.util.HashSet<>();
+
+    /** The first position of a batch as the capture wrote it, before any baking. */
+    private static String rawPosition(byte[] vertexData, int offset, EntityCapture.Batch batch) {
+        java.nio.FloatBuffer f = ByteBuffer.wrap(vertexData, offset, 12)
+                .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+        return String.format("(%.3f, %.3f, %.3f)", f.get(0), f.get(1), f.get(2));
+    }
+
+    /**
+     * Where the diagnostic's burst should be in camera space, computed from the frame's own
+     * view matrix rather than from the capture: eye plus three blocks along the player's yaw,
+     * plus half a block up.
+     */
+    private static String expectedBurst(FrameState.Frame frame) {
+        try {
+            var minecraft = Minecraft.getInstance();
+            if (minecraft.player == null) {
+                return "no player";
             }
-            org.slf4j.LoggerFactory.getLogger("thermite").info(
-                    "Thermite: particle rotation delta — {}", text.toString().trim());
+            var player = minecraft.player;
+            double yaw = Math.toRadians(player.getYRot());
+            double fx = -Math.sin(yaw);
+            double fz = Math.cos(yaw);
+            var eye = player.getEyePosition();
+            float x = (float) (eye.x + 3.0 * fx);
+            float y = (float) (eye.y + 0.5);
+            float z = (float) (eye.z + 3.0 * fz);
+            float[] m = frame.view();
+            return String.format("(%.3f, %.3f, %.3f) from world (%.2f, %.2f, %.2f)",
+                    m[0] * x + m[4] * y + m[8] * z + m[12],
+                    m[1] * x + m[5] * y + m[9] * z + m[13],
+                    m[2] * x + m[6] * y + m[10] * z + m[14], x, y, z);
+        } catch (Throwable t) {
+            return "unavailable";
         }
-        return result;
     }
 
     /** Inverse of a view matrix: its rotation transposed and its translation rotated back. */
@@ -814,6 +863,25 @@ final class EntityLayer implements AutoCloseable {
             text.append(' ');
         }
         return text.toString().trim();
+    }
+
+    /** Largest harvest-to-draw rotation seen since the last progress line, in degrees. */
+    private static float deltaYaw;
+    private static float deltaPitch;
+    private static float lastDeltaYaw;
+    private static float lastDeltaPitch;
+
+    /**
+     * How far the harvest rotation was from the draw rotation, at its worst since the last
+     * progress line. "Particles trail the camera" and "the rotation delta is zero" cannot both
+     * be true, and this line says which.
+     */
+    String deltaReport() {
+        float yaw = Math.max(Math.abs(deltaYaw), Math.abs(lastDeltaYaw));
+        float pitch = Math.max(Math.abs(deltaPitch), Math.abs(lastDeltaPitch));
+        deltaYaw = 0f;
+        deltaPitch = 0f;
+        return String.format("%.2f/%.2f deg", yaw, pitch);
     }
 
     /** Smallest quad-to-camera dot product seen since the last progress line. */

@@ -488,8 +488,12 @@ public final class WholeViewWindow {
                 }
             }
             if (PACKED_SPAWNED.add("spawn")) {
-                log.info("Thermite: particle burst spawned at {} (player at {} {} {})",
-                        at, player.getX(), player.getY(), player.getZ());
+                log.info("Thermite: particle burst spawned at {} (player at {} {} {}, "
+                                + "yaw {} pitch {} eye {} {} {})",
+                        at, player.getX(), player.getY(), player.getZ(),
+                        player.getYRot(), player.getXRot(),
+                        player.getEyePosition().x, player.getEyePosition().y,
+                        player.getEyePosition().z);
             }
             for (int i = 0; i < 8; i++) {
                 minecraft.level.addParticle(net.minecraft.core.particles.ParticleTypes.FLAME,
@@ -899,6 +903,24 @@ public final class WholeViewWindow {
      * a different colour, and the one vanilla's own sky pass paints. Filling with the fog
      * colour is why the daytime sky read as a flat blue that was not quite right.
      */
+    /**
+     * What {@code frame.view()} actually is: its translation and its basis lengths.
+     *
+     * <p>Everything that bakes a matrix relies on this being a plain world-to-camera matrix -
+     * its translation the negated eye, its basis three unit vectors. A point at the eye came out
+     * of it 447 blocks away, so that assumption is being checked here rather than assumed again:
+     * a translation that is not {@code -eye}, or basis lengths that are not 1, says immediately
+     * what kind of matrix it is.
+     */
+    private static String viewDescription(FrameState.Frame frame) {
+        float[] m = frame.view();
+        float x = (float) Math.sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+        float y = (float) Math.sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+        float z = (float) Math.sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+        return String.format("t=(%.1f,%.1f,%.1f) basis=(%.3f,%.3f,%.3f)", m[12], m[13], m[14],
+                x, y, z);
+    }
+
     private static float[] skyFillColour(FrameState.Frame frame) {
         // The sky colour, and the disc grades it: filling with the fog colour instead made
         // the whole sky the fog's pale grey-blue, because the disc does not cover every pixel
@@ -1309,7 +1331,7 @@ public final class WholeViewWindow {
                         + "visible, {} drawn ({}; {} near plane, {} with no mesh), {} vertices, "
                         + "{} stored meshes ({} KiB), section buffers {} ({}, {} uploads), "
                         + "weather {} frames ({} vertices last), "
-                        + "entities {}/{} batches ({} vertices last), particle facing min {}, "
+                        + "entities {}/{} batches ({} vertices last), particle facing min {}, delta {}, view {}, "
                         + "{} without a texture, "
                         + "{} stale ({} calls), lightmap {}, fog {}, {}, clouds: {}, GUI {}, pushes {}, "
                         + "heap {}, swapchain {}x{}, {} fps, {} ms per frame, gates {}",
@@ -1322,7 +1344,9 @@ public final class WholeViewWindow {
                 sectionBuffers == null ? 0 : sectionBuffers.uploads(),
                 weather.drawnFrames(),
                 weather.lastVertices(), entities.lastBatches(), entities.lastCaptured(),
-                entities.lastVertices(), entities.facingReport(), entities.lastSkippedTexture(),
+                entities.lastVertices(), entities.facingReport(), entities.deltaReport(),
+                viewDescription(frame),
+                entities.lastSkippedTexture(),
                 EntityCapture.stale(),
                 entities.callCounts(),
                 lightmapLayer.describe(), fogDescription(frame), SkyCapture.describe(),
