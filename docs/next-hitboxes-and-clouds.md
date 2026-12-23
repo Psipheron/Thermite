@@ -219,6 +219,45 @@ the right order.
 
 ---
 
+## 4. Open, in the order they were reported
+
+Four things a player sees that are not yet explained. Each has the measurement that exists,
+so the next session starts from data rather than from the report again.
+
+### The sun is a bright square, not a disc
+
+The sprite itself is a disc: `run/thermite-celestial-sun.png`, written from the game's own
+resource, is a soft disc on black, and `sun.png` is a 32x32 palette PNG whose palette runs from
+`(255, 255, 217)` at the centre to `(0, 0, 0)` at the corner. So the square is in the draw. It is
+not the mip chain - six levels of that sprite do average to one texel, and the chain is gone now,
+and the square remains. Next suspects, in order: the sampler bound for the sprite (a wrong
+texture would give a white quad, which is what it looks like), and the UVs of the sun quad
+(`SkyLayer.quad`).
+
+### Clouds are slow to re-render when the camera moves
+
+Everything else is fine, so it is the cloud path: `CloudLayer.prepare` rebuilds the whole mesh
+(10296 quads, 41184 vertices) whenever `CloudCapture.cells()` changes identity, and `CloudCapture`
+hands out a fresh array whenever the game rebuilds its cloud mesh - which it does as the camera
+moves. The rebuild itself is the cost, not the draw. A cell-hash check, or rebuilding only when
+the cells actually differ, is the cheap fix; the frustum log (`cloud frustum - 23394 of 41184 in
+front, 1215 on screen`) says how much of that work is thrown away.
+
+### No hurt tint
+
+Vanilla tints the whole screen red with `renderVignette`/`hurt` overlay in the GUI pass. That is a
+screen-space quad in `GameRenderer`, and the GUI layer draws the HUD but not the overlay. It is a
+missing layer, not a wrong colour.
+
+### Some entities are black - a spider, the wind charge in hand
+
+Both draw through entity render types whose texture is not the block atlas, and `EntityLayer`
+bakes a colour from `Normal` and then multiplies by the lightmap in the shader. A black result is
+either a vertex colour of zero (a `Normal` of zero shades to nothing) or a lightmap fetch of zero
+`(UV2 / 16)` into a texture that is not the lightmap. `-Dthermite.particleLight=false` and the
+particle light forcing in `forceFullLight` exist because the same question was already answered
+for particles: the lightmap fetch is the suspect.
+
 ## Order
 
 Clouds first - built, and wrong in the way section 2 describes; the next attempt starts from the
