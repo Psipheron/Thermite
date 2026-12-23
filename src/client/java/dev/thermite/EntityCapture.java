@@ -123,6 +123,8 @@ public final class EntityCapture {
      */
     private static final List<Batch> HAND_PENDING =
             Collections.synchronizedList(new ArrayList<>());
+    private static volatile List<Batch> handLatest = List.of();
+    private static volatile long handLatestNanos;
 
     /** Render types already reported, so the log names each one once. */
     private static final java.util.Set<String> REPORTED =
@@ -177,6 +179,10 @@ public final class EntityCapture {
         }
         try {
             Kind kind = kind(type);
+            if (dev.thermite.HandCapture.inHand()) {
+                dev.thermite.HandCapture.note((kind == null ? "rejected-kind " : "kind " + kind + " ")
+                        + shortName(String.valueOf(type)));
+            }
             if (kind == null) {
                 var pipeline = type.pipeline();
                 String name = shortName(String.valueOf(type));
@@ -254,6 +260,7 @@ public final class EntityCapture {
                     mesh.drawState().indexCount(), modelView, name, texture,
                     layout(mesh.drawState().format(), kind), kind, System.nanoTime(), hand);
             if (hand) {
+                dev.thermite.HandCapture.note("captured " + name);
                 HAND_PENDING.add(batch);
             } else {
                 PENDING.add(batch);
@@ -338,13 +345,33 @@ public final class EntityCapture {
         return fresh;
     }
 
-    /** Takes the hand's batches for this frame; they are its own queue, not the world's. */
+    /** How many hand batches are waiting, for the trace at the hand renderer's entry. */
+    static int handPendingSize() {
+        return HAND_PENDING.size();
+    }
+
+    /**
+     * The hand's batches for this frame: the newest set, kept until a newer one arrives.
+     *
+     * <p>Draining the queue per frame is what made the hand vanish. The window's hook runs at the
+     * tail of <em>every</em> {@code renderLevel}, and the game calls that more than once per
+     * presented frame - the trace reads four hand renders per frame - so the first call drew the
+     * hand, emptied the queue, and the call that was actually presented found nothing. Keeping the
+     * last non-empty set means the hand is drawn by every pass that draws the frame at all; a
+     * second without a hand render (a screen, a dead player) drops it.
+     */
     static List<Batch> takeHand() {
         synchronized (HAND_PENDING) {
-            List<Batch> hand = List.copyOf(HAND_PENDING);
-            HAND_PENDING.clear();
-            return hand;
+            if (!HAND_PENDING.isEmpty()) {
+                handLatest = List.copyOf(HAND_PENDING);
+                handLatestNanos = System.nanoTime();
+                HAND_PENDING.clear();
+            }
         }
+        if (System.nanoTime() - handLatestNanos > 1_000_000_000L) {
+            return List.of();
+        }
+        return handLatest;
     }
 
     static int droppedForTexture() {

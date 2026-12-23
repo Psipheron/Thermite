@@ -159,6 +159,11 @@ The appearance is still wrong, and so is the delivery:
   same for every take after it once the hand is being drawn. The runs that read `hand 0 batches`
   were runs in which the game was not drawing the hand at all (third person, or a screen), so the
   flag was never set - a different measurement, not a delivery bug.
+- The hand's window itself is now dumped once: `hand window — 0 queued at entry, render types:
+  1x kind ENTITY entity_translucent; 1x captured entity_translucent`. So the render type *is*
+  understood (`Kind.ENTITY`, not rejected, not dropped for a texture) and it *is* captured - the
+  fault is the lifecycle, not the classification, and it is not the item program at all: in these
+  runs the held item never reaches the hand window, only the arm does.
 - With one arriving, the dump reads: `48 vertices of entity_translucent`, pitch 36,
   `Position/FLOAT 3, Color/UBYTE 4, UV0/FLOAT 2, UV1/SHORT 2, UV2/SHORT 2, Normal/BYTE 3`, pose the
   camera's rotation with no translation, and first vertex `(-0.627, -1.523, 0.124)`. The hand's
