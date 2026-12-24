@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including seventy-one conclusions that were wrong and are
+than re-deriving it — including seventy-three conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -2502,6 +2502,24 @@ Both layers take null for the twin now and fall back to their own one-shot uploa
 two crashes in a row teach: a copy queued into a batch is valid only until the next flush, so
 nothing may queue into a batch it does not also flush, and nothing a batch refers to may be
 released before that flush.
+
+**A collector's MXBean collection time is its pause time.** It is not, for a concurrent
+collector. `GarbageCollectorMXBean.getCollectionTime()` summed over ZGC's beans read "4 collections
+in 101 ms" in the same intervals where G1 had shown a 103 ms stop-the-world pause, which looks like
+ZGC failing to help and is actually ZGC's *cycles* - marking, relocation and the concurrent work
+inside them - being timed, with the pauses themselves invisible to that API. The pauses are only in
+the collector's own log: `-Xlog:gc*` to a file, which then reads 170 pauses with a largest of
+0.062 ms and zero allocation stalls at a 2 GB heap against G1's 95-135 ms collections. Frame periods
+are the arbiter either way; the MXBean number cannot be.
+
+**Seven hundred binds a frame cost an Arena allocation each, and that is where the terrain stage's
+0.6 ms went.** It did not. Each `SDL_BindGPUVertexBuffers` opened a confined `Arena`, allocated a
+16-byte binding struct, and closed it, so a frame of 700 sections was 700 alloc/free pairs on the
+render thread - worth removing, and removed, with one struct per pass written in place. The terrain
+stage measured 0.33-0.70 ms before the change and 0.33-0.70 ms after it, and turning SDL_GPU's
+validation layer off (it had been on since the first smoke test) did not move it either. Seven
+hundred driver calls cost what they cost; the only thing that will move that number is making them
+one call, which is the shared section arena plus an indirect draw, not less garbage around them.
 
 ## Why we are not claiming Minecraft's window
 

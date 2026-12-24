@@ -1905,9 +1905,17 @@ public final class WholeViewWindow {
             count += Math.max(0, bean.getCollectionCount());
             millis += Math.max(0, bean.getCollectionTime());
         }
+        // The collector by name, so a run's log says which one produced its pauses: the same
+        // build with G1 and with ZGC is two different sets of numbers, and "GC 1 collection in
+        // 103 ms" means something different in each.
+        StringBuilder names = new StringBuilder();
+        for (java.lang.management.GarbageCollectorMXBean bean
+                : java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()) {
+            names.append(names.length() == 0 ? "" : " / ").append(bean.getName());
+        }
         String text = gcCountAtReport < 0
-                ? "GC counters starting"
-                : String.format(java.util.Locale.ROOT, "GC %d collections in %d ms",
+                ? "GC " + names + " counters starting"
+                : String.format(java.util.Locale.ROOT, "GC %s %d collections in %d ms", names,
                         count - gcCountAtReport, millis - gcMillisAtReport);
         gcCountAtReport = count;
         gcMillisAtReport = millis;

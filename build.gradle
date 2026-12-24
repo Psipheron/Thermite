@@ -198,6 +198,26 @@ loom {
 			if (project.hasProperty('thermiteOpenInventory')) {
 				property 'thermite.openInventory', 'true'
 			}
+			// ZGC for the client. The renderer allocates a copy of the visible geometry every
+			// frame on top of what the game allocates, and G1's stop-the-world collections were
+			// what the window's stutter was made of: single collections of 95-135 ms, in exactly
+			// the reporting intervals whose worst frame was 112-121 ms (the GC counters and the
+			// frame periods are both on the progress line). ZGC collects concurrently and its
+			// pauses are a millisecond or two whatever the heap is doing.
+			//
+			// Generational is the only ZGC mode since JDK 24 - the `-XX:+ZGenerational` that
+			// guidance from 21-23 still recommends is ignored with a warning ("support was
+			// removed in 24.0") - so `-XX:+UseZGC` is the whole flag on this JDK.
+			//
+			// `-PthermiteG1` puts G1 back, so the next run can be compared against this one
+			// rather than against a memory of it.
+			if (!project.hasProperty('thermiteG1')) {
+				vmArg '-XX:+UseZGC'
+			}
+			// The collector's own log, to a file so it does not bury the progress line: pause
+			// times, cycle durations and - the one that matters for a heap this full - whether
+			// ZGC had to stall an allocating thread.
+			vmArg "-Xlog:gc*:file=${project.layout.projectDirectory.asFile}/run/thermite-gc.log:time,uptime"
 			if (project.hasProperty('thermiteSectionDraw')) {
 				property 'thermite.sectionDraw', 'true'
 				property 'thermite.testWorld', 'Thermite Test'
