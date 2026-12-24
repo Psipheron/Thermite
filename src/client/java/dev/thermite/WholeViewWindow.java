@@ -1510,13 +1510,25 @@ public final class WholeViewWindow {
         // submits a command buffer of its own. Idempotent within a frame.
         boolean drawClouds = clouds != null && clouds.prepare(device);
         boolean drawGizmos = gizmos.prepare(device, frame);
-        target.renderToRgba(CLEAR, (pass, w, h) -> {
-            recordFrame(pass, frame, viewport, colourFormat, w, h, withGui, !skyOnly, drawClouds,
-                    drawGizmos, null, referenceSky, referencePipelines, textureSampler);
-            int[] marker = marker(w, h);
-            pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
-            referenceSky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
-        }, pixels);
+        // The photographed frame submits its own command buffer, and a copy queued into the
+        // window's batch would land after that submission - and after any arena the batch still
+        // refers to has been retired. Both layers fall back to their own one-shot uploads here,
+        // which is what the photographed frame wants anyway.
+        entities.uploads(null);
+        gui.uploads(null);
+        try {
+            target.renderToRgba(CLEAR, (pass, w, h) -> {
+                recordFrame(pass, frame, viewport, colourFormat, w, h, withGui, !skyOnly,
+                        drawClouds, drawGizmos, null, referenceSky, referencePipelines,
+                        textureSampler);
+                int[] marker = marker(w, h);
+                pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
+                referenceSky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
+            }, pixels);
+        } finally {
+            entities.uploads(uploads);
+            gui.uploads(uploads);
+        }
     }
 
     /**

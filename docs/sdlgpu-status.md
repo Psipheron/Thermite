@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including seventy conclusions that were wrong and are
+than re-deriving it — including seventy-one conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -2492,6 +2492,16 @@ array's own length. The first run of that drew for a second and died in
 every copy has to be the frame's - `vertexBytes`, `indexCount` - and never `.length` on a buffer
 that is reused, and the uploads line now reports the bytes so that a frame copying 625 kB of GUI
 for 2104 vertices is visible rather than plausible.
+
+**The frame's upload batch is the window's, not the photographed frame's.** The twin that gets
+photographed goes through the same `recordFrame`, and it inherited the window's batch because the
+batch is a field on the layers rather than an argument. Its copies were then queued behind a
+command buffer the twin had already submitted, and - worse - they could target an arena that the
+next frame's `beginFrame` had retired, which is the same use-after-free in a different disguise.
+Both layers take null for the twin now and fall back to their own one-shot uploads. The rule the
+two crashes in a row teach: a copy queued into a batch is valid only until the next flush, so
+nothing may queue into a batch it does not also flush, and nothing a batch refers to may be
+released before that flush.
 
 ## Why we are not claiming Minecraft's window
 

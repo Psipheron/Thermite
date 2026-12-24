@@ -507,6 +507,16 @@ final class EntityLayer implements AutoCloseable {
     private SdlGpuBuffer indexArena;
     private int vertexArenaBytes;
     private int indexArenaBytes;
+    /**
+     * Arenas that grew out of use, released once the frame that last drew from them has been
+     * submitted.
+     *
+     * <p>Releasing one the moment it is replaced is a use-after-free: a chunk of the current
+     * frame has already queued its copy against the old buffer, and nothing has been submitted
+     * that refers to it, so SDL frees it at once and the copy writes into freed memory. The
+     * first run of the arena hit exactly that, inside `METAL_UploadToBuffer`.
+     */
+    private final java.util.List<SdlGpuBuffer> retiring = new java.util.ArrayList<>();
     /** Where this frame's staging has got to in each arena; reset at the start of the frame. */
     private int vertexUsed;
     private int indexUsed;
@@ -521,6 +531,10 @@ final class EntityLayer implements AutoCloseable {
     void beginFrame() {
         beginCalls++;
         frames++;
+        for (SdlGpuBuffer old : retiring) {
+            old.close();
+        }
+        retiring.clear();
         vertexUsed = 0;
         indexUsed = 0;
         frameBatches = EntityCapture.take();
@@ -1843,7 +1857,7 @@ final class EntityLayer implements AutoCloseable {
             int bytes = Math.max(1 << 20, Integer.highestOneBit(Math.max(1, needed)) * 2);
             SdlGpuBuffer fresh = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, bytes);
             if (vertexArena != null) {
-                vertexArena.close();
+                retiring.add(vertexArena);
             }
             vertexArena = fresh;
             vertexArenaBytes = bytes;
@@ -1856,7 +1870,7 @@ final class EntityLayer implements AutoCloseable {
             int bytes = Math.max(1 << 18, Integer.highestOneBit(Math.max(1, needed)) * 2);
             SdlGpuBuffer fresh = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX, bytes);
             if (indexArena != null) {
-                indexArena.close();
+                retiring.add(indexArena);
             }
             indexArena = fresh;
             indexArenaBytes = bytes;

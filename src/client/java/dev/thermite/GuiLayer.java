@@ -333,8 +333,14 @@ final class GuiLayer implements AutoCloseable {
     private SdlGpuBuffer indexArena;
     private int vertexArenaBytes;
     private int indexArenaBytes;
+    /** Arenas that grew out of use, released once the frame that drew from them is submitted. */
+    private final java.util.List<SdlGpuBuffer> retiring = new java.util.ArrayList<>();
 
     void beginFrame() {
+        for (SdlGpuBuffer old : retiring) {
+            old.close();
+        }
+        retiring.clear();
         frameBatches = GuiCapture.take();
         lastCaptured = frameBatches.size();
         pushes = 0;
@@ -1048,7 +1054,7 @@ final class GuiLayer implements AutoCloseable {
             int bytes = Math.max(1 << 18, Integer.highestOneBit(Math.max(1, needed)) * 2);
             SdlGpuBuffer fresh = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, bytes);
             if (vertexArena != null) {
-                vertexArena.close();
+                retiring.add(vertexArena);
             }
             vertexArena = fresh;
             vertexArenaBytes = bytes;
@@ -1061,7 +1067,7 @@ final class GuiLayer implements AutoCloseable {
             int bytes = Math.max(1 << 17, Integer.highestOneBit(Math.max(1, needed)) * 2);
             SdlGpuBuffer fresh = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX, bytes);
             if (indexArena != null) {
-                indexArena.close();
+                retiring.add(indexArena);
             }
             indexArena = fresh;
             indexArenaBytes = bytes;
