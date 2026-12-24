@@ -214,6 +214,14 @@ loom {
 			if (!project.hasProperty('thermiteG1')) {
 				vmArg '-XX:+UseZGC'
 			}
+			// Allocation profiling, opt-in: the render thread allocates about a megabyte a
+			// frame and the cheap counters have already ruled out the captures, the pipelines
+			// and the section arena, so what is left needs call sites:
+			//   ./gradlew runClient -PthermiteJfr ...
+			//   jfr print --events jdk.ObjectAllocationSample run/thermite.jfr
+			if (project.hasProperty('thermiteJfr')) {
+				vmArg "-XX:StartFlightRecording=filename=${project.layout.projectDirectory.asFile}/run/thermite.jfr,settings=profile,dumponexit=true"
+			}
 			// The collector's own log, to a file so it does not bury the progress line: pause
 			// times, cycle durations and - the one that matters for a heap this full - whether
 			// ZGC had to stall an allocating thread.

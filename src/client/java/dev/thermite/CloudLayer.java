@@ -444,13 +444,19 @@ final class CloudLayer implements AutoCloseable {
         // subtracts the camera a second time - the offset already puts the grid around it.
         float[] modelView = Boolean.getBoolean("thermite.cloudsIdentity")
                 ? WholeViewScene.IDENTITY : withOffset(SkyLayer.rotationOnly(frame), offset);
-        if (LOGGED_VIEW.add(frame.pitch())) {
+        // Capped and allocation-free: the per-vertex probe allocates its vectors, and a camera
+        // that turns continuously reaches a new pitch every frame - the run that measured
+        // allocations put this diagnostic at 8.5% of everything the render thread allocates.
+        // Eight distinct pitches answered the question it was written for.
+        if (LOGGED_VIEW.size() < 8 && LOGGED_VIEW.add(frame.pitch())) {
             // How much of the cloud mesh the frame's own matrices put inside the frustum. A mesh
             // that is all behind the camera is not a rendering bug, and a mesh that is inside it
             // and still draws nothing is not a geometry bug; a frame cannot tell the two apart.
             float[] p = frame.projection();
             float[] m = modelView;
             float[] vertex = new float[7];
+            float[] camera = new float[4];
+            float[] clip = new float[4];
             int inside = 0;
             int inFront = 0;
             String sample = "none";
@@ -459,8 +465,6 @@ final class CloudLayer implements AutoCloseable {
                     vertex[k] = Float.intBitsToFloat(readInt(uploadedVertices, i * LAYOUT.pitch()
                             + k * 4));
                 }
-                float[] camera = new float[4];
-                float[] clip = new float[4];
                 for (int row = 0; row < 4; row++) {
                     camera[row] = m[row] * vertex[0] + m[4 + row] * vertex[1]
                             + m[8 + row] * vertex[2] + m[12 + row];
