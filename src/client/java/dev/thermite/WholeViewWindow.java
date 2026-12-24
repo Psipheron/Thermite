@@ -103,6 +103,18 @@ public final class WholeViewWindow {
      */
     private static final int MARKER = 64;
 
+    /**
+     * Whether to paint the marker square, {@code -Dthermite.marker=true}.
+     *
+     * <p>Off by default now that it has done its work: it is a diagnostic, and a permanent
+     * magenta square in the corner of the player's screen is not something a renderer should
+     * leave behind. The reference check still counts magenta, so switching it off keeps the
+     * check meaningful - a frame with any magenta in it is still a frame with a stray clear
+     * colour in it.
+     */
+    private static final boolean MARKER_SHOWN =
+            Boolean.parseBoolean(System.getProperty("thermite.marker", "false"));
+
     /** Gap between the marker and the corner, in pixels. */
     private static final int MARKER_INSET = 8;
 
@@ -1249,6 +1261,11 @@ public final class WholeViewWindow {
 
     /** The marker square's rectangle: {@code {x, y, width, height}} in pixels. */
     private static int[] marker(int width, int height) {
+        if (!MARKER_SHOWN) {
+            // A zero-sized viewport: the marker's draw covers nothing, and the reference check
+            // expects no magenta at all.
+            return new int[] {0, 0, 0, 0};
+        }
         return new int[] {MARKER_INSET, MARKER_INSET, Math.min(MARKER, width),
                 Math.min(MARKER, height)};
     }
@@ -1503,15 +1520,18 @@ public final class WholeViewWindow {
             // The sky pass covers the viewport, so magenta inside it means the sky
             // was not drawn and the clear colour is showing through the world.
             log.error("Thermite: SDL window view FAILED — the reference frame has {} magenta "
-                            + "samples, twice the {} the border accounts for, so the magenta "
-                            + "clear colour is showing inside the world viewport: the sky was "
-                            + "not drawn", magenta, Math.round(total * expected));
+                            + "samples against the {} the marker accounts for ({}), so the "
+                            + "magenta clear colour is showing inside the world viewport: the "
+                            + "sky was not drawn", magenta, Math.round(total * expected),
+                    MARKER_SHOWN ? "the " + MARKER + "x" + MARKER + " marker" : "no marker drawn");
         } else if (colours.size() < 50) {
             log.error("Thermite: SDL window view FAILED — the reference frame has only {} "
                     + "distinct colours, so the world is not being drawn", colours.size());
         } else {
             log.info("Thermite: SDL window view PASSED — the presented frame's twin holds "
-                    + "Minecraft's world, marked by the {} px magenta square", MARKER);
+                    + "Minecraft's world{}", MARKER_SHOWN
+                            ? ", marked by the " + MARKER + " px magenta square"
+                            : " with no magenta showing through it");
         }
     }
 
