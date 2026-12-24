@@ -175,6 +175,10 @@ public final class WholeViewWindow {
     private long lastRaiseNanos;
     /** When the input state was last written down. */
     private long lastInputReportNanos;
+    /** When the swapchain's own size and format were last reported. */
+    private long lastPresentReportNanos;
+    private int lastPresentWidth;
+    private int lastPresentHeight;
     private SdlGpuSwapchain swapchain;
     private SdlGpuShaderCompiler compiler;
     private SdlGpuShaderCompiler.Compiled[] compiled;
@@ -454,6 +458,28 @@ public final class WholeViewWindow {
                 }
                 draw(present, frame);
                 presented++;
+                // The swapchain can be recreated under us - a move to another display, a resize,
+                // the layer's drawable settling - and if its format changes, every pipeline built
+                // for the old one silently stops drawing. Once a second, say what the texture we
+                // are drawing into actually is.
+                if (System.nanoTime() - lastPresentReportNanos > 1_000_000_000L) {
+                    lastPresentReportNanos = System.nanoTime();
+                    int liveFormat = (int) SDL_GetGPUSwapchainTextureFormat.invokeExact(
+                            device.handle(), window.handle());
+                    // Unconditional while the mapping is being worked out: the question is not
+                    // only whether the swapchain moved, but how the game's GUI units relate to it.
+                    var window = Minecraft.getInstance().getWindow();
+                    int guiScale = Math.max(1, window.getGuiScale());
+                    log.info("Thermite: swapchain — present {}x{} format {} (built for {}x{}, {}), "
+                                    + "frame window {}x{}, gui scale {}, gui units {}x{}",
+                            present.width(), present.height(),
+                            SdlGpuOffscreenTarget.formatName(liveFormat), WIDTH, HEIGHT,
+                            SdlGpuOffscreenTarget.formatName(swapFormat),
+                            frame.windowWidth(), frame.windowHeight(), guiScale,
+                            window.getWidth() / guiScale, window.getHeight() / guiScale);
+                    lastPresentWidth = present.width();
+                    lastPresentHeight = present.height();
+                }
             }
             pollInput();
             frames++;
@@ -1757,10 +1783,43 @@ public final class WholeViewWindow {
         lastCollectionNanos = now;
         System.gc();
         long liveMiB = (runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024);
-        return usedMiB + "/" + maxMiB + " MiB, " + liveMiB + " live after a collection";
+        return usedMiB + "/" + maxMiB + " MiB, " + liveMiB + " live after a collection, rss "
+                + residentMiB() + " MiB";
     }
 
     private long lastCollectionNanos = System.nanoTime();
+
+    /** The process' resident size in MiB, or -1 when it cannot be read. */
+    private long residentMiB = -1;
+    private long lastResidentNanos;
+
+    /**
+     * The process' resident set size, from {@code ps}.
+     *
+     * <p>The heap line says what the JVM thinks it holds; RSS says what the operating system has
+     * actually given the process, which is where a leak in native memory - a GPU texture, a
+     * buffer, an arena - shows up and a heap graph does not. Read once every ten seconds because
+     * spawning a process is not free.
+     */
+    private long residentMiB() {
+        long now = System.nanoTime();
+        if (now - lastResidentNanos < 10_000_000_000L) {
+            return residentMiB;
+        }
+        lastResidentNanos = now;
+        try {
+            Process process = new ProcessBuilder("ps", "-o", "rss=", "-p",
+                    Long.toString(ProcessHandle.current().pid())).redirectErrorStream(true).start();
+            String text = new String(process.getInputStream().readAllBytes()).trim();
+            process.waitFor();
+            if (!text.isEmpty()) {
+                residentMiB = Long.parseLong(text.split("\s+")[0]) / 1024;
+            }
+        } catch (Throwable t) {
+            residentMiB = -1;
+        }
+        return residentMiB;
+    }
 
     /**
      * The captured fog, plus whether its colour is the same one this frame was

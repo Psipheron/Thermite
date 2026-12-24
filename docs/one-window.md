@@ -121,6 +121,26 @@ uploads textures to feed captures it no longer draws; the window still has the g
 cursor behaviour; and the SDL input bridge is dead weight on this path, because input never left
 GLFW.
 
+## The claimed window reported the wrong drawable size (fixed)
+
+`claimWindow` asked for an SDL window around the game's `NSWindow` without the high-pixel-density
+property the SDL-owned path has always set, so SDL answered for the window's *points*: an 854x480
+swapchain for a 1708x960 drawable. With the property set, the same run reports
+
+```
+window=854x480 points at 533,300, drawable=1708x960 px
+swapchain — present 1708x960 format B8G8R8A8_UNORM (built for 854x480, B8G8R8A8_UNORM),
+            frame window 1708x960, gui scale 4, gui units 427x240
+```
+
+and the picture is the window's own size. The GUI needed no change: its projection is in GUI
+units (427x240), which fill the target whatever size it is.
+
+What is left after it: 31 fps, 33 ms a frame at 1708x960 against 18 ms at 854x480 - four times the
+pixels, so part of that is simply fill - and a live heap of 1.17 GiB held after a collection with
+the resident set steady at 1.3-1.5 GiB over a 90-second run rather than climbing. Those are the two
+numbers the next session starts from: what the 1.17 GiB is, and where the 33 ms goes.
+
 ## The claimed window reports the wrong drawable size
 
 First thing measured after claiming, and it is the resolution change that was seen:

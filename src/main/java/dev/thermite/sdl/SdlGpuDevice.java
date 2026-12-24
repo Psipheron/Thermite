@@ -317,6 +317,12 @@ public final class SdlGpuDevice implements AutoCloseable {
         }
         try {
             setPointerProp(winProps, SDL_PROP_WINDOW_CREATE_COCOA_WINDOW_POINTER, nswindow);
+            // An adopted window is 854x480 *points* on a retina display and 1708x960 pixels, and
+            // without this SDL answers for the points: the swapchain comes out half the window's
+            // real drawable, the compositor scales it, and every coordinate this renderer uses -
+            // the GUI's, which are in the game's own pixels - lands at twice its size. The
+            // SDL-owned path has always asked for this; the adopting path did not.
+            setBoolProp(winProps, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
 
             // The properties ID is freed by the finally block; the confined
             // arena holds only the property-name allocations, which are not
