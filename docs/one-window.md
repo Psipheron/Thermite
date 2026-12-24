@@ -97,6 +97,30 @@ are on the rendering side and are worth writing down before starting:
 The stage 1 code (poll, `InputConstants` mixin, key edges, pointer forwarding, relative mode) stays
 in the tree behind `-PthermiteInput` as the record of what was tried and what it measured.
 
+## Done: the game's own window, with the GL draws dropped
+
+`-PthermiteClaimWindow` builds the SDL window handle around GLFW's `NSWindow`
+(`SdlGpuDevice.claimWindow(nswindow)`) and presents into it. One run:
+
+```
+drawing into the game's own window (NSWindow 7b537c8500) rather than one SDL created
+GL draws dropped, 2759 presents dropped
+2760 frames (2760 presented, 0 skipped)
+55 fps, 18 ms per frame
+```
+
+The reference frame from that run is the whole world - terrain, entities, particles, the HUD,
+the sun's glow - presented into the window the game owns, while every one of the game's own 2759
+draws and presents was dropped before reaching GL. The frame's size follows the game's window
+rather than the 854x480 this renderer used to ask for, because the swapchain is queried from the
+window each frame.
+
+What that settles: neither the window nor the GL rasterisation was load-bearing for the picture.
+What it does not settle, and the next measurements: the game still clears, writes buffers and
+uploads textures to feed captures it no longer draws; the window still has the game's title and its
+cursor behaviour; and the SDL input bridge is dead weight on this path, because input never left
+GLFW.
+
 ## Risks
 
 - Hiding the GLFW window before input works leaves a process nobody can drive. Stage 3 is last for

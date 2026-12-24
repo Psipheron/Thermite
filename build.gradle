@@ -179,6 +179,11 @@ loom {
 			if (project.hasProperty('thermiteNoGl')) {
 				property 'thermite.noGlDraws', 'true'
 			}
+			// Present into the game's own NSWindow instead of one SDL created: one window, with
+			// the input GLFW already handles. Implies no GL draws.
+			if (project.hasProperty('thermiteClaimWindow')) {
+				property 'thermite.claimWindow', 'true'
+			}
 			// Which save the renderer is allowed to draw. The whole-view property pins
 			// "Thermite Test"; this overrides it so a world made by hand can be used:
 			//   -PthermiteTestWorld="New World (1)"

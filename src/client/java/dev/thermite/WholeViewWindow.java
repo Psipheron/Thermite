@@ -329,6 +329,22 @@ public final class WholeViewWindow {
     private static final boolean NO_GL_DRAWS =
             Boolean.parseBoolean(System.getProperty("thermite.noGlDraws", "false"));
 
+    /**
+     * Draws into the game's own {@code NSWindow} instead of one SDL creates.
+     *
+     * <p>This is the "one window" step: {@code SdlGpuDevice.claimWindow} builds an SDL window
+     * handle around the window GLFW already owns and claims it for the device, so the frame this
+     * renderer draws lands in the window the player is looking at. Input, the cursor, resizing and
+     * focus stay exactly as they were, because the window is GLFW's and nothing about it changed -
+     * which is also why the SDL input bridge is pointless here and is forced off.
+     *
+     * <p>It comes with {@link #NO_GL_DRAWS} on: two renderers presenting into one window would
+     * otherwise take turns, and there is no reason for the game's own draw to reach the GPU once
+     * this renderer draws the frame.
+     */
+    private static final boolean CLAIMED_WINDOW =
+            Boolean.parseBoolean(System.getProperty("thermite.claimWindow", "false"));
+
     private static final boolean DUAL_WINDOW =
             Boolean.parseBoolean(System.getProperty("thermite.dualWindow", "true"));
 
@@ -682,16 +698,39 @@ public final class WholeViewWindow {
         }
         device = SdlGpuDevice.create();
         sectionBuffers = new SectionBuffers(device);
-        GlSuppression.enable(NO_GL_DRAWS);
+        // A claimed window is the game's, and the game's draw has no business reaching it.
+        GlSuppression.enable(NO_GL_DRAWS || CLAIMED_WINDOW);
         GlSuppression.report(log);
-        window = device.createWindow("Thermite — Minecraft on SDL_GPU", WIDTH, HEIGHT);
-        if (!SDL_INPUT) {
+        if (CLAIMED_WINDOW) {
+            long glfwWindow = Minecraft.getInstance().getWindow().handle();
+            long cocoaWindow = org.lwjgl.glfw.GLFWNativeCocoa.glfwGetCocoaWindow(glfwWindow);
+            if (cocoaWindow == 0L) {
+                log.warn("Thermite: SDL window view aborted — GLFW has no Cocoa window for {}",
+                        glfwWindow);
+                finished = true;
+                return false;
+            }
+            window = device.claimWindow(java.lang.foreign.MemorySegment.ofAddress(cocoaWindow));
+            log.info("Thermite: SDL window view — drawing into the game's own window "
+                    + "(NSWindow {}) rather than one SDL created", Long.toHexString(cocoaWindow));
+        } else {
+            window = device.createWindow("Thermite — Minecraft on SDL_GPU", WIDTH, HEIGHT);
+        }
+        if (!SDL_INPUT && !CLAIMED_WINDOW) {
             input = dev.thermite.sdl.SdlGpuInput.create(window);
         }
 
-        if (!(boolean) SDL_SetWindowPosition.invokeExact(window.handle(), WINDOW_X, WINDOW_Y)) {
+        if (!CLAIMED_WINDOW
+                && !(boolean) SDL_SetWindowPosition.invokeExact(window.handle(), WINDOW_X,
+                        WINDOW_Y)) {
             log.warn("Thermite: SDL window view — SDL_SetWindowPosition failed: {}",
                     SdlNative.readError());
+        }
+        if (CLAIMED_WINDOW) {
+            // The window is on screen because the game put it there; showing or focusing it is
+            // the game's business, and SDL_ShowWindow on an adopted window is at best redundant.
+            log.info("Thermite: SDL window view — claimed the game's window; it keeps its input, "
+                    + "its cursor and its size, and this renderer presents into it");
         }
         // SDL hides the windows it creates: without these two calls the swapchain
         // works perfectly and nothing is ever composited.
