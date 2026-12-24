@@ -92,7 +92,13 @@ public final class SdlGpuDevice implements AutoCloseable {
             throw SdlNative.fail("SDL_CreateProperties", "device");
         }
         setStringProp(props, SDL_PROP_GPU_DEVICE_CREATE_NAME, driverName);
-        setBoolProp(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE, true);
+        // Validation off unless asked for. SDL_GPU's debug mode turns on the backend's
+        // validation layer, and a frame here records 600-800 draws: paying a validation check
+        // per bind and per draw is exactly the single-core cost this renderer is trying to get
+        // rid of. `-Dthermite.gpuDebug=true` puts it back for the runs that are chasing a bug
+        // rather than a frame rate.
+        setBoolProp(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE,
+                Boolean.getBoolean("thermite.gpuDebug"));
         setBoolProp(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV, true);
         setBoolProp(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL, true);
         setBoolProp(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_METALLIB, true);

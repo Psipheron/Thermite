@@ -90,6 +90,23 @@ public final class SdlGpuRenderPass {
     private MemorySegment indexBufferHandle;
     private int indexElementSize = -1;
 
+    /**
+     * One reusable {@code SDL_GPUBufferBinding} struct, and one for the sampler pairs.
+     *
+     * <p>Every bind used to open a confined {@link Arena} and allocate in it, so a frame of 700
+     * section draws was 700 arena allocations and 700 frees on the render thread - the FFM
+     * overhead, not the driver call, being what a bind actually cost. A confined arena's
+     * allocate-and-close is cheap but it is not free, and it is paid per draw. These are
+     * allocated once per pass and written in place; the pass is used on one thread.
+     */
+    private final MemorySegment binding =
+            Arena.ofAuto().allocate(SdlNative.SIZEOF_GPU_BUFFER_BINDING);
+    private final MemorySegment samplerBindings = Arena.ofAuto().allocate(
+            16L * SdlNative.SIZEOF_GPU_TEXTURE_SAMPLER_BINDING);
+    /** Larger arrays, allocated only if a call ever binds more than the ones above hold. */
+    private MemorySegment bindings;
+    private MemorySegment samplers;
+
     SdlGpuRenderPass(SdlGpuCommandBuffer commandBuffer, MemorySegment handle) {
         this.commandBuffer = commandBuffer;
         this.handle = handle;
@@ -238,15 +255,11 @@ public final class SdlGpuRenderPass {
             throw new IllegalArgumentException(
                     "bindVertexBuffers requires at least one buffer");
         }
-        try (Arena tmp = Arena.ofConfined()) {
-            MemorySegment array = tmp.allocate(
-                    SdlNative.SIZEOF_GPU_BUFFER_BINDING * buffers.length);
-            for (int i = 0; i < buffers.length; i++) {
-                writeBinding(array, i, buffers[i], 0);
-            }
-            SDL_BindGPUVertexBuffers.invokeExact(
-                    handle, firstSlot, array, buffers.length);
+        MemorySegment array = bindingArray(buffers.length);
+        for (int i = 0; i < buffers.length; i++) {
+            writeBinding(array, i, buffers[i], 0);
         }
+        SDL_BindGPUVertexBuffers.invokeExact(handle, firstSlot, array, buffers.length);
     }
 
     /**
@@ -271,11 +284,8 @@ public final class SdlGpuRenderPass {
         if (offsetBytes < 0) {
             throw new IllegalArgumentException("negative vertex buffer offset " + offsetBytes);
         }
-        try (Arena tmp = Arena.ofConfined()) {
-            MemorySegment array = tmp.allocate(SdlNative.SIZEOF_GPU_BUFFER_BINDING);
-            writeBinding(array, 0, buffer, offsetBytes);
-            SDL_BindGPUVertexBuffers.invokeExact(handle, firstSlot, array, 1);
-        }
+        writeBinding(binding, 0, buffer, offsetBytes);
+        SDL_BindGPUVertexBuffers.invokeExact(handle, firstSlot, binding, 1);
     }
 
     /**
@@ -305,11 +315,8 @@ public final class SdlGpuRenderPass {
      */
     public void bindIndexBuffer(SdlGpuBuffer buffer, int offsetBytes, int elementSize) throws Throwable {
         checkLive();
-        try (Arena tmp = Arena.ofConfined()) {
-            MemorySegment binding = tmp.allocate(SdlNative.SIZEOF_GPU_BUFFER_BINDING);
-            writeBinding(binding, 0, buffer, offsetBytes);
-            SDL_BindGPUIndexBuffer.invokeExact(handle, binding, elementSize);
-        }
+        writeBinding(binding, 0, buffer, offsetBytes);
+        SDL_BindGPUIndexBuffer.invokeExact(handle, binding, elementSize);
         // Track state so drawIndexedPrimitives can validate the call.
         this.indexBufferHandle = buffer.handle();
         this.indexElementSize = elementSize;
@@ -364,15 +371,11 @@ public final class SdlGpuRenderPass {
             throw new IllegalArgumentException(
                     "bindFragmentSamplers requires at least one binding");
         }
-        try (Arena tmp = Arena.ofConfined()) {
-            MemorySegment array = tmp.allocate(
-                    SdlNative.SIZEOF_GPU_TEXTURE_SAMPLER_BINDING * bindings.length);
-            for (int i = 0; i < bindings.length; i++) {
-                writeTextureSamplerBinding(array, i, bindings[i]);
-            }
-            SDL_BindGPUFragmentSamplers.invokeExact(
-                    handle, firstSlot, array, bindings.length);
+        MemorySegment array = samplerArray(bindings.length);
+        for (int i = 0; i < bindings.length; i++) {
+            writeTextureSamplerBinding(array, i, bindings[i]);
         }
+        SDL_BindGPUFragmentSamplers.invokeExact(handle, firstSlot, array, bindings.length);
     }
 
     /**
@@ -431,14 +434,11 @@ public final class SdlGpuRenderPass {
             throw new IllegalArgumentException(
                     "bindVertexSamplers requires at least one binding");
         }
-        try (Arena tmp = Arena.ofConfined()) {
-            MemorySegment array = tmp.allocate(
-                    SdlNative.SIZEOF_GPU_TEXTURE_SAMPLER_BINDING * bindings.length);
-            for (int i = 0; i < bindings.length; i++) {
-                writeTextureSamplerBinding(array, i, bindings[i]);
-            }
-            SDL_BindGPUVertexSamplers.invokeExact(handle, firstSlot, array, bindings.length);
+        MemorySegment array = samplerArray(bindings.length);
+        for (int i = 0; i < bindings.length; i++) {
+            writeTextureSamplerBinding(array, i, bindings[i]);
         }
+        SDL_BindGPUVertexSamplers.invokeExact(handle, firstSlot, array, bindings.length);
     }
 
     /**
@@ -484,6 +484,27 @@ public final class SdlGpuRenderPass {
      * bindings into one array) and {@link #bindIndexBuffer} (which
      * writes exactly one).
      */
+    /**
+     * The reusable struct array for {@code count} buffer bindings, grown if a call needs more
+     * than the array that was kept.
+     */
+    private MemorySegment bindingArray(int count) {
+        if (binding.byteSize() >= (long) count * SdlNative.SIZEOF_GPU_BUFFER_BINDING) {
+            return binding;
+        }
+        bindings = Arena.ofAuto().allocate((long) count * SdlNative.SIZEOF_GPU_BUFFER_BINDING);
+        return bindings;
+    }
+
+    private MemorySegment samplerArray(int count) {
+        if (samplerBindings.byteSize() >= (long) count * SdlNative.SIZEOF_GPU_TEXTURE_SAMPLER_BINDING) {
+            return samplerBindings;
+        }
+        samplers = Arena.ofAuto().allocate(
+                (long) count * SdlNative.SIZEOF_GPU_TEXTURE_SAMPLER_BINDING);
+        return samplers;
+    }
+
     private static void writeBinding(MemorySegment array, int index,
                                      SdlGpuBuffer buffer, int offsetBytes) {
         long base = index * SdlNative.SIZEOF_GPU_BUFFER_BINDING;
