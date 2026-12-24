@@ -59,17 +59,28 @@ public final class SectionMeshCapture {
      */
     private static final long MESH_BUDGET_BYTES = budget();
 
+    /** How many meshes eviction has dropped, so the cost of the bound is visible. */
+    private static long evictions;
+
     /**
-     * A quarter of the heap, at most 512 MiB and at least 64 MiB.
+     * How much of the heap the mesh copies may take: a quarter of it, at most 256 MiB and at
+     * least 64 MiB, or {@code -Dthermite.sectionMeshCacheMiB}.
      *
-     * <p>A fixed budget was wrong in both directions: at 96 MiB it evicted sections
-     * in a large view, and at 512 MiB it left no room for the frame that reads it —
-     * a 7-million-vertex frame is another 224 MB of packed vertices, and the client
-     * died of `OutOfMemoryError` after twenty minutes.
+     * <p>A fixed budget was wrong in both directions: at 96 MiB it evicted sections in a large
+     * view, and at 512 MiB it left no room for the frame that reads it — a 7-million-vertex frame
+     * is another 224 MB of packed vertices, and the client died of {@code OutOfMemoryError} after
+     * twenty minutes. The ceiling is now a quarter of the heap but no more than a quarter of the
+     * 1 GiB a client is usually given, because a render distance of 28 chunks saturates 512 MiB
+     * of mesh copies and turns a cache into a resident set: 6,019 meshes and 512 MiB measured, in
+     * a 2 GiB heap, for a frame that is already four times the size it needs to be.
      */
     private static long budget() {
-        long quarter = Runtime.getRuntime().maxMemory() / 4;
-        return Math.min(512L * 1024 * 1024, Math.max(64L * 1024 * 1024, quarter));
+        long configured = Long.getLong("thermite.sectionMeshCacheMiB", -1L);
+        if (configured > 0) {
+            return configured * 1024 * 1024;
+        }
+        long quarter = Runtime.getRuntime().maxMemory() / 8;
+        return Math.min(256L * 1024 * 1024, Math.max(64L * 1024 * 1024, quarter));
     }
 
     private record Key(int x, int y, int z, String layer) {}
@@ -139,6 +150,13 @@ public final class SectionMeshCapture {
         }
     }
 
+    /** How many meshes the bound has evicted since the process started, and the bound itself. */
+    public static String describeBound() {
+        synchronized (MESHES) {
+            return evictions + " evicted, " + (MESH_BUDGET_BYTES / (1024 * 1024)) + " MiB bound";
+        }
+    }
+
     private static void store(int x, int y, int z, String layer, Captured captured) {
         synchronized (MESHES) {
             Key key = new Key(x, y, z, layer);
@@ -152,6 +170,7 @@ public final class SectionMeshCapture {
                 var entry = iterator.next();
                 meshBytes -= entry.getValue().vertices().length;
                 iterator.remove();
+                evictions++;
             }
         }
     }

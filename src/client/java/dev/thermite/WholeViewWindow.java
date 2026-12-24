@@ -1745,7 +1745,7 @@ public final class WholeViewWindow {
         }
         log.info("Thermite: SDL window view — {} frames ({} presented, {} skipped), {} sections "
                         + "visible, {} drawn ({}; {} near plane, {} with no mesh), {} vertices, "
-                        + "{} stored meshes ({} KiB), section buffers {} ({}, {} uploads), "
+                        + "{} stored meshes ({} KiB, {}), section buffers {} ({}, {} uploads), "
                         + "weather {} frames ({} vertices last), "
                         + "entities {}/{} batches ({} vertices last), hand {} calls / {} in frame, particle facing min {}, delta {}, view {}, "
                         + "{} without a texture, "
@@ -1755,7 +1755,7 @@ public final class WholeViewWindow {
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
                         - scene.nearPlane()), scene.vertexCount(), SectionMeshCapture.held(),
-                SectionMeshCapture.heldBytes() / 1024,
+                SectionMeshCapture.heldBytes() / 1024, SectionMeshCapture.describeBound(),
                 sectionBuffers == null ? -1 : sectionBuffers.bytes() / 1024 / 1024,
                 sectionBuffers == null ? "no cache" : "MiB on the GPU",
                 sectionBuffers == null ? 0 : sectionBuffers.uploads(),
