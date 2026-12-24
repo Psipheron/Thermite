@@ -1138,7 +1138,9 @@ public final class WholeViewWindow {
         // The push counter covers this pass: what one frame's worth of passes costs
         // in uniform pushes, against the four per slot that take effect.
         WholeViewScene.resetPushes();
+        entities.uploads(uploads);
         entities.beginFrame();
+        gui.uploads(uploads);
         gui.beginFrame();
         // This frame's lightmap first: an earlier pass in the same command buffer, so
         // the world below samples this frame's table rather than the last one's.

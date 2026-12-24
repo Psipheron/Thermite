@@ -6,6 +6,7 @@ import dev.thermite.glsl.GlslPrep;
 import dev.thermite.glsl.MinecraftShaderCorpus;
 import dev.thermite.sdl.SdlGpuBuffer;
 import dev.thermite.sdl.SdlGpuDevice;
+import dev.thermite.sdl.SdlGpuFrameUploads;
 import dev.thermite.sdl.SdlGpuGraphicsPipeline;
 import dev.thermite.sdl.SdlGpuRenderPass;
 import dev.thermite.sdl.SdlGpuSampler;
@@ -490,9 +491,38 @@ final class EntityLayer implements AutoCloseable {
      * passes, so the swapchain pass and the reference pass draw the same entities —
      * the reference frame is what the check measures.
      */
+    /**
+     * The frame's vertex and index data, held across frames and reused.
+     *
+     * <p>A frame of entities used to allocate a byte array and a short array per chunk, create
+     * two GPU buffers, submit two command buffers to fill them, and release both. The draw that
+     * follows is twenty-four vertices; the cost was all in the setup, and it was 0.3-0.4 ms of a
+     * 1.6-1.9 ms frame. The arrays are scratch now, and the GPU buffers are one arena each,
+     * bound at the offset this chunk was staged at - the same bytes, one copy per frame, and no
+     * buffer created or released in the steady state.
+     */
+    private byte[] scratchVertices = new byte[0];
+    private short[] scratchIndices = new short[0];
+    private SdlGpuBuffer vertexArena;
+    private SdlGpuBuffer indexArena;
+    private int vertexArenaBytes;
+    private int indexArenaBytes;
+    /** Where this frame's staging has got to in each arena; reset at the start of the frame. */
+    private int vertexUsed;
+    private int indexUsed;
+    /** Set from the window: whether this frame queues its copies into the frame's batch. */
+    private SdlGpuFrameUploads uploads;
+
+    /** The frame's batch, so {@link #draw} stages copies instead of submitting its own. */
+    void uploads(SdlGpuFrameUploads batch) {
+        this.uploads = batch;
+    }
+
     void beginFrame() {
         beginCalls++;
         frames++;
+        vertexUsed = 0;
+        indexUsed = 0;
         frameBatches = EntityCapture.take();
         lastCaptured = frameBatches.size();
         int queued = EntityCapture.handPendingSize();
@@ -718,8 +748,8 @@ final class EntityLayer implements AutoCloseable {
             continue;   // nothing left that fits in a chunk
         }
 
-        byte[] vertexData = new byte[vertexBytes];
-        short[] indexData = new short[indexCount];
+        byte[] vertexData = scratch(vertexBytes);
+        short[] indexData = scratchIndices(indexCount);
         int vertexOffset = 0;
         int indexOffset = 0;
         for (Packed entry : packed) {
@@ -814,17 +844,39 @@ final class EntityLayer implements AutoCloseable {
             indexOffset += entry.count();
         }
 
-        SdlGpuBuffer vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertexBytes);
-        SdlGpuBuffer indexBuffer = null;
+        int indexBytes = indexData.length * Short.BYTES;
+        SdlGpuBuffer vertexBuffer;
+        SdlGpuBuffer indexBuffer;
+        int vertexBase = 0;
+        int indexBase = 0;
+        boolean created = false;
+        if (uploads == null) {
+            // The photographed frame: one recording, so one submission of its own is cheaper
+            // than a second set of arena buffers to keep it apart from the window's.
+            vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertexBytes);
+            indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX, indexBytes);
+            SdlGpuUpload.bytes(device, vertexBuffer, 0, vertexData, 0, vertexBytes,
+                    "entity vertices");
+            SdlGpuUpload.shorts(device, indexBuffer,
+                    java.util.Arrays.copyOf(indexData, indexCount), "entity indices");
+            created = true;
+        } else {
+            vertexBuffer = vertexArena(vertexUsed + vertexBytes);
+            indexBuffer = indexArena(indexUsed + indexBytes);
+            vertexBase = vertexUsed;
+            indexBase = indexUsed;
+            uploads.buffer(vertexBuffer, vertexBase, vertexData, 0, vertexBytes, "entity vertices");
+            // The scratch array is longer than this chunk's indices: it is grown to the largest
+            // chunk seen and reused. Copying its length wrote past the arena's region and took
+            // the process down inside METAL_UploadToBuffer; the length is the chunk's.
+            uploads.shorts(indexBuffer, indexBase, indexData, indexCount, "entity indices");
+            vertexUsed += vertexBytes;
+            indexUsed += indexBytes;
+        }
         try {
-            SdlGpuUpload.bytes(device, vertexBuffer, vertexData, "entity vertices");
-            indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX,
-                    indexData.length * Short.BYTES);
-            SdlGpuUpload.shorts(device, indexBuffer, indexData, "entity indices");
-
             reportBoxes(frame, vertexData, packed);
-            pass.bindVertexBuffers(0, vertexBuffer);
-            pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+            pass.bindVertexBuffers(0, vertexBuffer, vertexBase);
+            pass.bindIndexBuffer(indexBuffer, indexBase, SDL_GPU_INDEXELEMENTSIZE_16BIT);
 
             for (Packed entry : packed) {
                 boolean textured = entry.batch().texture() != null;
@@ -863,8 +915,8 @@ final class EntityLayer implements AutoCloseable {
                 drawn++;
             }
         } finally {
-            vertexBuffer.close();
-            if (indexBuffer != null) {
+            if (created) {
+                vertexBuffer.close();
                 indexBuffer.close();
             }
         }
@@ -1766,12 +1818,65 @@ final class EntityLayer implements AutoCloseable {
         return texture;
     }
 
-    @Override
+    /** A vertex scratch array of at least {@code bytes}, reused across chunks and frames. */
+    private byte[] scratch(int bytes) {
+        if (scratchVertices.length < bytes) {
+            // Grow to the next power of two, so a chunk that grows a little does not reallocate
+            // every frame.
+            int size = Math.max(1 << 16, Integer.highestOneBit(Math.max(1, bytes)) * 2);
+            scratchVertices = new byte[size];
+        }
+        return scratchVertices;
+    }
+
+    private short[] scratchIndices(int count) {
+        if (scratchIndices.length < count) {
+            int size = Math.max(1 << 14, Integer.highestOneBit(Math.max(1, count)) * 2);
+            scratchIndices = new short[size];
+        }
+        return scratchIndices;
+    }
+
+    /** The vertex arena, grown when a frame needs more; the old one is released by SDL_GPU. */
+    private SdlGpuBuffer vertexArena(int needed) throws Throwable {
+        if (vertexArena == null || vertexArenaBytes < needed) {
+            int bytes = Math.max(1 << 20, Integer.highestOneBit(Math.max(1, needed)) * 2);
+            SdlGpuBuffer fresh = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, bytes);
+            if (vertexArena != null) {
+                vertexArena.close();
+            }
+            vertexArena = fresh;
+            vertexArenaBytes = bytes;
+        }
+        return vertexArena;
+    }
+
+    private SdlGpuBuffer indexArena(int needed) throws Throwable {
+        if (indexArena == null || indexArenaBytes < needed) {
+            int bytes = Math.max(1 << 18, Integer.highestOneBit(Math.max(1, needed)) * 2);
+            SdlGpuBuffer fresh = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX, bytes);
+            if (indexArena != null) {
+                indexArena.close();
+            }
+            indexArena = fresh;
+            indexArenaBytes = bytes;
+        }
+        return indexArena;
+    }
+
     public void close() {
         if (closed) {
             return;
         }
         closed = true;
+        if (vertexArena != null) {
+            vertexArena.close();
+            vertexArena = null;
+        }
+        if (indexArena != null) {
+            indexArena.close();
+            indexArena = null;
+        }
         for (Program program : programs.values()) {
             program.close();
         }

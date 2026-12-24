@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including sixty-nine conclusions that were wrong and are
+than re-deriving it — including seventy conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -2482,6 +2482,16 @@ has no reference to it at all. The only damage option in the language file is
 `options.damageTiltStrength`, "the amount of camera shake caused by being hurt". The red screen was
 remembered from an older version and recorded as a missing layer without being checked against this
 one.
+
+**A reused scratch array is the frame's data plus everything left over from a bigger one.** The
+entity and GUI layers stopped allocating their packed vertex and index arrays every frame and
+started reusing ones grown to the largest frame seen, and then kept uploading them with the
+array's own length. The first run of that drew for a second and died in
+`METAL_UploadToBuffer` with SIGSEGV: `SDL_CopyGPUBufferToBuffer` was told to read 256 kB out of a
+4 kB arena staging area and write it into a GUI vertex buffer sized for the frame. The length of
+every copy has to be the frame's - `vertexBytes`, `indexCount` - and never `.length` on a buffer
+that is reused, and the uploads line now reports the bytes so that a frame copying 625 kB of GUI
+for 2104 vertices is visible rather than plausible.
 
 ## Why we are not claiming Minecraft's window
 

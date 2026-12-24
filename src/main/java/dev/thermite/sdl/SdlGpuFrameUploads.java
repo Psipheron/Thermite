@@ -75,15 +75,35 @@ public final class SdlGpuFrameUploads implements AutoCloseable {
         }
         ensureArena(used + length);
         System.arraycopy(data, offset, arena, used, length);
+        enqueue(target, targetOffset, used, length);
+        used += length;
+    }
+
+    private void enqueue(SdlGpuBuffer target, int targetOffset, int arenaOffset, int length) {
         if (count == targets.length) {
             growCopies();
         }
         targets[count] = target;
         targetOffsets[count] = targetOffset;
-        arenaOffsets[count] = used;
+        arenaOffsets[count] = arenaOffset;
         lengths[count] = length;
-        used += length;
         count++;
+    }
+
+    /** Queues 16-bit indices, the form a chunk mesh's index buffer takes. */
+    public void shorts(SdlGpuBuffer target, int targetOffset, short[] data, int count,
+                       String label) {
+        if (count <= 0) {
+            return;
+        }
+        int bytes = count * Short.BYTES;
+        ensureArena(used + bytes);
+        for (int i = 0; i < count; i++) {
+            arena[used + i * 2] = (byte) data[i];
+            arena[used + i * 2 + 1] = (byte) (data[i] >>> 8);
+        }
+        enqueue(target, targetOffset, used, bytes);
+        used += bytes;
     }
 
     /** Whether anything is queued; a flush with nothing queued submits nothing. */

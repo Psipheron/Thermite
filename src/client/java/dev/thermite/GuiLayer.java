@@ -13,6 +13,7 @@ import dev.thermite.glsl.MinecraftShaderCorpus;
 import dev.thermite.sdl.SdlGpuBuffer;
 import dev.thermite.sdl.SdlGpuCommandBuffer;
 import dev.thermite.sdl.SdlGpuDevice;
+import dev.thermite.sdl.SdlGpuFrameUploads;
 import dev.thermite.sdl.SdlGpuGraphicsPipeline;
 import dev.thermite.sdl.SdlGpuRenderPass;
 import dev.thermite.sdl.SdlGpuSampler;
@@ -310,6 +311,29 @@ final class GuiLayer implements AutoCloseable {
     }
 
     /** Takes this frame's GUI meshes. Called once per frame, before either pass. */
+    /** The frame's batch, so the GUI's copies join it instead of submitting their own. */
+    private SdlGpuFrameUploads uploads;
+
+    void uploads(SdlGpuFrameUploads batch) {
+        this.uploads = batch;
+    }
+
+    /**
+     * The GUI's own geometry, held across frames.
+     *
+     * <p>Every mesh in the frame is packed into one vertex and one index buffer already, so the
+     * cost was not the number of buffers but what happens to them: two arrays allocated, two GPU
+     * buffers created, two command buffers submitted to fill them, both buffers released - every
+     * frame, for 2104 vertices of HUD. Measured at 0.2-0.26 ms of a 1.6-1.9 ms frame. Scratch
+     * arrays and one arena each make it one copy per frame with nothing created or freed.
+     */
+    private byte[] scratchVertices = new byte[0];
+    private short[] scratchIndices = new short[0];
+    private SdlGpuBuffer vertexArena;
+    private SdlGpuBuffer indexArena;
+    private int vertexArenaBytes;
+    private int indexArenaBytes;
+
     void beginFrame() {
         frameBatches = GuiCapture.take();
         lastCaptured = frameBatches.size();
@@ -424,8 +448,8 @@ final class GuiLayer implements AutoCloseable {
             return;
         }
 
-        byte[] vertexData = new byte[vertexBytes];
-        short[] indexData = new short[indexCount];
+        byte[] vertexData = scratch(vertexBytes);
+        short[] indexData = scratchIndices(indexCount);
         for (Packed entry : packed) {
             System.arraycopy(entry.batch().vertices(), 0, vertexData, entry.vertexBase(),
                     entry.batch().vertices().length);
@@ -433,13 +457,30 @@ final class GuiLayer implements AutoCloseable {
             System.arraycopy(indices, 0, indexData, entry.firstIndex(), indices.length);
         }
 
-        SdlGpuBuffer vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertexData.length);
-        SdlGpuBuffer indexBuffer = null;
+        int indexBytes = indexCount * Short.BYTES;
+        SdlGpuBuffer vertexBuffer;
+        SdlGpuBuffer indexBuffer;
+        boolean created = false;
+        if (uploads == null) {
+            // The photographed frame: recorded once, so a submission of its own is cheaper
+            // than a second set of arena buffers to keep it apart from the window's.
+            // The scratch arrays are longer than this frame's data - they are grown to the
+            // largest frame seen and reused - so every length here is the frame's, never
+            // the array's. Uploading the array's length copied past the end of the buffer
+            // into it and took the process down inside METAL_UploadToBuffer.
+            vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, vertexBytes);
+            indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX, indexBytes);
+            SdlGpuUpload.bytes(device, vertexBuffer, 0, vertexData, 0, vertexBytes, "GUI vertices");
+            SdlGpuUpload.shorts(device, indexBuffer,
+                    java.util.Arrays.copyOf(indexData, indexCount), "GUI indices");
+            created = true;
+        } else {
+            vertexBuffer = vertexArena(vertexBytes);
+            indexBuffer = indexArena(indexBytes);
+            uploads.buffer(vertexBuffer, 0, vertexData, 0, vertexBytes, "GUI vertices");
+            uploads.shorts(indexBuffer, 0, indexData, indexCount, "GUI indices");
+        }
         try {
-            SdlGpuUpload.bytes(device, vertexBuffer, vertexData, "GUI vertices");
-            indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX,
-                    indexData.length * Short.BYTES);
-            SdlGpuUpload.shorts(device, indexBuffer, indexData, "GUI indices");
             pass.bindIndexBuffer(indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
 
             int drawn = 0;
@@ -472,8 +513,8 @@ final class GuiLayer implements AutoCloseable {
                 drawnFrames++;
             }
         } finally {
-            vertexBuffer.close();
-            if (indexBuffer != null) {
+            if (created) {
+                vertexBuffer.close();
                 indexBuffer.close();
             }
         }
@@ -984,12 +1025,63 @@ final class GuiLayer implements AutoCloseable {
                 GuiCapture.coalesced(), pushes, skippedPushes);
     }
 
-    @Override
+    /** A vertex scratch array of at least {@code bytes}, reused across frames. */
+    private byte[] scratch(int bytes) {
+        if (scratchVertices.length < bytes) {
+            int size = Math.max(1 << 14, Integer.highestOneBit(Math.max(1, bytes)) * 2);
+            scratchVertices = new byte[size];
+        }
+        return scratchVertices;
+    }
+
+    private short[] scratchIndices(int count) {
+        if (scratchIndices.length < count) {
+            int size = Math.max(1 << 12, Integer.highestOneBit(Math.max(1, count)) * 2);
+            scratchIndices = new short[size];
+        }
+        return scratchIndices;
+    }
+
+    /** The vertex arena, grown when a frame needs more; the old one is released by SDL_GPU. */
+    private SdlGpuBuffer vertexArena(int needed) throws Throwable {
+        if (vertexArena == null || vertexArenaBytes < needed) {
+            int bytes = Math.max(1 << 18, Integer.highestOneBit(Math.max(1, needed)) * 2);
+            SdlGpuBuffer fresh = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, bytes);
+            if (vertexArena != null) {
+                vertexArena.close();
+            }
+            vertexArena = fresh;
+            vertexArenaBytes = bytes;
+        }
+        return vertexArena;
+    }
+
+    private SdlGpuBuffer indexArena(int needed) throws Throwable {
+        if (indexArena == null || indexArenaBytes < needed) {
+            int bytes = Math.max(1 << 17, Integer.highestOneBit(Math.max(1, needed)) * 2);
+            SdlGpuBuffer fresh = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX, bytes);
+            if (indexArena != null) {
+                indexArena.close();
+            }
+            indexArena = fresh;
+            indexArenaBytes = bytes;
+        }
+        return indexArena;
+    }
+
     public void close() {
         if (closed) {
             return;
         }
         closed = true;
+        if (vertexArena != null) {
+            vertexArena.close();
+            vertexArena = null;
+        }
+        if (indexArena != null) {
+            indexArena.close();
+            indexArena = null;
+        }
         for (SdlGpuGraphicsPipeline pipeline : pipelines.values()) {
             pipeline.close();
         }
