@@ -320,6 +320,15 @@ public final class WholeViewWindow {
     private static final boolean SDL_INPUT =
             Boolean.parseBoolean(System.getProperty("thermite.sdlInput", "false"));
 
+    /**
+     * Drops the game's own draw calls and its present, so no GL rasterisation is issued at all.
+     *
+     * <p>On with the claimed window, because the frame is then presented by this renderer into
+     * the same window and the game's own draw is not merely invisible but wasted.
+     */
+    private static final boolean NO_GL_DRAWS =
+            Boolean.parseBoolean(System.getProperty("thermite.noGlDraws", "false"));
+
     private static final boolean DUAL_WINDOW =
             Boolean.parseBoolean(System.getProperty("thermite.dualWindow", "true"));
 
@@ -673,6 +682,8 @@ public final class WholeViewWindow {
         }
         device = SdlGpuDevice.create();
         sectionBuffers = new SectionBuffers(device);
+        GlSuppression.enable(NO_GL_DRAWS);
+        GlSuppression.report(log);
         window = device.createWindow("Thermite — Minecraft on SDL_GPU", WIDTH, HEIGHT);
         if (!SDL_INPUT) {
             input = dev.thermite.sdl.SdlGpuInput.create(window);
@@ -1641,7 +1652,7 @@ public final class WholeViewWindow {
                         + "weather {} frames ({} vertices last), "
                         + "entities {}/{} batches ({} vertices last), hand {} calls / {} in frame, particle facing min {}, delta {}, view {}, "
                         + "{} without a texture, "
-                        + "{} stale ({} calls), lightmap {}, fog {}, sky {}, clouds: {}, {}, input {}, "
+                        + "{} stale ({} calls), lightmap {}, fog {}, sky {}, clouds: {}, {}, {}, input {}, "
                         + "GUI {}, gizmos {} {} , pushes {}, "
                         + "heap {}, swapchain {}x{}, {} fps, {} ms per frame, gates {}",
                 frames, presented, skipped, visible, scene.sections(), layers,
@@ -1662,6 +1673,7 @@ public final class WholeViewWindow {
                 entities.callCounts(),
                 lightmapLayer.describe(), fogDescription(frame), SkyCapture.describe(),
                 clouds == null ? "no cloud pass" : clouds.describe(), CloudCapture.describe(),
+                GlSuppression.describe(),
                 SdlInputBridge.active() ? SdlInputBridge.describe() : "input from GLFW",
                 gui.describe(),
                 gizmos.describe(), GizmoCapture.describe(),
