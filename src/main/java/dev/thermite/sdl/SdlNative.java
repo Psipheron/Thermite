@@ -917,6 +917,26 @@ public final class SdlNative {
      * uses {@code first_vertex=0}). Easy to miss when wiring the FFM
      * signature.
      */
+    /**
+     * {@code void SDL_DrawGPUIndexedPrimitivesIndirect(SDL_GPURenderPass*,
+     * SDL_GPUBuffer* buffer, Uint32 offset, Uint32 draw_count)}.
+     *
+     * <p>{@code offset} is a byte offset into the buffer of packed
+     * {@code SDL_GPUIndexedIndirectDrawCommand} structs and {@code draw_count} is how many of
+     * them to execute. The structs have no pitch parameter since SDL 3.2: they are contiguous,
+     * {@link #SIZEOF_GPU_INDEXED_INDIRECT_DRAW_COMMAND} bytes each.
+     *
+     * <p>This is what collapses a frame of 600-800 section binds and draws into one call per
+     * render layer, which is the shape the whole terrain pass wants: every section shares one
+     * vertex buffer, one index buffer and one set of uniforms, and differs only in where its
+     * vertices start.
+     */
+    public static final MethodHandle SDL_DrawGPUIndexedPrimitivesIndirect = downcall(
+            "SDL_DrawGPUIndexedPrimitivesIndirect",
+            FunctionDescriptor.ofVoid(
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_INT, ValueLayout.JAVA_INT), SDL);
+
     public static final MethodHandle SDL_DrawGPUIndexedPrimitives = downcall(
             "SDL_DrawGPUIndexedPrimitives",
             FunctionDescriptor.ofVoid(
@@ -1775,6 +1795,20 @@ public final class SdlNative {
      * buffer pointer (8) + offset Uint32 (4) + 4 bytes trailing padding = 16.
      */
     public static final long SIZEOF_GPU_BUFFER_BINDING = 16L;
+
+    /**
+     * {@code SDL_GPUIndexedIndirectDrawCommand}: 20 bytes, tightly packed.
+     *
+     * <pre>
+     * offset  field            type
+     *      0  num_indices      Uint32
+     *      4  num_instances    Uint32
+     *      8  first_index      Uint32   element index into the index buffer
+     *     12  vertex_offset    Sint32   signed, in vertices
+     *     16  first_instance   Uint32
+     * </pre>
+     */
+    public static final long SIZEOF_GPU_INDEXED_INDIRECT_DRAW_COMMAND = 20L;
 
     /**
      * Size in bytes of the C struct {@code SDL_GPUTransferBufferLocation}:

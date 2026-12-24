@@ -284,8 +284,8 @@ public final class WholeViewWindow {
 
     private WholeViewScene scene;
 
-    /** One GPU vertex buffer per cached section mesh; see {@link SectionBuffers}. */
-    private SectionBuffers sectionBuffers;
+    /** Every visible section's vertices in one GPU buffer, drawn indirectly; see {@link SectionArena}. */
+    private SectionArena sectionBuffers;
     private WholeViewScene.Buffers buffers;
     private long lastBuildNanos;
 
@@ -818,7 +818,7 @@ public final class WholeViewWindow {
             return false;
         }
         device = SdlGpuDevice.create();
-        sectionBuffers = new SectionBuffers(device);
+        sectionBuffers = new SectionArena(device);
         GlSuppression.enable(NO_GL_DRAWS);
         GlSuppression.report(log);
         if (CLAIMED_WINDOW) {
@@ -1098,7 +1098,7 @@ public final class WholeViewWindow {
         if (rebuilt == null) {
             return false;
         }
-        WholeViewScene.Buffers fresh = rebuilt.upload(device, sectionBuffers);
+        WholeViewScene.Buffers fresh = rebuilt.upload(device, sectionBuffers, uploads);
         if (buffers != null) {
             buffers.close();
         }
@@ -1138,6 +1138,7 @@ public final class WholeViewWindow {
         // The push counter covers this pass: what one frame's worth of passes costs
         // in uniform pushes, against the four per slot that take effect.
         WholeViewScene.resetPushes();
+        sectionBuffers.beginFrame();
         entities.uploads(uploads);
         entities.beginFrame();
         gui.uploads(uploads);
@@ -2002,7 +2003,7 @@ public final class WholeViewWindow {
         }
         log.info("Thermite: SDL window view — {} frames ({} presented, {} skipped), {} sections "
                         + "visible, {} drawn ({}; {} near plane, {} with no mesh), {} vertices, "
-                        + "{} stored meshes ({} KiB, {}), section buffers {} ({}, {} uploads), "
+                        + "{} stored meshes ({} KiB, {}), section arena {} ({}, {} uploads; {}), "
                         + "weather {} frames ({} vertices last), "
                         + "entities {}/{} batches ({} vertices last), hand {} calls / {} in frame, particle facing min {}, delta {}, view {}, "
                         + "{} without a texture, "
@@ -2016,8 +2017,9 @@ public final class WholeViewWindow {
                         - scene.nearPlane()), scene.vertexCount(), SectionMeshCapture.held(),
                 SectionMeshCapture.heldBytes() / 1024, SectionMeshCapture.describeBound(),
                 sectionBuffers == null ? -1 : sectionBuffers.bytes() / 1024 / 1024,
-                sectionBuffers == null ? "no cache" : "MiB on the GPU",
+                sectionBuffers == null ? "no arena" : "MiB on the GPU",
                 sectionBuffers == null ? 0 : sectionBuffers.uploads(),
+                sectionBuffers == null ? "none" : sectionBuffers.describe(),
                 weather.drawnFrames(),
                 weather.lastVertices(), entities.lastBatches(), entities.lastCaptured(),
                 entities.lastVertices(), HandCapture.calls(), entities.handInFrame(),

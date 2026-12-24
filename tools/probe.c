@@ -40,6 +40,7 @@ int main(void) {
     SZ(SDL_GPUBufferCreateInfo);
     SZ(SDL_GPUTransferBufferCreateInfo);
     SZ(SDL_GPUBufferBinding);
+    SZ(SDL_GPUIndexedIndirectDrawCommand);
     SZ(SDL_GPUTransferBufferLocation);
     SZ(SDL_GPUBufferRegion);
     SZ(SDL_GPUTextureCreateInfo);
@@ -175,6 +176,14 @@ int main(void) {
     printf("\n--- buffers/bindings/regions ---\n");
     OFF(SDL_GPUBufferBinding, buffer);
     OFF(SDL_GPUBufferBinding, offset);
+
+    printf("\n--- SDL_GPUIndexedIndirectDrawCommand (%zu) ---\n",
+            sizeof(SDL_GPUIndexedIndirectDrawCommand));
+    OFF(SDL_GPUIndexedIndirectDrawCommand, num_indices);
+    OFF(SDL_GPUIndexedIndirectDrawCommand, num_instances);
+    OFF(SDL_GPUIndexedIndirectDrawCommand, first_index);
+    OFF(SDL_GPUIndexedIndirectDrawCommand, vertex_offset);
+    OFF(SDL_GPUIndexedIndirectDrawCommand, first_instance);
     OFF(SDL_GPUTransferBufferLocation, transfer_buffer);
     OFF(SDL_GPUTransferBufferLocation, offset);
     OFF(SDL_GPUBufferRegion, buffer);

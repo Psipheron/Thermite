@@ -3,6 +3,7 @@ package dev.thermite;
 import dev.thermite.sdl.SdlGpuBuffer;
 import dev.thermite.sdl.SdlGpuCommandBuffer;
 import dev.thermite.sdl.SdlGpuDevice;
+import dev.thermite.sdl.SdlGpuFrameUploads;
 import dev.thermite.sdl.SdlGpuQuadIndex;
 import dev.thermite.sdl.SdlGpuRenderPass;
 import dev.thermite.sdl.SdlGpuShaderCompiler;
@@ -78,6 +79,8 @@ final class WholeViewScene {
     private final int[] indexLength;
     private final int[] layerFirst;
     private final int[] layerCounts;
+    /** How many of {@code drawn} the arena could hold this rebuild; the rest are not drawn. */
+    private int placedSections;
     private final int nearPlane;
     private final int verticesInFrame;
 
@@ -88,6 +91,7 @@ final class WholeViewScene {
         this.indexLength = indexLength;
         this.layerFirst = layerFirst;
         this.layerCounts = layerCounts;
+        this.placedSections = drawn.size();
         this.nearPlane = nearPlane;
         int vertices = 0;
         for (SectionMeshCapture.Captured mesh : drawn) {
@@ -277,15 +281,12 @@ final class WholeViewScene {
      * <p>The vertex side is not here any more: each section's vertices go to the GPU once,
      * in {@link SectionBuffers}, and are reused by every frame that draws that section.
      */
-    Buffers upload(SdlGpuDevice device, SectionBuffers sections) throws Throwable {
-        // Every section's vertices go to the GPU here, before the pass is recording: a
-        // buffer created inside the draw loop would acquire and submit a command buffer of
-        // its own mid-pass. Cache hits are a map lookup, so a rebuild only uploads the
-        // sections that are new.
-        for (SectionMeshCapture.Captured mesh : drawn) {
-            sections.buffer(mesh);
-        }
-        sections.retain(drawn);
+    Buffers upload(SdlGpuDevice device, SectionArena arena, SdlGpuFrameUploads frame)
+            throws Throwable {
+        // Every section's vertices go to the GPU here, before the pass is recording, and into
+        // one buffer: the arena appends the meshes it does not already hold and writes the
+        // frame's indirect draw commands. A rebuild uploads only what is new.
+        placedSections = arena.upload(drawn, frame);
         int largest = 0;
         for (SectionMeshCapture.Captured mesh : drawn) {
             largest = Math.max(largest, mesh.vertexCount());
@@ -379,16 +380,19 @@ final class WholeViewScene {
      * variant with {@code ALPHA_CUTOUT} defined, or a transparent atlas texel
      * becomes opaque black.
      */
-    void record(SdlGpuRenderPass pass, Buffers buffers, int layer, SectionBuffers sections)
+    void record(SdlGpuRenderPass pass, Buffers buffers, int layer, SectionArena arena)
             throws Throwable {
-        pass.bindIndexBuffer(buffers.indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
         int first = layerFirst[layer];
-        for (int i = first; i < first + layerCounts[layer]; i++) {
-            // Each section's vertices start at 0 in their own buffer, and every section
-            // uses the same quad pattern from index 0.
-            pass.bindVertexBuffers(0, sections.buffer(drawn.get(i)));
-            pass.drawIndexedPrimitives(indexLength[i], 1, 0, 0, 0);
+        int count = Math.min(layerCounts[layer], Math.max(0, placedSections - first));
+        if (count <= 0) {
+            return;
         }
+        // One bind of the arena, one bind of the shared quad index buffer, one call: the
+        // commands carry each section's index count and its base vertex in the arena.
+        pass.bindVertexBuffers(0, arena.vertexBuffer(), 0);
+        pass.bindIndexBuffer(buffers.indexBuffer, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+        pass.drawIndexedPrimitivesIndirect(arena.indirectBuffer(),
+                first * SectionArena.COMMAND_BYTES, count);
     }
 
     /** This frame's GPU buffers; close once the command buffer using them has finished. */

@@ -5,6 +5,7 @@ import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.platform.Window;
 
 import dev.thermite.sdl.SdlGpuDevice;
+import dev.thermite.sdl.SdlGpuFrameUploads;
 import dev.thermite.sdl.SdlGpuGraphicsPipeline;
 import dev.thermite.sdl.SdlGpuOffscreenTarget;
 import dev.thermite.sdl.SdlGpuRenderPass;
@@ -226,7 +227,8 @@ final class WholeViewRenderer {
             return false;
         }
         device = SdlGpuDevice.create();
-        sectionBuffers = new SectionBuffers(device);
+        sectionBuffers = new SectionArena(device);
+        uploads = new SdlGpuFrameUploads(device);
         compiler = SdlGpuShaderCompiler.create();
         target = SdlGpuOffscreenTarget.create(device, WIDTH, HEIGHT);
         frameByteSize = target.byteSize();
@@ -283,8 +285,11 @@ final class WholeViewRenderer {
         return true;
     }
 
-    /** One GPU vertex buffer per cached section mesh; see {@link SectionBuffers}. */
-    private SectionBuffers sectionBuffers;
+    /** Every visible section's vertices in one buffer, drawn indirectly; see {@link SectionArena}. */
+    private SectionArena sectionBuffers;
+
+    /** This frame's CPU to GPU copies: the arena's new sections and its draw commands. */
+    private SdlGpuFrameUploads uploads;
 
     /** Renders the frame and returns its RGBA pixels, or null when nothing is visible. */
     private float[] renderFrame(FrameState.Frame frame, BlockAtlas.Snapshot atlas)
@@ -300,7 +305,13 @@ final class WholeViewRenderer {
 
         // Buffers are released once the fence has been waited on, so nothing is
         // still in flight when the command buffer that read them is gone.
-        try (WholeViewScene.Buffers buffers = scene.upload(device, sectionBuffers);
+        // The arena's copies are submitted before the pass that reads them: this path records
+        // into a command buffer of its own, so the flush has to happen here rather than at the
+        // end of the frame.
+        sectionBuffers.beginFrame();
+        WholeViewScene.Buffers fresh = scene.upload(device, sectionBuffers, uploads);
+        uploads.flush("whole view geometry");
+        try (WholeViewScene.Buffers buffers = fresh;
              Arena arena = Arena.ofConfined()) {
             MemorySegment pixels = arena.allocate(frameByteSize);
             long t0 = System.nanoTime();
@@ -484,6 +495,8 @@ final class WholeViewRenderer {
         closeQuietly(compiler);
         closeQuietly(sectionBuffers);
         sectionBuffers = null;
+        closeQuietly(uploads);
+        uploads = null;
         closeQuietly(device);
     }
 

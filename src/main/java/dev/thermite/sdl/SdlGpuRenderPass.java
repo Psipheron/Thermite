@@ -442,6 +442,29 @@ public final class SdlGpuRenderPass {
     }
 
     /**
+     * Executes {@code drawCount} packed {@code SDL_GPUIndexedIndirectDrawCommand} structs from
+     * {@code buffer}, starting at {@code offsetBytes}.
+     *
+     * <p>This is what draws a whole render layer of terrain in one call: every section shares this
+     * pass's vertex buffer and index buffer, and the command structs carry each section's index
+     * count and base vertex. The structs must be contiguous, 20 bytes each, in a buffer created
+     * with {@link SdlNative#SDL_GPU_BUFFERUSAGE_INDIRECT}.
+     */
+    public void drawIndexedPrimitivesIndirect(SdlGpuBuffer buffer, int offsetBytes, int drawCount)
+            throws Throwable {
+        checkLive();
+        if (drawCount <= 0) {
+            return;
+        }
+        if (indexBufferHandle == null) {
+            throw new IllegalStateException(
+                    "drawIndexedPrimitivesIndirect requires a preceding bindIndexBuffer call");
+        }
+        SDL_DrawGPUIndexedPrimitivesIndirect.invokeExact(
+                handle, buffer.handle(), offsetBytes, drawCount);
+    }
+
+    /**
      * Issues an indexed draw of {@code numIndices} primitives. Requires
      * a preceding {@link #bindIndexBuffer} call on this render pass.
      *
