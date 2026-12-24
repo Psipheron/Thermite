@@ -160,6 +160,9 @@ public final class WholeViewWindow {
      */
     private static final long REBUILD_INTERVAL_NANOS = 250_000_000L;
 
+    /** The section-mesh generation the current geometry was built from. */
+    private long builtGeneration = -1;
+
     private final Logger log;
     private boolean started;
     private boolean finished;
@@ -1011,11 +1014,19 @@ public final class WholeViewWindow {
      * command buffer that used them has finished.
      */
     private boolean ensureGeometry(FrameState.Frame frame) throws Throwable {
+        long generation = SectionMeshCapture.generation();
         if (buffers != null) {
             if (WholeViewScene.signature(frame) == scene.signature()) {
+                builtGeneration = generation;
                 return true;
             }
-            if (System.nanoTime() - lastBuildNanos < REBUILD_INTERVAL_NANOS) {
+            // A section whose mesh the game rebuilt - a block placed or broken - is drawn at once.
+            // The interval below exists for the other kind of change: a camera move that brings a
+            // different set of sections into view, where repacking two million vertices per frame
+            // is exactly what the cache is there to prevent. Throttling both was a quarter of a
+            // second between putting a block down and seeing it, while the server already had it.
+            boolean meshChanged = generation != builtGeneration;
+            if (!meshChanged && System.nanoTime() - lastBuildNanos < REBUILD_INTERVAL_NANOS) {
                 return true;   // keep the last frame's geometry; see REBUILD_INTERVAL_NANOS
             }
         }
@@ -1030,6 +1041,7 @@ public final class WholeViewWindow {
         buffers = fresh;
         scene = rebuilt;
         lastBuildNanos = System.nanoTime();
+        builtGeneration = SectionMeshCapture.generation();
         return true;
     }
 

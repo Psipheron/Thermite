@@ -63,6 +63,24 @@ public final class SectionMeshCapture {
     private static long evictions;
 
     /**
+     * Bumped every time a mesh is stored, i.e. every time the game rebuilt a section.
+     *
+     * <p>This is the difference between "the camera moved and a different set of sections is
+     * visible" - which the geometry rebuild is allowed to lag behind, because repacking two
+     * million vertices per frame is what it exists to avoid - and "a block was placed, so a
+     * section's mesh is different". The second has to be drawn at once: the player is looking at
+     * the block they just put down, and the server already believes it is there.
+     */
+    private static long generation;
+
+    /** How many times a section mesh has been stored since the process started. */
+    public static long generation() {
+        synchronized (MESHES) {
+            return generation;
+        }
+    }
+
+    /**
      * How much of the heap the mesh copies may take: a quarter of it, at most 256 MiB and at
      * least 64 MiB, or {@code -Dthermite.sectionMeshCacheMiB}.
      *
@@ -161,6 +179,7 @@ public final class SectionMeshCapture {
         synchronized (MESHES) {
             Key key = new Key(x, y, z, layer);
             Captured previous = MESHES.put(key, captured);
+            generation++;
             if (previous != null) {
                 meshBytes -= previous.vertices().length;
             }
