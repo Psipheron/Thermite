@@ -204,11 +204,37 @@ public final class WholeViewWindow {
     private long guiNanos;
     private long acquireNanos;
 
+    /** Capture cost and allocations per frame: both run before anything is recorded. */
+    private long captureGuiNanos;
+    private long captureGuiBytes;
+    private long captureEntitiesNanos;
+    private long captureEntitiesBytes;
+
+    /** Bytes this thread has allocated so far, or 0 when the JVM cannot say. */
+    private static long allocated() {
+        return THREADS == null ? 0
+                : THREADS.getThreadAllocatedBytes(Thread.currentThread().getId());
+    }
+
     /** When the previous frame entered the hook, for the frame period it was called at. */
     private long lastHookEntryNanos;
     /** The frame periods of the reporting interval, sorted at the line so they can be read. */
     private final long[] periods = new long[1024];
     private int periodCount;
+    /**
+     * The render thread's allocation counter, for the figure that decides whether a player
+     * without ZGC sees pauses.
+     *
+     * <p>G1's stop-the-world collections are made of allocation: an idle young generation is not
+     * collected. So "how many bytes does a frame allocate on the render thread" is the number that
+     * says whether the hitches will come back for someone running the default flags - and it can
+     * only be read per thread, which is why it is here and not in a heap summary.
+     */
+    private static final com.sun.management.ThreadMXBean THREADS =
+            java.lang.management.ManagementFactory.getThreadMXBean()
+                    instanceof com.sun.management.ThreadMXBean threads ? threads : null;
+    private long allocatedAtReport = -1;
+
     /** Collection count and time at the last progress line; -1 until the first line reads them. */
     private long gcCountAtReport = -1;
     private long gcMillisAtReport;
@@ -1140,9 +1166,17 @@ public final class WholeViewWindow {
         WholeViewScene.resetPushes();
         sectionBuffers.beginFrame();
         entities.uploads(uploads);
+        long captureStarted = System.nanoTime();
+        long captureAllocated = allocated();
         entities.beginFrame();
+        captureEntitiesNanos += System.nanoTime() - captureStarted;
+        captureEntitiesBytes += allocated() - captureAllocated;
         gui.uploads(uploads);
+        captureStarted = System.nanoTime();
+        captureAllocated = allocated();
         gui.beginFrame();
+        captureGuiNanos += System.nanoTime() - captureStarted;
+        captureGuiBytes += allocated() - captureAllocated;
         // This frame's lightmap first: an earlier pass in the same command buffer, so
         // the world below samples this frame's table rather than the last one's.
         lightmapLayer.render(present.commandBuffer());
@@ -1898,6 +1932,30 @@ public final class WholeViewWindow {
      * a run of frames that take twice as long as the rest has a candidate cause that is neither
      * the game nor the GPU, and this is the number that says whether it is the collector.
      */
+    /**
+     * Bytes the render thread allocated per frame since the last line.
+     *
+     * <p>Only the render thread: the game's own worker threads and the client tick are not this
+     * renderer's allocations, and mixing them in would hide a frame loop that allocates.
+     */
+    private String allocationDescription() {
+        if (THREADS == null) {
+            return "allocation not measured on this JVM";
+        }
+        if (!THREADS.isThreadAllocatedMemoryEnabled()) {
+            THREADS.setThreadAllocatedMemoryEnabled(true);
+        }
+        long now = THREADS.getThreadAllocatedBytes(Thread.currentThread().getId());
+        if (now < 0 || allocatedAtReport < 0 || hookFrames == 0) {
+            allocatedAtReport = now;
+            return "allocation counters starting";
+        }
+        long perFrame = (now - allocatedAtReport) / hookFrames;
+        allocatedAtReport = now;
+        return String.format(java.util.Locale.ROOT, "render thread allocates %.1f kB a frame",
+                perFrame / 1024.0);
+    }
+
     private String gcDescription() {
         long count = 0;
         long millis = 0;
@@ -1943,7 +2001,11 @@ public final class WholeViewWindow {
                 cloudNanos / 1e6 / count, weatherNanos / 1e6 / count,
                 entityNanos / 1e6 / count, gizmoNanos / 1e6 / count,
                 handNanos / 1e6 / count, guiNanos / 1e6 / count,
-                acquireNanos / 1e6 / count);
+                acquireNanos / 1e6 / count)
+                + String.format(java.util.Locale.ROOT,
+                        "; captured entities %.2f ms/%.0f kB, GUI %.2f ms/%.0f kB",
+                        captureEntitiesNanos / 1e6 / count, captureEntitiesBytes / 1024.0 / count,
+                        captureGuiNanos / 1e6 / count, captureGuiBytes / 1024.0 / count);
     }
 
     private void report() {
@@ -1975,6 +2037,7 @@ public final class WholeViewWindow {
         // The descriptions come first: all three read the counters the resets below clear.
         String period = periodDescription();
         String collections = gcDescription();
+        String allocation = allocationDescription();
         String stages = stagesDescription();
         reportNanos = now;
         hookFramesAtReport = frames;
@@ -1991,6 +2054,10 @@ public final class WholeViewWindow {
         handNanos = 0;
         guiNanos = 0;
         acquireNanos = 0;
+        captureGuiNanos = 0;
+        captureGuiBytes = 0;
+        captureEntitiesNanos = 0;
+        captureEntitiesBytes = 0;
         FrameState.Frame frame = FrameState.latest();
         int visible = frame == null ? 0 : frame.visible().size();
         StringBuilder layers = new StringBuilder();
@@ -2011,7 +2078,7 @@ public final class WholeViewWindow {
                         + "GUI {}, gizmos {} {} , pushes {}, "
                         + "heap {}, swapchain {}x{}, {} fps this second ({} since start, {} ms "
                         + "per frame), our hook {} ms a frame ({} ms of it geometry), {}, {}, "
-                        + "{}, {}, gates {}",
+                        + "{}, {}, {}, gates {}",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
                         - scene.nearPlane()), scene.vertexCount(), SectionMeshCapture.held(),
@@ -2041,7 +2108,8 @@ public final class WholeViewWindow {
                 Math.round(1000.0 / Math.max(1.0, recentFps)),
                 String.format(java.util.Locale.ROOT, "%.2f", hookMs),
                 String.format(java.util.Locale.ROOT, "%.2f", geometryMs),
-                period, collections, stages, uploads == null ? "uploads none" : uploads.describe(),
+                period, collections, allocation, stages,
+                uploads == null ? "uploads none" : uploads.describe(),
                 stalledText());
     }
 

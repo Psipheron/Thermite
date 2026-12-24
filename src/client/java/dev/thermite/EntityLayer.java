@@ -314,10 +314,18 @@ final class EntityLayer implements AutoCloseable {
         boolean translucent = blend || kind == EntityCapture.Kind.ITEM
                 || kind == EntityCapture.Kind.PARTICLE;
         boolean depthTest = !noDepth && !(kind == EntityCapture.Kind.PARTICLE && !PARTICLE_DEPTH);
+        long started = System.nanoTime();
         SdlGpuGraphicsPipeline created = device.createGraphicsPipeline(topology,
                 colourFormat, depthFormat, input,
                 program.vs, program.fs, SDL_GPU_CULLMODE_NONE,
                 /* blend= */ translucent, /* depthWrite= */ !translucent, depthTest);
+        long tookMillis = (System.nanoTime() - started) / 1_000_000L;
+        if (tookMillis >= 4) {
+            log.warn("Thermite: entity pipeline {} built in {} ms mid-frame", program.name,
+                    tookMillis);
+        } else {
+            log.info("Thermite: entity pipeline {} built in {} ms", program.name, tookMillis);
+        }
         program.pipelines.put(description, created);
         program.pipeline = created;
         program.pipelineLayout = description;

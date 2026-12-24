@@ -34,6 +34,17 @@ public final class SdlGpuFrameUploads implements AutoCloseable {
 
     private static final int INITIAL_COPIES = 16;
 
+    /**
+     * How many transfer buffers the ring holds.
+     *
+     * <p>Four is two more than the frames that can be in flight, so the buffer a flush takes has
+     * finished with the GPU by the time it comes round again. A single buffer would have to be
+     * waited for; a fresh buffer every frame asks the driver for staging memory and gives it back
+     * every frame, which is a driver allocation inside the render loop - the thing the ring
+     * exists to stop.
+     */
+    private static final int RING = 4;
+
     private final SdlGpuDevice device;
 
     /** The staged bytes of every queued copy, back to back, reused from frame to frame. */
@@ -45,6 +56,11 @@ public final class SdlGpuFrameUploads implements AutoCloseable {
     private int[] targetOffsets = new int[INITIAL_COPIES];
     private int[] arenaOffsets = new int[INITIAL_COPIES];
     private int[] lengths = new int[INITIAL_COPIES];
+
+    /** The persistent ring, allocated on first use and grown to the largest flush since. */
+    private final SdlGpuTransferBuffer[] ring = new SdlGpuTransferBuffer[RING];
+    private int ringBytes;
+    private int ringNext;
 
     /** What the last flush cost, and how many copies it carried, for the progress line. */
     private long lastFlushNanos;
@@ -125,9 +141,11 @@ public final class SdlGpuFrameUploads implements AutoCloseable {
         long started = System.nanoTime();
         int copies = count;
         int bytes = used;
-        try (SdlGpuTransferBuffer staging = device.createTransferBuffer(
-                SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, used)) {
-            MemorySegment mapped = staging.map(false);
+        SdlGpuTransferBuffer staging = staging(used);
+        try {
+            // cycle = true: this buffer's previous contents are not wanted, which is what lets
+            // SDL rename its storage instead of waiting for the GPU to finish with it.
+            MemorySegment mapped = staging.map(true);
             try {
                 // One bulk copy rather than a write per queued segment: the segments are already
                 // adjacent in the arena, and this is the same memcpy the single upload used.
@@ -173,6 +191,31 @@ public final class SdlGpuFrameUploads implements AutoCloseable {
                 lastCopies, millis(lastFlushNanos), lastBytes / 1024.0);
     }
 
+    /**
+     * The ring's next transfer buffer, at least {@code bytes} long.
+     *
+     * <p>The whole ring is replaced when a flush needs more than it holds: a buffer that is too
+     * small cannot be split, and the frames that need the bigger one are the ones that will keep
+     * needing it.
+     */
+    private SdlGpuTransferBuffer staging(int bytes) throws Throwable {
+        if (ringBytes < bytes) {
+            for (int i = 0; i < RING; i++) {
+                if (ring[i] != null) {
+                    ring[i].close();
+                    ring[i] = null;
+                }
+            }
+            ringBytes = Math.max(bytes, ringBytes * 2);
+            return staging(bytes);
+        }
+        int slot = ringNext++ % RING;
+        if (ring[slot] == null) {
+            ring[slot] = device.createTransferBuffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, ringBytes);
+        }
+        return ring[slot];
+    }
+
     private static String millis(long nanos) {
         return String.format(java.util.Locale.ROOT, "%.2f", nanos / 1_000_000.0);
     }
@@ -206,5 +249,12 @@ public final class SdlGpuFrameUploads implements AutoCloseable {
     @Override
     public void close() {
         clear();
+        for (int i = 0; i < RING; i++) {
+            if (ring[i] != null) {
+                ring[i].close();
+                ring[i] = null;
+            }
+        }
+        ringBytes = 0;
     }
 }

@@ -686,11 +686,22 @@ final class GuiLayer implements AutoCloseable {
         if (existing != null) {
             return existing;
         }
+        // Timed, because a pipeline built mid-frame is a shader compile on the render thread:
+        // the first frame that opens a screen pays for every pipeline the HUD never used. The
+        // number decides whether pre-warming is worth its startup cost, rather than assuming it.
+        long started = System.nanoTime();
         SdlGpuGraphicsPipeline created = device.createGraphicsPipeline(
                 SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, colourFormat, depthFormat,
                 batch.layout().toVertexInput(program.compiled[0].reflection().inputs()),
                 program.vs, program.fs, SDL_GPU_CULLMODE_NONE, blend,
                 /* depthWrite= */ false, /* depthTest= */ false);
+        long tookMillis = (System.nanoTime() - started) / 1_000_000L;
+        if (tookMillis >= 4) {
+            log.warn("Thermite: GUI pipeline {} built in {} ms mid-frame", program.name,
+                    tookMillis);
+        } else {
+            log.info("Thermite: GUI pipeline {} built in {} ms", program.name, tookMillis);
+        }
         pipelines.put(key, created);
         return created;
     }
