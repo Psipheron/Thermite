@@ -2125,12 +2125,22 @@ public final class WholeViewWindow {
      * collection is the only way to tell them apart, which is why it is here and not
      * left to a profiler: it has to be the same process that drew the frames.
      */
+    /**
+     * Whether this reporting line forces a collection to measure the live set.
+     *
+     * <p>Off by default, and it was on: a full collection every ten seconds is a hitch in the very
+     * thing being measured, and a player watching the window sees a stutter on a ten-second
+     * clock. The live-set figure is worth having when memory is the question -
+     * {@code -Dthermite.heapProbe=true} - and not otherwise.
+     */
+    private static final boolean HEAP_PROBE = Boolean.getBoolean("thermite.heapProbe");
+
     private String heapDescription() {
         Runtime runtime = Runtime.getRuntime();
         long usedMiB = (runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024);
         long maxMiB = runtime.maxMemory() / (1024 * 1024);
         long now = System.nanoTime();
-        if (now - lastCollectionNanos < 10_000_000_000L) {
+        if (!HEAP_PROBE || now - lastCollectionNanos < 10_000_000_000L) {
             return usedMiB + "/" + maxMiB + " MiB";
         }
         lastCollectionNanos = now;
