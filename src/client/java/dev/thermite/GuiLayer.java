@@ -919,6 +919,19 @@ final class GuiLayer implements AutoCloseable {
      * That is the flash that came with every GUI update: it is not a bug in the SDL
      * drawing, it is a GL call made at a point where nothing owned the GL state.
      */
+    /**
+     * PNG dumps started since the process began, counted for the slow-frame line.
+     *
+     * <p>Each one is a GL readback plus a PNG encode and decode on the render thread - 0.3-9.5 ms
+     * measured per texture - so a frame that took 15 ms with one of these in it has its cause,
+     * and a frame that took 15 ms without one does not.
+     */
+    private int dumps;
+
+    int dumps() {
+        return dumps;
+    }
+
     void serviceTextures() {
         if (requested.isEmpty()) {
             return;
@@ -929,6 +942,7 @@ final class GuiLayer implements AutoCloseable {
                 Path dir = pendingDumps.get(source);
                 if (dir == null) {
                     Path created = Files.createTempDirectory("thermite-gui-texture");
+                    dumps++;
                     TextureUtil.writeAsPNG(created, name(source), source, 0,
                             IntUnaryOperator.identity());
                     pendingDumps.put(source, created);

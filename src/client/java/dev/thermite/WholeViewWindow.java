@@ -216,6 +216,13 @@ public final class WholeViewWindow {
                 : THREADS.getThreadAllocatedBytes(Thread.currentThread().getId());
     }
 
+    /** What shared this thread with the last frame, for the slow-frame line. */
+    private int ticksSinceFrame;
+    private int dumpsAtLastFrame;
+    private long geometryAtLastFrame;
+    /** One slow-frame line per distinct cost band, so a stutter is reported once, not per frame. */
+    private static final java.util.Set<Long> SLOW_FRAMES = new java.util.HashSet<>();
+
     /** When the previous frame entered the hook, for the frame period it was called at. */
     private long lastHookEntryNanos;
     /** The frame periods of the reporting interval, sorted at the line so they can be read. */
@@ -632,7 +639,24 @@ public final class WholeViewWindow {
             hookNanos += hookEnded - hookStarted;
             hookFrames++;
             if (lastHookEntryNanos != 0 && periodCount < periods.length) {
-                periods[periodCount++] = hookStarted - lastHookEntryNanos;
+                long period = hookStarted - lastHookEntryNanos;
+                periods[periodCount++] = period;
+                // A frame that took more than three times the median is the thing being felt, and
+                // "the renderer is slow" and "the game was slow around us" are distinguishable:
+                // the hook's own time is measured, and the tick and the texture dumps that share
+                // this thread are counted.
+                if (period > 12_000_000L && SLOW_FRAMES.add(period / 4_000_000L)) {
+                    log.info("Thermite: slow frame — {} ms total, {} ms of it this renderer, "
+                                    + "{} client ticks and {} texture dumps since the last frame, "
+                                    + "geometry {} ms",
+                            period / 1_000_000L, (hookEnded - hookStarted) / 1_000_000L,
+                            ticksSinceFrame, (gui == null ? -1 : gui.dumps())
+                                    - dumpsAtLastFrame,
+                            (geometryNanos - geometryAtLastFrame) / 1_000_000L);
+                }
+                geometryAtLastFrame = geometryNanos;
+                ticksSinceFrame = 0;
+                dumpsAtLastFrame = gui == null ? 0 : gui.dumps();
             }
             lastHookEntryNanos = hookStarted;
         }
@@ -647,6 +671,7 @@ public final class WholeViewWindow {
         if (finished) {
             return;
         }
+        ticksSinceFrame++;
         Minecraft minecraft = Minecraft.getInstance();
         if (gui != null) {
             // Between frames, on the same thread: the only place the game's own GL

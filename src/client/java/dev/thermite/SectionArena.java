@@ -65,6 +65,17 @@ final class SectionArena implements AutoCloseable {
     private SdlGpuBuffer indirect;
     private int indirectCapacity;
 
+    /**
+     * Holes left by sections that left the view, as {offset, bytes}.
+     *
+     * <p>Without this the buffer is a bump allocator: every section that arrives takes new space
+     * and the space of every section that leaves is never reused, so the arena fills, resets and
+     * re-uploads everything the frame can see - measured at 56 epochs and one 27 ms frame in a run
+     * that was otherwise 2-3 ms. A section that leaves the view frees its region and the next one
+     * that arrives takes it.
+     */
+    private final java.util.List<int[]> free = new java.util.ArrayList<>();
+
     /** A bake scratch, grown to the largest section and reused. */
     private byte[] bake = new byte[0];
 
@@ -107,6 +118,7 @@ final class SectionArena implements AutoCloseable {
         if (pitch < 0) {
             pitch = drawn.get(0).layout().pitch();
         }
+        sweep(drawn);
         long needed = 0;
         for (SectionMeshCapture.Captured mesh : drawn) {
             if (!regions.containsKey(mesh)) {
@@ -145,7 +157,34 @@ final class SectionArena implements AutoCloseable {
         return placed;
     }
 
-    /** The base vertex for one mesh, appending it to the buffer if it is not there yet. */
+    /**
+     * Frees the regions of sections this frame does not draw.
+     *
+     * <p>Keyed by the captured mesh, like the map itself: the game hands over a new object when it
+     * rebuilds a section, so a rebuilt section's old region is freed here and its new one is
+     * appended - which is also why a rebuilt section is uploaded rather than silently reused.
+     */
+    private void sweep(java.util.List<SectionMeshCapture.Captured> drawn) {
+        if (regions.isEmpty()) {
+            return;
+        }
+        java.util.Set<SectionMeshCapture.Captured> live =
+                java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        live.addAll(drawn);
+        var iterator = regions.entrySet().iterator();
+        while (iterator.hasNext()) {
+            var entry = iterator.next();
+            if (!live.contains(entry.getKey())) {
+                free.add(new int[] {entry.getValue().byteOffset(), entry.getValue().bytes()});
+                iterator.remove();
+            }
+        }
+        if (free.size() > 1) {
+            free.sort((a, b) -> Integer.compare(a[0], b[0]));
+        }
+    }
+
+    /** The base vertex for one mesh, taking a free hole or appending, if it is not there yet. */
     private int region(SectionMeshCapture.Captured mesh, SdlGpuFrameUploads frame) {
         Region existing = regions.get(mesh);
         if (existing != null) {
@@ -164,9 +203,13 @@ final class SectionArena implements AutoCloseable {
             }
             return -1;
         }
-        int offset = (used + pitch - 1) / pitch * pitch;
-        if (offset + bytes > capacity) {
-            return -1;
+        int offset = takeFree(bytes);
+        if (offset < 0) {
+            offset = (used + pitch - 1) / pitch * pitch;
+            if (offset + bytes > capacity) {
+                return -1;
+            }
+            used = offset + bytes;
         }
         if (bake.length < bytes) {
             bake = new byte[Math.max(bytes, bake.length * 2)];
@@ -178,7 +221,6 @@ final class SectionArena implements AutoCloseable {
         frame.buffer(vertices, offset, bake, 0, bytes, "section vertices");
         int base = offset / pitch;
         regions.put(mesh, new Region(offset, base, bytes));
-        used = offset + bytes;
         uploads++;
         uploadedBytes += bytes;
         return base;
@@ -222,6 +264,25 @@ final class SectionArena implements AutoCloseable {
         into[at + 3] = (byte) (value >>> 24);
     }
 
+    /** A hole big enough for {@code bytes}, at a vertex-aligned offset, or -1. */
+    private int takeFree(int bytes) {
+        int wanted = aligned(bytes);
+        for (int i = 0; i < free.size(); i++) {
+            int[] hole = free.get(i);
+            if (hole[1] >= wanted) {
+                int offset = hole[0];
+                int left = hole[1] - wanted;
+                if (left >= pitch) {
+                    free.set(i, new int[] {offset + wanted, left});
+                } else {
+                    free.remove(i);
+                }
+                return offset;
+            }
+        }
+        return -1;
+    }
+
     private int aligned(int bytes) {
         return (bytes + pitch - 1) / pitch * pitch;
     }
@@ -252,6 +313,7 @@ final class SectionArena implements AutoCloseable {
     /** Bumps the epoch: everything the buffer holds becomes waste and the map starts empty. */
     private void reset() {
         regions.clear();
+        free.clear();
         used = 0;
         resets++;
     }
@@ -308,9 +370,10 @@ final class SectionArena implements AutoCloseable {
     /** What the arena is, for the progress line. */
     String describe() {
         return String.format(java.util.Locale.ROOT,
-                "%d MiB of %d MiB, %d uploads (%d MiB) of %d misses, %d hits, %d epochs",
+                "%d MiB of %d MiB, %d uploads (%d MiB) of %d misses, %d hits, %d epochs, "
+                        + "%d holes",
                 used / (1024 * 1024), capacity / (1024 * 1024), uploads,
-                uploadedBytes / (1024 * 1024), misses, hits, resets + 1);
+                uploadedBytes / (1024 * 1024), misses, hits, resets + 1, free.size());
     }
 
     @Override
