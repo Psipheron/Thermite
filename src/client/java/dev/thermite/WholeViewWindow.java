@@ -6,6 +6,7 @@ import dev.thermite.glsl.GlslPrep;
 import dev.thermite.glsl.MinecraftShaderCorpus;
 import dev.thermite.sdl.SdlGpuCommandBuffer;
 import dev.thermite.sdl.SdlGpuDevice;
+import dev.thermite.sdl.SdlGpuFrameUploads;
 import dev.thermite.sdl.SdlGpuGraphicsPipeline;
 import dev.thermite.sdl.SdlGpuOffscreenTarget;
 import dev.thermite.sdl.SdlGpuRenderPass;
@@ -235,6 +236,15 @@ public final class WholeViewWindow {
     private long lastPresentReportNanos;
     private int lastPresentWidth;
     private int lastPresentHeight;
+    /**
+     * This frame's queue of CPU → GPU copies, flushed once per frame.
+     *
+     * <p>Every small dynamic piece of the frame - the sky fill's colour, the marker's, the sun
+     * and moon's vertices - used to arrive as its own command buffer submission, because
+     * SDL_GPU cannot write GPU memory from the CPU. Batching them is what turns four
+     * submissions a frame into one.
+     */
+    private SdlGpuFrameUploads uploads;
     private SdlGpuSwapchain swapchain;
     private SdlGpuShaderCompiler compiler;
     private SdlGpuShaderCompiler.Compiled[] compiled;
@@ -987,6 +997,7 @@ public final class WholeViewWindow {
         gui = GuiLayer.create(log, device, compiler, sampler, lightmap,
                 device.preferredDepthStencilFormat());
 
+        uploads = new SdlGpuFrameUploads(device);
         swapchain = new SdlGpuSwapchain(device, window);
         started = true;
         startNanos = System.nanoTime();
@@ -1142,10 +1153,10 @@ public final class WholeViewWindow {
         try {
             recordFrame(pass, frame, viewport(present.width(), present.height(), frame),
                     swapFormat, present.width(), present.height(), true, !skyOnly, drawClouds,
-                    drawGizmos, sky, pipelines, sampler);
+                    drawGizmos, uploads, sky, pipelines, sampler);
             int[] marker = marker(present.width(), present.height());
             pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
-            sky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
+            sky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f, uploads);
             pass.end();
             ended = true;
         } finally {
@@ -1158,6 +1169,10 @@ public final class WholeViewWindow {
                 }
             }
         }
+        // After the pass is recorded and before the frame is submitted: copies take effect only
+        // for the command buffers submitted after them, so this is the one moment that is both
+        // late enough to carry every layer's data and early enough to be seen by them.
+        uploads.flush("frame geometry");
     }
 
     /**
@@ -1186,13 +1201,18 @@ public final class WholeViewWindow {
     private void recordFrame(SdlGpuRenderPass pass, FrameState.Frame frame, int[] viewport,
                              int format, int width, int height, boolean withGui,
                              boolean terrain, boolean drawClouds, boolean drawGizmos,
-                             SolidFill fill, TerrainPipelines layers, SdlGpuSampler textures)
+                             SdlGpuFrameUploads frameUploads, SolidFill fill,
+                             TerrainPipelines layers, SdlGpuSampler textures)
             throws Throwable {
         pass.setViewport(viewport[0], viewport[1], viewport[2], viewport[3], 0f, 1f);
         long skyStarted = System.nanoTime();
         float[] skyColour = skyFillColour(frame);
         if (skyColour != null) {
-            fill.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f);
+            if (frameUploads == null) {
+                fill.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f);
+            } else {
+                fill.draw(pass, skyColour[0], skyColour[1], skyColour[2], 1f, frameUploads);
+            }
             if (fill == sky) {
                 // Over the fill and under the discs: `core/sky` is the sky colour put
                 // through the fog with FogSkyEnd, so the disc is sky overhead and fog at the
@@ -1200,7 +1220,7 @@ public final class WholeViewWindow {
                 skyDisc.draw(pass, frame, atlas, skyColour);
                 if (skyLayer != null) {
                     // With the sky, before the terrain and the clouds: see the note below.
-                    skyLayer.draw(pass, frame, atlas);
+                    skyLayer.draw(pass, frame, atlas, frameUploads);
                 }
             }
         }
@@ -1490,7 +1510,7 @@ public final class WholeViewWindow {
         boolean drawGizmos = gizmos.prepare(device, frame);
         target.renderToRgba(CLEAR, (pass, w, h) -> {
             recordFrame(pass, frame, viewport, colourFormat, w, h, withGui, !skyOnly, drawClouds,
-                    drawGizmos, referenceSky, referencePipelines, textureSampler);
+                    drawGizmos, null, referenceSky, referencePipelines, textureSampler);
             int[] marker = marker(w, h);
             pass.setViewport(marker[0], marker[1], marker[2], marker[3], 0f, 1f);
             referenceSky.draw(pass, CLEAR.r(), CLEAR.g(), CLEAR.b(), 1f);
@@ -1968,7 +1988,7 @@ public final class WholeViewWindow {
                         + "GUI {}, gizmos {} {} , pushes {}, "
                         + "heap {}, swapchain {}x{}, {} fps this second ({} since start, {} ms "
                         + "per frame), our hook {} ms a frame ({} ms of it geometry), {}, {}, "
-                        + "{}, gates {}",
+                        + "{}, {}, gates {}",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
                         - scene.nearPlane()), scene.vertexCount(), SectionMeshCapture.held(),
@@ -1997,7 +2017,8 @@ public final class WholeViewWindow {
                 Math.round(1000.0 / Math.max(1.0, recentFps)),
                 String.format(java.util.Locale.ROOT, "%.2f", hookMs),
                 String.format(java.util.Locale.ROOT, "%.2f", geometryMs),
-                period, collections, stages, stalledText());
+                period, collections, stages, uploads == null ? "uploads none" : uploads.describe(),
+                stalledText());
     }
 
     /**
@@ -2086,6 +2107,8 @@ public final class WholeViewWindow {
         scene = null;
         closeQuietly(sectionBuffers);
         sectionBuffers = null;
+        closeQuietly(uploads);
+        uploads = null;
         closeQuietly(swapchain);
         closeQuietly(weather);
         closeQuietly(entities);

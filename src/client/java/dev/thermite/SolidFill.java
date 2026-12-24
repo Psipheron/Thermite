@@ -2,6 +2,7 @@ package dev.thermite;
 
 import dev.thermite.sdl.SdlGpuBuffer;
 import dev.thermite.sdl.SdlGpuDevice;
+import dev.thermite.sdl.SdlGpuFrameUploads;
 import dev.thermite.sdl.SdlGpuGraphicsPipeline;
 import dev.thermite.sdl.SdlGpuRenderPass;
 import dev.thermite.sdl.SdlGpuShader;
@@ -76,10 +77,31 @@ final class SolidFill implements AutoCloseable {
     private static final SdlGpuVertexFormat.Layout LAYOUT = SdlGpuVertexFormat.Layout.of(
             new SdlGpuVertexFormat.Element("Colour", SdlGpuVertexFormat.BufferType.FLOAT, 4));
 
+    /**
+     * How many fills' colours are held at once.
+     *
+     * <p>The colour is a vertex attribute, so a fill's colour has to be in a buffer before the
+     * pass draws it, and every copy this renderer queues lands before the pass that reads it.
+     * A frame fills twice - the sky and then the marker over it - and both draws read after
+     * both copies, so each needs its own buffer or the second colour would paint the first
+     * fill. Eight is far more than a frame uses and costs 8 * 3 * 16 bytes.
+     */
+    private static final int FILL_BUFFERS = 8;
+
     private final SdlGpuDevice device;
     private final SdlGpuShader vs;
     private final SdlGpuShader fs;
     private final SdlGpuGraphicsPipeline pipeline;
+    /** Persistent colour buffers, so a fill costs a copy rather than a buffer creation. */
+    private final SdlGpuBuffer[] fills = new SdlGpuBuffer[FILL_BUFFERS];
+    /**
+     * The colour each of those buffers already holds, so a frame that fills twice with the same
+     * colours - which is every frame in a still scene, and the marker every frame of all - queues
+     * no copy at all. A queued copy is a submission, and a submission per frame for a colour
+     * that has not changed is the cost this is here to avoid.
+     */
+    private final float[][] filled = new float[FILL_BUFFERS][];
+    private int fillSlot;
     private boolean closed;
 
     private SolidFill(SdlGpuDevice device, SdlGpuShader vs, SdlGpuShader fs,
@@ -123,13 +145,47 @@ final class SolidFill implements AutoCloseable {
             vs.close();
             throw t;
         }
-        return new SolidFill(device, vs, fs, pipeline);
+        SolidFill fill = new SolidFill(device, vs, fs, pipeline);
+        try {
+            for (int i = 0; i < FILL_BUFFERS; i++) {
+                fill.fills[i] = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, 3 * LAYOUT.pitch());
+            }
+        } catch (Throwable t) {
+            fill.close();
+            throw t;
+        }
+        return fill;
     }
 
     /**
      * Fills the pass's current viewport. The caller sets the viewport, so the fill
      * covers exactly that rectangle.
      */
+    /**
+     * Fills the pass's viewport, staging this colour into one of the persistent buffers and
+     * queueing its copy into {@code uploads}.
+     *
+     * <p>This is the frame's path. The one-shot {@link #draw(SdlGpuRenderPass, float, float,
+     * float, float)} below exists for the frame that is photographed once, where a submission
+     * of its own is cheaper than a second set of buffers.
+     */
+    void draw(SdlGpuRenderPass pass, float r, float g, float b, float a,
+              SdlGpuFrameUploads uploads) throws Throwable {
+        if (closed) {
+            throw new IllegalStateException("solid fill is closed");
+        }
+        int slot = fillSlot++ % FILL_BUFFERS;
+        SdlGpuBuffer vertices = fills[slot];
+        float[] colour = {r, g, b, a};
+        if (!java.util.Arrays.equals(filled[slot], colour)) {
+            filled[slot] = colour;
+            uploads.buffer(vertices, fill(r, g, b, a), "fill colour");
+        }
+        pass.bindGraphicsPipeline(pipeline.handle());
+        pass.bindVertexBuffers(0, vertices);
+        pass.drawPrimitives(3, 1, 0, 0);
+    }
+
     void draw(SdlGpuRenderPass pass, float r, float g, float b, float a) throws Throwable {
         if (closed) {
             throw new IllegalStateException("solid fill is closed");
@@ -169,6 +225,11 @@ final class SolidFill implements AutoCloseable {
             return;
         }
         closed = true;
+        for (int i = 0; i < FILL_BUFFERS; i++) {
+            if (fills[i] != null) {
+                fills[i].close();
+            }
+        }
         pipeline.close();
         vs.close();
         fs.close();

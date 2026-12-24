@@ -6,6 +6,7 @@ import dev.thermite.glsl.GlslPrep;
 import dev.thermite.glsl.MinecraftShaderCorpus;
 import dev.thermite.sdl.SdlGpuBuffer;
 import dev.thermite.sdl.SdlGpuDevice;
+import dev.thermite.sdl.SdlGpuFrameUploads;
 import dev.thermite.sdl.SdlGpuGraphicsPipeline;
 import dev.thermite.sdl.SdlGpuRenderPass;
 import dev.thermite.sdl.SdlGpuSampler;
@@ -88,6 +89,12 @@ final class SkyLayer implements AutoCloseable {
             """;
 
     /** Position (clip/NDC), UV0, Color: 24 bytes, and no UV2 because nothing samples the lightmap. */
+    /** The sun and the moon: two quads, eight vertices, twelve indices. */
+    private static final int MAX_QUADS = 2;
+
+    /** Both quads' indices: {@code (0,1,2, 2,3,0)} twice, the second quad's absolute. */
+    private static final short[] INDICES = {0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4};
+
     private static final SdlGpuVertexFormat.Layout LAYOUT = SdlGpuVertexFormat.Layout.of(
             new SdlGpuVertexFormat.Element("Position", SdlGpuVertexFormat.BufferType.FLOAT, 3),
             new SdlGpuVertexFormat.Element("UV0", SdlGpuVertexFormat.BufferType.FLOAT, 2),
@@ -104,12 +111,33 @@ final class SkyLayer implements AutoCloseable {
     private final Map<String, SdlGpuTexture> phases = new HashMap<>();
     private final SdlGpuSampler sampler;
     private final SdlGpuTexture lightmap;
+    /**
+     * The sun and moon's vertices and indices, held across frames.
+     *
+     * <p>The four corners are camera-relative, so the vertices change every frame and the copy
+     * does not; the indices never change. Creating two buffers and submitting two command
+     * buffers per frame for twenty-four bytes of indices was the shape of the whole layer's
+     * cost: measured at 0.23 ms of a 1.6 ms frame. The indices are uploaded once, both quads'
+     * worth, and a one-quad frame simply draws the first six.
+     */
+    private final SdlGpuBuffer quadVertices;
+    private final SdlGpuBuffer quadIndices;
+    /**
+     * The vertices the GPU already has, so a frame that does not move them copies nothing.
+     *
+     * <p>The quads are camera-relative in position and world-anchored in direction: standing
+     * still leaves them byte for byte identical, and the sun moves 0.001 rad over a whole run.
+     * Re-copying twenty-four bytes a frame is not the cost - paying a submission for it is,
+     * and a submission that carries nothing is the one thing that must not happen.
+     */
+    private byte[] uploadedVertices = new byte[0];
     private int drawnFrames;
 
     private SkyLayer(Logger log, SdlGpuDevice device, SdlGpuShader vs, SdlGpuShader fs,
                      SdlGpuShaderCompiler.Compiled[] compiled, SdlGpuGraphicsPipeline pipeline,
                      SdlGpuTexture sun, SdlGpuTexture moon, SdlGpuSampler sampler,
-                     SdlGpuTexture lightmap) {
+                     SdlGpuTexture lightmap, SdlGpuBuffer quadVertices,
+                     SdlGpuBuffer quadIndices) {
         this.log = log;
         this.device = device;
         this.vs = vs;
@@ -120,6 +148,8 @@ final class SkyLayer implements AutoCloseable {
         this.moon = moon;
         this.sampler = sampler;
         this.lightmap = lightmap;
+        this.quadVertices = quadVertices;
+        this.quadIndices = quadIndices;
     }
 
     static SkyLayer create(Logger log, SdlGpuDevice device, SdlGpuShaderCompiler compiler,
@@ -172,9 +202,38 @@ final class SkyLayer implements AutoCloseable {
         log.info("Thermite: sky layer ready — own shader pair, blocks vertex={} fragment={}, "
                         + "samplers {}, no uniform pushes", vsCompiled.uniformBlocks(),
                 fsCompiled.uniformBlocks(), fsCompiled.samplers());
+        SdlGpuBuffer quadVertices = null;
+        SdlGpuBuffer quadIndices = null;
+        try {
+            quadVertices = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX,
+                    MAX_QUADS * 4 * LAYOUT.pitch());
+            quadIndices = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX,
+                    MAX_QUADS * 6 * Short.BYTES);
+            // Both quads' indices, once: (0,1,2, 2,3,0) twice. The second quad's are absolute, so
+            // the second draw adds no vertex offset.
+            SdlGpuUpload.shorts(device, quadIndices, INDICES, "sky indices (once)");
+            var cmdbuf = device.acquireCommandBuffer();
+            var fence = cmdbuf.submitAndAcquireFence();
+            try {
+                cmdbuf.waitForFence(fence);
+            } finally {
+                SDL_ReleaseGPUFence.invokeExact(device.handle(), fence);
+            }
+        } catch (Throwable t) {
+            if (quadVertices != null) {
+                quadVertices.close();
+            }
+            if (quadIndices != null) {
+                quadIndices.close();
+            }
+            pipeline.close();
+            vs.close();
+            fs.close();
+            throw t;
+        }
         return new SkyLayer(log, device, vs, fs,
                 new SdlGpuShaderCompiler.Compiled[] {vsCompiled, fsCompiled}, pipeline, sun, moon,
-                sampler, lightmap);
+                sampler, lightmap, quadVertices, quadIndices);
     }
 
     /** The moon's sprite for one phase, from the celestials atlas's source directory. */
@@ -305,6 +364,17 @@ final class SkyLayer implements AutoCloseable {
     /** Draws the sun and moon for this frame, after the clouds and before the weather. */
     void draw(SdlGpuRenderPass pass, FrameState.Frame frame, BlockAtlas.Snapshot atlas)
             throws Throwable {
+        draw(pass, frame, atlas, null);
+    }
+
+    /**
+     * As above, staging this frame's vertices into {@code uploads} when it is not null.
+     *
+     * <p>The photographed frame passes null: it is recorded once, into a command buffer of its
+     * own, and a buffer per frame is simpler than a frame's worth of queued copies there.
+     */
+    void draw(SdlGpuRenderPass pass, FrameState.Frame frame, BlockAtlas.Snapshot atlas,
+              SdlGpuFrameUploads uploads) throws Throwable {
         SkyRenderState sky = SkyCapture.latest();
         if (sky == null || sun == null) {
             return;
@@ -347,17 +417,29 @@ final class SkyLayer implements AutoCloseable {
         if (quads == 0) {
             return;
         }
-        short[] indices = {0, 1, 2, 2, 3, 0, 4, 5, 6, 6, 7, 4};
-
-        SdlGpuBuffer vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, written);
-        SdlGpuBuffer indexBuffer = null;
-        try {
-            SdlGpuUpload.bytes(device, vertexBuffer, 0, vertices, 0, written, "sky vertices");
-            int indexCount = quads == 2 ? 12 : 6;
+        int indexCount = quads == 2 ? 12 : 6;
+        SdlGpuBuffer vertexBuffer;
+        SdlGpuBuffer indexBuffer;
+        boolean created;
+        if (uploads == null) {
+            vertexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, written);
             indexBuffer = device.createBuffer(SDL_GPU_BUFFERUSAGE_INDEX,
                     indexCount * Short.BYTES);
+            SdlGpuUpload.bytes(device, vertexBuffer, 0, vertices, 0, written, "sky vertices");
             SdlGpuUpload.shorts(device, indexBuffer,
-                    java.util.Arrays.copyOf(indices, indexCount), "sky indices");
+                    java.util.Arrays.copyOf(INDICES, indexCount), "sky indices");
+            created = true;
+        } else {
+            if (written != uploadedVertices.length
+                    || !java.util.Arrays.equals(uploadedVertices, 0, written, vertices, 0, written)) {
+                uploadedVertices = java.util.Arrays.copyOf(vertices, written);
+                uploads.buffer(quadVertices, 0, vertices, 0, written, "sky vertices");
+            }
+            vertexBuffer = quadVertices;
+            indexBuffer = quadIndices;
+            created = false;
+        }
+        try {
             // No uniform push at all: the vertices are already in clip space and the shader has no
             // blocks to fill. That is what lets this layer be drawn first, where vanilla draws the
             // sky, without spending one of the four pushes the terrain and the clouds need.
@@ -375,8 +457,8 @@ final class SkyLayer implements AutoCloseable {
             }
             drawnFrames++;
         } finally {
-            vertexBuffer.close();
-            if (indexBuffer != null) {
+            if (created) {
+                vertexBuffer.close();
                 indexBuffer.close();
             }
         }
@@ -565,6 +647,8 @@ final class SkyLayer implements AutoCloseable {
         pipeline.close();
         vs.close();
         fs.close();
+        quadVertices.close();
+        quadIndices.close();
         if (sun != null) {
             sun.close();
         }
