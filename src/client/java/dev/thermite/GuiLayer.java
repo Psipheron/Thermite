@@ -870,9 +870,11 @@ final class GuiLayer implements AutoCloseable {
                     continue;   // still in flight; the copy in use stays bound
                 }
                 try (NativeImage image = NativeImage.read(Files.newInputStream(png.get()))) {
+                    long readStarted = System.nanoTime();
                     SdlGpuTexture fresh = upload(image, name(source));
                     pendingDumps.remove(source);
                     requested.remove(source);
+                    long readNanos = System.nanoTime() - readStarted;
                     Uploaded uploaded = textures.put(source,
                             new Uploaded(fresh, System.nanoTime(), entry.getValue()));
                     if (uploaded != null) {
@@ -881,9 +883,13 @@ final class GuiLayer implements AutoCloseable {
                         // relies on the same deferral for its buffers.
                         uploaded.texture().close();
                     }
-                    log.info("Thermite: GUI texture {} {} at {}x{}", name(source),
-                            uploaded == null ? "uploaded" : "refreshed", image.getWidth(),
-                            image.getHeight());
+                    // The whole cost of getting a texture out of the game and into this
+                    // renderer: a GL readback, a PNG written to disk, a PNG decoded, and an
+                    // upload. It runs on the client tick, so its milliseconds are the game's.
+                    log.info("Thermite: GUI texture {} {} at {}x{}, uploaded in {} ms",
+                            name(source), uploaded == null ? "uploaded" : "refreshed",
+                            image.getWidth(), image.getHeight(),
+                            String.format("%.1f", readNanos / 1e6));
                 }
             } catch (Throwable t) {
                 // One unreadable texture must not take the tick with it: the meshes that
