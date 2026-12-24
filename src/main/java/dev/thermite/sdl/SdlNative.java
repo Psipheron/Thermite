@@ -407,6 +407,31 @@ public final class SdlNative {
     public static final MethodHandle SDL_GetScancodeName = downcall("SDL_GetScancodeName",
             FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_INT), SDL);
 
+    /** {@code SDL_GPUSWAPCHAINCOMPOSITION_SDR}: an 8-bit-per-channel SDR swapchain. */
+    public static final int SDL_GPU_SWAPCHAINCOMPOSITION_SDR = 0;
+    public static final int SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR = 1;
+    public static final int SDL_GPU_SWAPCHAINCOMPOSITION_HDR = 2;
+    public static final int SDL_GPU_SWAPCHAINCOMPOSITION_HDR_LINEAR = 3;
+
+    /** {@code SDL_GPUPresentMode}: how a finished frame waits for the display. */
+    public static final int SDL_GPU_PRESENTMODE_VSYNC = 0;
+    public static final int SDL_GPU_PRESENTMODE_IMMEDIATE = 1;
+    public static final int SDL_GPU_PRESENTMODE_MAILBOX = 2;
+
+    /**
+     * {@code bool SDL_SetGPUSwapchainParameters(SDL_GPUDevice*, SDL_Window*,
+     * SDL_GPUSwapchainComposition, SDL_GPUPresentMode)}.
+     *
+     * <p>The only way to say "do not wait for the display". Without it the swapchain presents
+     * {@code VSYNC} - the default - and the frame rate is the display's refresh rate however
+     * much work the renderer could do, whatever the game's own vsync option says: that option
+     * reaches GLFW's swap interval, and GLFW is not presenting this window any more.
+     */
+    public static final MethodHandle SDL_SetGPUSwapchainParameters = downcall(
+            "SDL_SetGPUSwapchainParameters",
+            FunctionDescriptor.of(ValueLayout.JAVA_BOOLEAN, ValueLayout.ADDRESS,
+                    ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT), SDL);
+
     /**
      * {@code bool SDL_ShowWindow(SDL_Window*)}. Returns true on success.
      *

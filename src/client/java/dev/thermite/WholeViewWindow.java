@@ -187,6 +187,9 @@ public final class WholeViewWindow {
     private long lastRaiseNanos;
     /** When the input state was last written down. */
     private long lastInputReportNanos;
+    /** The vsync state the swapchain is presenting with; asked of the game every frame. */
+    private Boolean vsyncApplied;
+
     /** When the swapchain's own size and format were last reported. */
     private long lastPresentReportNanos;
     private int lastPresentWidth;
@@ -493,6 +496,7 @@ public final class WholeViewWindow {
                     lastPresentHeight = present.height();
                 }
             }
+            followVsync();
             pollInput();
             frames++;
             // The reference frame is what the check measures, so it waits until every
@@ -761,8 +765,14 @@ public final class WholeViewWindow {
                 return false;
             }
             window = device.claimWindow(java.lang.foreign.MemorySegment.ofAddress(cocoaWindow));
+            // The claimed window is the one the player sees, so the debug screen should name this
+            // renderer. An SDL-owned window beside the game's leaves GLFW's answer true for the
+            // game's own frame, so nothing is claimed there.
+            ThermiteIdentity.claimsRenderer(true);
             log.info("Thermite: SDL window view — drawing into the game's own window "
-                    + "(NSWindow {}) rather than one SDL created", Long.toHexString(cocoaWindow));
+                    + "(NSWindow {}) rather than one SDL created, and the debug screen will say "
+                    + "{} {}", Long.toHexString(cocoaWindow), ThermiteIdentity.NAME,
+                    ThermiteIdentity.VERSION_AND_BACKEND);
         } else {
             window = device.createWindow("Thermite — Minecraft on SDL_GPU", WIDTH, HEIGHT);
         }
@@ -1651,6 +1661,28 @@ public final class WholeViewWindow {
      * all - SDL_GetKeyboardState reads a table that a pump fills, so a missing pump
      * prints "nothing held" however hard a key is pressed.
      */
+    /**
+     * Keeps the swapchain's present mode in step with the game's own vsync option.
+     *
+     * <p>The option reaches GLFW's swap interval, and GLFW has not presented this window since it
+     * was claimed - so an "unlimited" frame rate stayed pinned to the display's refresh rate at
+     * exactly 60, with the hardware idle. Asked once a frame and changed only when it changes.
+     */
+    private void followVsync() {
+        try {
+            boolean vsync = Minecraft.getInstance().options.enableVsync().get();
+            if (vsyncApplied != null && vsync == vsyncApplied) {
+                return;
+            }
+            vsyncApplied = vsync;
+            boolean accepted = device.setPresentMode(window, vsync);
+            log.info("Thermite: swapchain — presenting {}, the game's vsync option is {}, {}",
+                    vsync ? "VSYNC" : "IMMEDIATE", vsync, accepted ? "accepted" : "REFUSED");
+        } catch (Throwable t) {
+            log.warn("Thermite: swapchain — the present mode could not be set ({})", t.toString());
+        }
+    }
+
     private void pollInput() {
         if (input == null) {
             return;

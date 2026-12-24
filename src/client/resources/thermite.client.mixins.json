@@ -8,6 +8,7 @@
     "CloudRendererMixin",
     "FogRendererMixin",
     "GlCommandEncoderMixin",
+    "GlDeviceMixin",
     "GizmoPrimitivesMixin",
     "GuiRendererMixin",
     "InputConstantsMixin",

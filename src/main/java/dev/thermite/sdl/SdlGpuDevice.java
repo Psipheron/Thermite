@@ -567,6 +567,30 @@ public final class SdlGpuDevice implements AutoCloseable {
     }
 
     /**
+     * Chooses how the swapchain waits for the display: {@code true} for vsync, {@code false} to
+     * present immediately.
+     *
+     * <p>Immediate presentation is what an "unlimited frame rate" setting is asking for, and it
+     * cannot be had from the game's own vsync option: that reaches GLFW's swap interval, and this
+     * device presents through SDL, not GLFW. The composition is named SDR because the swapchain
+     * format this device asked for is an 8-bit SDR one; naming a different composition would
+     * change the format under the pipelines.
+     *
+     * @return whether SDL accepted the parameters
+     */
+    public boolean setPresentMode(SdlGpuWindow window, boolean vsync) throws Throwable {
+        if (closed) {
+            throw new IllegalStateException("device is closed");
+        }
+        if (window == null) {
+            throw new NullPointerException("window");
+        }
+        return (boolean) SDL_SetGPUSwapchainParameters.invokeExact(handle,
+                window.handle(), SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+                vsync ? SDL_GPU_PRESENTMODE_VSYNC : SDL_GPU_PRESENTMODE_IMMEDIATE);
+    }
+
+    /**
      * As above, with an explicit rasteriser cull mode
      * ({@link SdlNative#SDL_GPU_CULLMODE_NONE}, {@code _FRONT} or {@code _BACK}).
      */
