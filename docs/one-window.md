@@ -121,6 +121,29 @@ uploads textures to feed captures it no longer draws; the window still has the g
 cursor behaviour; and the SDL input bridge is dead weight on this path, because input never left
 GLFW.
 
+## The claimed window reports the wrong drawable size
+
+First thing measured after claiming, and it is the resolution change that was seen:
+
+```
+window=854x480 points at 533,300, drawable=854x480 px
+swapchain 854x480        (every progress line of the run)
+```
+
+The game's framebuffer is 1708x960 - its window is 854x480 *points* at 2x - but
+`SDL_GetWindowSizeInPixels` answers **854x480** for the adopted window, not 1708x960. So the
+swapchain, and every pipeline built for its size, is half the window. The presented image is scaled
+by the compositor, and anything this renderer draws in the game's own pixel coordinates - the GUI
+meshes, which arrive in the game's framebuffer space - lands at twice its size, off the bottom and
+right of a half-size target. That is "a visible resolution change and then everything breaks", and
+it is a number, not a guess.
+
+What to do about it: query the drawable size from the layer rather than from SDL
+(`SDL_GetWindowSizeInPixels` on an adopted window answers for the points SDL created it with), or
+scale the GUI and viewport by the ratio between the frame's window size and the swapchain's. The
+second is a mapping this renderer can compute from what it already has - `frame.windowWidth()` is
+1708 and `swapchain.width()` is 854 - and it fixes the picture whether or not the first is fixed.
+
 ## Risks
 
 - Hiding the GLFW window before input works leaves a process nobody can drive. Stage 3 is last for

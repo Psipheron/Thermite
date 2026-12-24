@@ -338,12 +338,22 @@ public final class WholeViewWindow {
      * focus stay exactly as they were, because the window is GLFW's and nothing about it changed -
      * which is also why the SDL input bridge is pointless here and is forced off.
      *
-     * <p>It comes with {@link #NO_GL_DRAWS} on: two renderers presenting into one window would
-     * otherwise take turns, and there is no reason for the game's own draw to reach the GPU once
-     * this renderer draws the frame.
+     * <p>Kept independent of {@link #NO_GL_DRAWS} while the two are measured apart: dropping the
+     * game's draws also stops whatever the game does with its textures on the way to a draw, and
+     * a creative menu with no item icons in it is the symptom of that, not of the window.
      */
     private static final boolean CLAIMED_WINDOW =
             Boolean.parseBoolean(System.getProperty("thermite.claimWindow", "false"));
+
+    /**
+     * How often to photograph the window's own frame, in frames; 0 never.
+     *
+     * <p>The reference frame is written once per run, and a picture of a menu needs a frame with
+     * a menu in it. A live window cannot be screenshotted from inside the process any other way:
+     * this is the same offscreen render the reference frame uses, on a timer.
+     */
+    private static final int SNAPSHOT_EVERY =
+            Integer.getInteger("thermite.snapshotEvery", 0);
 
     private static final boolean DUAL_WINDOW =
             Boolean.parseBoolean(System.getProperty("thermite.dualWindow", "true"));
@@ -479,6 +489,9 @@ public final class WholeViewWindow {
                 // The game's own window, for comparison: the same moment, the same
                 // world, drawn by Minecraft's GL renderer instead of this one.
                 capturePending = true;
+            }
+            if (SNAPSHOT_EVERY > 0 && frames % SNAPSHOT_EVERY == 0) {
+                analyseReference(frame);
             }
             if (frames % REPORT_FRAMES == 0) {
                 report();
@@ -698,8 +711,7 @@ public final class WholeViewWindow {
         }
         device = SdlGpuDevice.create();
         sectionBuffers = new SectionBuffers(device);
-        // A claimed window is the game's, and the game's draw has no business reaching it.
-        GlSuppression.enable(NO_GL_DRAWS || CLAIMED_WINDOW);
+        GlSuppression.enable(NO_GL_DRAWS);
         GlSuppression.report(log);
         if (CLAIMED_WINDOW) {
             long glfwWindow = Minecraft.getInstance().getWindow().handle();

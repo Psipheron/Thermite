@@ -184,6 +184,11 @@ loom {
 			if (project.hasProperty('thermiteClaimWindow')) {
 				property 'thermite.claimWindow', 'true'
 			}
+			// Photograph the window's own frame every N frames, for the states that only last
+			// while somebody is looking at them - a menu, a hurt, a rain.
+			if (project.hasProperty('thermiteSnapshotEvery')) {
+				property 'thermite.snapshotEvery', "${project.property('thermiteSnapshotEvery')}"
+			}
 			// Which save the renderer is allowed to draw. The whole-view property pins
 			// "Thermite Test"; this overrides it so a world made by hand can be used:
 			//   -PthermiteTestWorld="New World (1)"
