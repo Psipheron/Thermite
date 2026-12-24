@@ -79,6 +79,10 @@ final class CloudLayer implements AutoCloseable {
     private final SdlGpuShader vs;
     private final SdlGpuShader fs;
     private final SdlGpuGraphicsPipeline pipeline;
+    /** The same pipeline without culling, for the game's fast (flat) cloud mesh. */
+    private final SdlGpuGraphicsPipeline flatPipeline;
+    /** Whether the game is drawing flat clouds this frame. */
+    private boolean flatClouds;
     private SdlGpuBuffer vertices;
     private SdlGpuBuffer indices;
     private int indexCount;
@@ -97,11 +101,12 @@ final class CloudLayer implements AutoCloseable {
     private int drawnFrames;
 
     private CloudLayer(SdlGpuShaderCompiler.Compiled[] compiled, SdlGpuShader vs, SdlGpuShader fs,
-                       SdlGpuGraphicsPipeline pipeline) {
+                       SdlGpuGraphicsPipeline pipeline, SdlGpuGraphicsPipeline flatPipeline) {
         this.compiled = compiled;
         this.vs = vs;
         this.fs = fs;
         this.pipeline = pipeline;
+        this.flatPipeline = flatPipeline;
     }
 
     static CloudLayer create(Logger log, SdlGpuDevice device, SdlGpuShaderCompiler compiler,
@@ -149,11 +154,30 @@ final class CloudLayer implements AutoCloseable {
             vs.close();
             throw t;
         }
+        // The game has two cloud pipelines and they are not the same shape: `CLOUDS` (the fancy
+        // mode) is culled and depth-written because the builder defaults those to true, and
+        // `FLAT_CLOUDS` - the fast mode - is the one that calls `withCull(false)`, because its
+        // mesh is a single horizontal quad per cell and culling it hides whichever half faces
+        // away. Drawing fast clouds with the fancy pipeline's culling is what turns a sky of
+        // flat clouds into a strip of them with the rest culled out.
+        SdlGpuGraphicsPipeline flatPipeline;
+        try {
+            flatPipeline = device.createGraphicsPipeline(SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+                    colourFormat, depthFormat,
+                    LAYOUT.toVertexInput(vsCompiled.reflection().inputs()),
+                    vs, fs, SDL_GPU_CULLMODE_NONE,
+                    /* blend= */ true, /* depthWrite= */ true, /* depthTest= */ true);
+        } catch (Throwable t) {
+            pipeline.close();
+            fs.close();
+            vs.close();
+            throw t;
+        }
         log.info("Thermite: clouds ready — {} blocks vertex={} fragment={}, inputs {}, layout {}",
                 PROGRAM, vsCompiled.uniformBlocks(), fsCompiled.uniformBlocks(),
                 vsCompiled.reflection().inputs(), LAYOUT.describe());
         return new CloudLayer(new SdlGpuShaderCompiler.Compiled[] {vsCompiled, fsCompiled},
-                vs, fs, pipeline);
+                vs, fs, pipeline, flatPipeline);
     }
 
     /**
@@ -162,6 +186,17 @@ final class CloudLayer implements AutoCloseable {
      * upload submits a command buffer of its own.
      */
     boolean prepare(SdlGpuDevice device) throws Throwable {
+        // Which mesh the game is building is its own option, and the two modes need different
+        // pipelines. Read here rather than at create: the player can change it while the window
+        // is open, and the answer is one field lookup.
+        boolean flatNow = flatClouds();
+        if (flatNow != flatClouds || preparations == 0) {
+            org.slf4j.LoggerFactory.getLogger("thermite").info(
+                    "Thermite: clouds - the game's cloud mode is {}, so the {} pipeline is used "
+                            + "(culling {})", flatNow ? "fast (flat)" : "fancy (3D)",
+                    flatNow ? "flat" : "3D", flatNow ? "off" : "back faces");
+        }
+        flatClouds = flatNow;
         byte[] data = CloudCapture.cells();
         int count = CloudCapture.quadCount();
         if (data == null || count <= 0) {
@@ -499,7 +534,7 @@ final class CloudLayer implements AutoCloseable {
         // Rotation, then the grid's origin: the vertices are cell coordinates, so the model view is
         // R * translate(offset), whose translation is R applied to the offset.
         WholeViewScene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame, modelView);
-        pass.bindGraphicsPipeline(pipeline.handle());
+        pass.bindGraphicsPipeline((flatClouds ? flatPipeline : pipeline).handle());
         pass.bindVertexBuffers(0, vertices);
         pass.bindIndexBuffer(indices, 0, SDL_GPU_INDEXELEMENTSIZE_16BIT);
         pass.drawIndexedPrimitives(indexCount, 1, 0, 0, 0);
@@ -519,10 +554,29 @@ final class CloudLayer implements AutoCloseable {
                 + " of which arrived as a new array and would have rebuilt on a reference test)";
     }
 
+    /**
+     * Whether the game is drawing flat clouds.
+     *
+     * <p>{@code CloudStatus.FAST} builds a mesh of one horizontal quad per cell; {@code FANCY}
+     * builds the boxes. Any failure to read it means the 3D path, which is the one this layer was
+     * built to match.
+     */
+    private static boolean flatClouds() {
+        try {
+            var options = net.minecraft.client.Minecraft.getInstance().options;
+            return options.cloudStatus().get() == net.minecraft.client.CloudStatus.FAST;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     @Override
     public void close() {
         if (pipeline != null) {
             pipeline.close();
+        }
+        if (flatPipeline != null) {
+            flatPipeline.close();
         }
         if (vertices != null) {
             vertices.close();

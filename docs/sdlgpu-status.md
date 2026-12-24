@@ -2,7 +2,7 @@
 
 Records where the SDL_GPU backend actually stands, what each claim rests on, and
 what the next step is. Written so the next session starts from evidence rather
-than re-deriving it — including seventy-three conclusions that were wrong and are
+than re-deriving it — including seventy-four conclusions that were wrong and are
 recorded precisely so they are not repeated.
 
 ## What is built
@@ -2520,6 +2520,16 @@ stage measured 0.33-0.70 ms before the change and 0.33-0.70 ms after it, and tur
 validation layer off (it had been on since the first smoke test) did not move it either. Seven
 hundred driver calls cost what they cost; the only thing that will move that number is making them
 one call, which is the shared section arena plus an indirect draw, not less garbage around them.
+
+**The cloud pipeline is culled like the game's, so fast clouds are fine too.** It is not: the game
+has two cloud pipelines and only one of them culls. `CLOUDS` - the fancy mode, boxes with sides -
+gets `cull` and `writeDepth` from `RenderPipeline.Builder.build()`'s defaults, and `FLAT_CLOUDS` is
+the one that calls `withCull(false)`, because its mesh is a single horizontal quad per cell and
+culling it drops whichever half faces away. This layer used the fancy pipeline's settings for both
+modes, so with the game set to fast clouds - which `run/options.txt` was, `renderClouds:"fast"` -
+the sky showed a strip of clouds instead of a layer. The mesh was never wrong: 4762 quads in fast
+mode against 7189 in fancy, read off the log. The cull mode now follows the game's own option, with
+one pipeline per mode and a line saying which is in use.
 
 ## Why we are not claiming Minecraft's window
 
