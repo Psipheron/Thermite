@@ -169,10 +169,20 @@ final class GuiLayer implements AutoCloseable {
      * with them the UVs of the vertices that sample it — move several times a second while
      * an animated icon is on screen. Each of those is a real change, and each one cost a
      * 4 MB PNG encode and decode: measured over a two-minute run, seventy-five re-reads.
-     * Half a second bounds it at two a second in the worst case, and the copy that stays
-     * bound is at most that stale.
+     *
+     * <p>Half a second bounded that at two a second, and the price was visible: a tint
+     * animating on a hovered slot, or a creative menu's icons arriving, took the best part of a
+     * second per texture to appear - and "GUI ... without a texture" skipped the batches in the
+     * meantime, which is text that does not draw. The copy itself is 0.3-6 ms (measured in the
+     * `uploaded in N ms` line), so fifty milliseconds is the tick rate rather than a limit: a
+     * change is read on the next tick, and the worst case for a whole inventory is one tick per
+     * dirty texture instead of half a second.
+     *
+     * <p>The real fix is to stop going through a PNG at all - a GPU readback straight into the
+     * upload would be hundreds of microseconds and would make even this interval unnecessary -
+     * and that is the next piece of work here, not a reason to leave the picture stale now.
      */
-    private static final long MIN_INTERVAL_NANOS = 500_000_000L;
+    private static final long MIN_INTERVAL_NANOS = 50_000_000L;
 
     /**
      * How many frames a changed request has to hold before a texture is re-read.
@@ -181,9 +191,10 @@ final class GuiLayer implements AutoCloseable {
      * vanilla only rebuilds a GUI mesh when its content changes: a text mesh drawn from
      * the same buffer two frames running is captured once and not again until it is
      * built. So the captured set alternates between every mesh and the ones that were
-     * rebuilt, and the hash alternates with it.
+     * rebuilt, and the hash alternates with it. One quiet frame is enough to tell a real change
+     * from that alternation; three frames was three frames of the delay above.
      */
-    private static final int STABLE_FRAMES = 3;
+    private static final int STABLE_FRAMES = 1;
 
     /** A texture request seen on the last frame, and how many frames it has held. */
     private record Pending(long meshHash, int frames) {}
