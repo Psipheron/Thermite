@@ -173,6 +173,44 @@ public final class WholeViewWindow {
     private int frames;
     private int presented;
     private int skipped;
+    /**
+     * What our own hook cost, summed since the last progress line, and how many frames that
+     * was over. The window presents once per world frame on the game's render thread, so the
+     * frame rate the line reports is the game's frame rate minus whatever this costs - and
+     * "the frame rate went down" is only answerable if the two are counted apart.
+     */
+    private long hookNanos;
+    private long geometryNanos;
+    private long hookFrames;
+    /** The same two counters at the last progress line, for the rate over that interval. */
+    private long hookFramesAtReport;
+    private long reportNanos;
+    /**
+     * Nanoseconds in each part of the frame since the last progress line.
+     *
+     * <p>The hook is the whole of this renderer's cost on a machine where the frame rate is
+     * bounded by two cores, so the line has to say which part of it is worth cutting: a stage
+     * that is a fifth of a millisecond does not matter how silly it looks, and one that is a
+     * millisecond is a quarter of the frame rate.
+     */
+    private long skyNanos;
+    private long terrainNanos;
+    private long cloudNanos;
+    private long weatherNanos;
+    private long entityNanos;
+    private long gizmoNanos;
+    private long handNanos;
+    private long guiNanos;
+    private long acquireNanos;
+
+    /** When the previous frame entered the hook, for the frame period it was called at. */
+    private long lastHookEntryNanos;
+    /** The frame periods of the reporting interval, sorted at the line so they can be read. */
+    private final long[] periods = new long[1024];
+    private int periodCount;
+    /** Collection count and time at the last progress line; -1 until the first line reads them. */
+    private long gcCountAtReport = -1;
+    private long gcMillisAtReport;
     private boolean referenceChecked;
     /** Frames that were ready to be photographed but were not worth photographing. */
     private int referenceDeferred;
@@ -439,6 +477,7 @@ public final class WholeViewWindow {
         if (finished) {
             return;
         }
+        long hookStarted = System.nanoTime();
         try {
             FrameState.Frame frame = FrameState.latest();
             if (frame == null || atlas == null) {
@@ -457,7 +496,10 @@ public final class WholeViewWindow {
                 stalled[3]++;
                 return;
             }
-            if (!ensureGeometry(frame)) {
+            long geometryStarted = System.nanoTime();
+            boolean geometryReady = ensureGeometry(frame);
+            geometryNanos += System.nanoTime() - geometryStarted;
+            if (!geometryReady) {
                 // A frame with no terrain in it is still a frame: the sky, the discs and the
                 // HUD are all it needs. Returning here is what froze the window above the
                 // horizon - the geometry builder has nothing to build, says so with a null,
@@ -467,7 +509,10 @@ public final class WholeViewWindow {
             } else {
                 skyOnly = false;
             }
-            try (SdlGpuSwapchain.Frame present = swapchain.beginFrame()) {
+            long acquireStarted = System.nanoTime();
+            SdlGpuSwapchain.Frame acquired = swapchain.beginFrame();
+            acquireNanos += System.nanoTime() - acquireStarted;
+            try (SdlGpuSwapchain.Frame present = acquired) {
                 if (!present.presentable()) {
                     // The previous frames are still on screen; SDL_GPU hands out
                     // nothing rather than making us wait.
@@ -546,6 +591,14 @@ public final class WholeViewWindow {
             log.warn("Thermite: SDL window view stack trace:", t);
             release();
             finished = true;
+        } finally {
+            long hookEnded = System.nanoTime();
+            hookNanos += hookEnded - hookStarted;
+            hookFrames++;
+            if (lastHookEntryNanos != 0 && periodCount < periods.length) {
+                periods[periodCount++] = hookStarted - lastHookEntryNanos;
+            }
+            lastHookEntryNanos = hookStarted;
         }
     }
 
@@ -1151,6 +1204,7 @@ public final class WholeViewWindow {
                 }
             }
         }
+        skyNanos += System.nanoTime() - skyStarted;
         long skyTaken = (System.nanoTime() - skyStarted) / 1_000_000L;
         if (skyTaken > 100 && SKY_TIMED.add(skyTaken / 500)) {
             // A frame that freezes while the sun is in view has to be attributed: this
@@ -1158,6 +1212,7 @@ public final class WholeViewWindow {
             log.warn("Thermite: sky pass took {} ms (fill, disc, sun and moon)", skyTaken);
         }
         if (terrain && scene != null && buffers != null) {
+            long terrainStarted = System.nanoTime();
             scene.pushUniforms(pass.commandBuffer(), compiled, atlas, frame);
             pass.bindVertexSamplers(0, lightmap, textures);
             pass.bindFragmentSamplers(0, atlasTexture, textures);
@@ -1168,6 +1223,7 @@ public final class WholeViewWindow {
                 pass.bindGraphicsPipeline(layers.handle(layer));
                 scene.record(pass, buffers, layer, sectionBuffers);
             }
+            terrainNanos += System.nanoTime() - terrainStarted;
         }
         if (format != swapFormat) {
             // Everything below owns pipelines built for the swapchain's format. Metal keeps the
@@ -1187,19 +1243,29 @@ public final class WholeViewWindow {
         if (drawClouds) {
             // After the terrain, which the clouds are depth-tested against; before the
             // weather and the entities, which are nearer and must draw over them.
+            long cloudStarted = System.nanoTime();
             clouds.draw(pass, frame, atlas);
+            cloudNanos += System.nanoTime() - cloudStarted;
         }
+        long weatherStarted = System.nanoTime();
         weather.draw(pass, frame, atlas);
+        weatherNanos += System.nanoTime() - weatherStarted;
+        long entityStarted = System.nanoTime();
         entities.draw(pass, frame, atlas);
+        entityNanos += System.nanoTime() - entityStarted;
         if (drawGizmos) {
             // With the entities, which is where vanilla draws the debug gizmos: over the world and
             // under the hand.
+            long gizmoStarted = System.nanoTime();
             gizmos.draw(pass, frame, atlas);
+            gizmoNanos += System.nanoTime() - gizmoStarted;
         }
         // The held item and the arm, after the world, the clouds, the weather and the
         // particles - which is where vanilla draws them, against a depth buffer it clears
         // first. See EntityLayer#drawHand.
+        long handStarted = System.nanoTime();
         entities.drawHand(pass, frame, atlas);
+        handNanos += System.nanoTime() - handStarted;
         // The GUI last, over the whole frame: it is screen-space, so it goes over the
         // world's viewport rather than inside it, and its pipelines do not test or
         // write depth.
@@ -1211,7 +1277,9 @@ public final class WholeViewWindow {
             // copy of it. The blur is unreachable from here, but the dim is not.
             gui.drawDim(pass, format, width, height);
         }
+        long guiStarted = System.nanoTime();
         gui.draw(pass, frame, format, width, height);
+        guiNanos += System.nanoTime() - guiStarted;
     }
 
     /** Whether the "this target's format is not the swapchain's" line has been logged. */
@@ -1761,6 +1829,80 @@ public final class WholeViewWindow {
         }
     }
 
+    /**
+     * How unevenly the frames arrived, not how many of them did.
+     *
+     * <p>A mean frame rate hides the thing that is felt: a run that averages 140 fps and drops to
+     * 68 once a second looks like a smooth run in a one-number summary and stutters in the window.
+     * The period is taken from hook entry to hook entry, so it is the whole frame - the game's work
+     * and ours - and the max says what the worst one was.
+     */
+    private String periodDescription() {
+        if (periodCount == 0) {
+            return "no frame periods yet";
+        }
+        long[] sorted = java.util.Arrays.copyOf(periods, periodCount);
+        java.util.Arrays.sort(sorted);
+        long over10 = 0;
+        for (long period : sorted) {
+            if (period > 10_000_000L) {
+                over10++;
+            }
+        }
+        return String.format(java.util.Locale.ROOT,
+                "frame period p50 %d ms, p95 %d ms, worst %d ms, %d of %d frames over 10 ms",
+                sorted[periodCount / 2] / 1_000_000L,
+                sorted[Math.min(periodCount - 1, periodCount * 95 / 100)] / 1_000_000L,
+                sorted[periodCount - 1] / 1_000_000L, over10, periodCount);
+    }
+
+    /**
+     * Collections and collection milliseconds since the last line, from the JVM's own counters.
+     *
+     * <p>The renderer allocates a copy of every visible vertex every frame, plus a batch list, so
+     * a run of frames that take twice as long as the rest has a candidate cause that is neither
+     * the game nor the GPU, and this is the number that says whether it is the collector.
+     */
+    private String gcDescription() {
+        long count = 0;
+        long millis = 0;
+        for (java.lang.management.GarbageCollectorMXBean bean
+                : java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()) {
+            count += Math.max(0, bean.getCollectionCount());
+            millis += Math.max(0, bean.getCollectionTime());
+        }
+        String text = gcCountAtReport < 0
+                ? "GC counters starting"
+                : String.format(java.util.Locale.ROOT, "GC %d collections in %d ms",
+                        count - gcCountAtReport, millis - gcMillisAtReport);
+        gcCountAtReport = count;
+        gcMillisAtReport = millis;
+        return text;
+    }
+
+    /**
+     * The parts of the hook, in milliseconds per frame, so the largest one is the one to cut.
+     *
+     * <p>The bake is inside the terrain time and is printed separately: it is the per-vertex
+     * cost of adding a section's origin to every vertex it draws, which is the price of the
+     * single uniform push per frame.
+     */
+    private String stagesDescription() {
+        if (hookFrames == 0) {
+            return "stages none";
+        }
+        double count = hookFrames;
+        return String.format(java.util.Locale.ROOT,
+                "stages: sky %.2f, terrain %.2f (bake %.2f), clouds %.2f, weather %.2f, "
+                        + "entities %.2f, gizmos %.2f, hand %.2f, gui %.2f, acquire %.2f ms",
+                skyNanos / 1e6 / count, terrainNanos / 1e6 / count,
+                SectionMeshCapture.takeBakedNanos() / 1e6 / count,
+                cloudNanos / 1e6 / count, weatherNanos / 1e6 / count,
+                entityNanos / 1e6 / count, gizmoNanos / 1e6 / count,
+                handNanos / 1e6 / count, guiNanos / 1e6 / count,
+                acquireNanos / 1e6 / count);
+    }
+
     private void report() {
         if (scene == null) {
             // The first progress line arrives before the world's first scene exists; the full
@@ -1775,8 +1917,37 @@ public final class WholeViewWindow {
                     clouds == null ? "no cloud pass" : clouds.describe());
             return;
         }
-        long elapsedNanos = System.nanoTime() - startNanos;
+        // Two rates, because they answer different questions. "Since start" is dragged down by
+        // the seconds before the first frame presented - the atlas dump, the shader compiles, the
+        // chunk load - and never recovers within a run, so it cannot say whether the frame rate
+        // just changed. "This second" is the frames in the last reporting interval.
+        long now = System.nanoTime();
+        long elapsedNanos = now - startNanos;
         double fps = elapsedNanos == 0 ? 0 : frames * 1e9 / elapsedNanos;
+        long intervalNanos = now - (reportNanos == 0 ? startNanos : reportNanos);
+        int intervalFrames = frames - (int) hookFramesAtReport;
+        double recentFps = intervalNanos <= 0 ? 0 : intervalFrames * 1e9 / intervalNanos;
+        double hookMs = hookFrames == 0 ? 0 : hookNanos / 1_000_000.0 / hookFrames;
+        double geometryMs = hookFrames == 0 ? 0 : geometryNanos / 1_000_000.0 / hookFrames;
+        // The descriptions come first: all three read the counters the resets below clear.
+        String period = periodDescription();
+        String collections = gcDescription();
+        String stages = stagesDescription();
+        reportNanos = now;
+        hookFramesAtReport = frames;
+        hookNanos = 0;
+        geometryNanos = 0;
+        hookFrames = 0;
+        periodCount = 0;
+        skyNanos = 0;
+        terrainNanos = 0;
+        cloudNanos = 0;
+        weatherNanos = 0;
+        entityNanos = 0;
+        gizmoNanos = 0;
+        handNanos = 0;
+        guiNanos = 0;
+        acquireNanos = 0;
         FrameState.Frame frame = FrameState.latest();
         int visible = frame == null ? 0 : frame.visible().size();
         StringBuilder layers = new StringBuilder();
@@ -1795,7 +1966,9 @@ public final class WholeViewWindow {
                         + "{} without a texture, "
                         + "{} stale ({} calls), lightmap {}, fog {}, sky {}, clouds: {}, {}, {}, input {}, "
                         + "GUI {}, gizmos {} {} , pushes {}, "
-                        + "heap {}, swapchain {}x{}, {} fps, {} ms per frame, gates {}",
+                        + "heap {}, swapchain {}x{}, {} fps this second ({} since start, {} ms "
+                        + "per frame), our hook {} ms a frame ({} ms of it geometry), {}, {}, "
+                        + "{}, gates {}",
                 frames, presented, skipped, visible, scene.sections(), layers,
                 scene.nearPlane(), Math.max(0, visible - scene.layerSections(0)
                         - scene.nearPlane()), scene.vertexCount(), SectionMeshCapture.held(),
@@ -1820,8 +1993,11 @@ public final class WholeViewWindow {
                 gizmos.describe(), GizmoCapture.describe(),
                 WholeViewScene.pushCounts(), heapDescription(),
                 swapchain.width(), swapchain.height(),
-                Math.round(fps), Math.round(1000.0 / Math.max(1.0, fps)),
-                stalledText());
+                Math.round(recentFps), Math.round(fps),
+                Math.round(1000.0 / Math.max(1.0, recentFps)),
+                String.format(java.util.Locale.ROOT, "%.2f", hookMs),
+                String.format(java.util.Locale.ROOT, "%.2f", geometryMs),
+                period, collections, stages, stalledText());
     }
 
     /**

@@ -140,6 +140,30 @@ public final class SectionMeshCapture {
      * minutes of flying, with the mesh store also holding half a gigabyte).
      */
     public static int bakedInto(Captured captured, byte[] destination, int offset) {
+        long started = System.nanoTime();
+        try {
+            return bake(captured, destination, offset);
+        } finally {
+            bakedNanos += System.nanoTime() - started;
+        }
+    }
+
+    /**
+     * Nanoseconds spent baking since the last caller asked, and zero it.
+     *
+     * <p>Every visible section's vertices go through a copy and three float adds each, every
+     * frame. That is the frame's largest single Java-side cost at render distance 12 and it is
+     * the one the progress line has to be able to name.
+     */
+    public static long takeBakedNanos() {
+        long nanos = bakedNanos;
+        bakedNanos = 0;
+        return nanos;
+    }
+
+    private static long bakedNanos;
+
+    private static int bake(Captured captured, byte[] destination, int offset) {
         byte[] source = captured.vertices();
         System.arraycopy(source, 0, destination, offset, source.length);
         int positionOffset = captured.layout().offsets().get(0);
